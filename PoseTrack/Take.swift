@@ -1,19 +1,55 @@
 import AVFoundation
 import Foundation
 
+// Coordinates are emitted only for frames that were accepted by the video writer.
+// The ticket is populated and read exclusively on the serial writer queue.
+final class FrameTicket {
+    fileprivate var videoMS: Int?
+}
+
+struct CaptureTiming: Codable {
+    var requested_start_host_s: Double?
+    var first_saved_frame_host_s: Double?
+    var first_camera_callback_host_s: Double?
+    var writer_prepare_wall_ms: Double?
+    var first_append_wall_ms: Double?
+    var max_append_wall_ms = 0.0
+    var max_capture_pts_gap_ms = 0.0
+    var max_capture_callback_gap_ms = 0.0
+    var max_saved_pts_gap_ms = 0.0
+    var writer_queue_drops = 0
+    var writer_not_ready_drops = 0
+    var camera_drop_reasons = [String:Int]()
+}
+
 final class Take {
+    // Mutated only on Pipeline's capture queue, then copied when finishing.
     var info: RunInfo
+    private var captureTiming: CaptureTiming
+    private var lastCapturePTS: Double?
+    private var lastCaptureCallback: Double?
     private let staging: URL
     private let destination: URL
     private let poseFile: FileHandle
     private let encoder = JSONEncoder()
+    private let io = DispatchQueue(label:"posetrack.writer",qos:.userInitiated)
+    private let capacity = DispatchSemaphore(value:2)
     private var writer: AVAssetWriter?
     private var input: AVAssetWriterInput?
     private var firstPTS: CMTime?
     private var lastPTS: CMTime?
+    private var writerWidth = 0
+    private var writerHeight = 0
+    private var acceptedFrames = 0
+    private var rejectedFrames = 0
+    private var poseRows = 0
+    private var poseDetected = 0
+    private var lastVideoMS = 0
+    private var writerTiming = CaptureTiming()
+    private var failure: Error?
     private var closed = false
 
-    init(root: URL, targetFPS: Int, captureFPS: Int, cameraPosition: String) throws {
+    init(root: URL, targetFPS: Int, captureFPS: Int, cameraPosition: String, plannedStart: Double? = nil) throws {
         let fm = FileManager.default
         try fm.createDirectory(at: root, withIntermediateDirectories: true)
         let now = Date()
@@ -32,84 +68,148 @@ final class Take {
         }
         staging = temp
         destination = final
+        captureTiming = CaptureTiming(requested_start_host_s: plannedStart)
         info = RunInfo(camera_position: cameraPosition, start_utc: now, target_pose_fps: targetFPS, requested_capture_fps: captureFPS, width: 0, height: 0)
     }
 
-    func appendVideo(_ sample: CMSampleBuffer, pts: CMTime, width: Int, height: Int) throws -> Int? {
-        info.camera_frames += 1
-        if writer == nil {
-            let w = try AVAssetWriter(outputURL: staging.appendingPathComponent("video.mov"), fileType: .mov)
-            let i = AVAssetWriterInput(mediaType: .video, outputSettings: [
-                AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: width, AVVideoHeightKey: height
-            ])
-            i.expectsMediaDataInRealTime = true
-            guard w.canAdd(i) else { throw TrackError.writer("エンコーダを追加できません。") }
-            w.add(i)
-            guard w.startWriting() else { throw w.error ?? TrackError.writer("開始できません。") }
-            w.startSession(atSourceTime: pts)
-            writer = w; input = i; firstPTS = pts
-            info = RunInfo(camera_position: info.camera_position, start_utc: info.start_utc, target_pose_fps: info.target_pose_fps, requested_capture_fps: info.requested_capture_fps,
-                           width: width, height: height, camera_frames: 1,
-                           camera_dropped: info.camera_dropped)
+    func prewarm(width: Int,height: Int) {
+        io.async {
+            do { try self.prepareWriter(width:width,height:height) }
+            catch { self.failure = error }
         }
-        guard let writer, let input, let firstPTS else { throw TrackError.badCapture }
-        guard writer.status == .writing else { throw writer.error ?? TrackError.writer("書き込み状態が無効です。") }
-        guard input.isReadyForMoreMediaData, lastPTS.map({ CMTimeCompare(pts, $0) > 0 }) ?? true else {
-            info.video_dropped += 1
-            return nil
-        }
-        guard input.append(sample) else { throw writer.error ?? TrackError.writer("フレームを保存できません。") }
-        lastPTS = pts
-        let ms = Int((CMTimeSubtract(pts, firstPTS).seconds * 1000).rounded())
-        info.video_frames += 1
-        info.last_video_ms = ms
-        return ms
     }
 
-    func appendPose(_ frame: PoseFrame) throws {
-        var data = try encoder.encode(frame)
-        data.append(0x0A)
-        try poseFile.write(contentsOf: data)
-        info.pose_rows += 1
-        if !frame.joints.isEmpty { info.pose_detected += 1 }
+    private func prepareWriter(width: Int,height: Int) throws {
+        if writer != nil { return }
+        let before = LabClock.now
+        defer { writerTiming.writer_prepare_wall_ms = (LabClock.now-before)*1000 }
+        let w = try AVAssetWriter(outputURL: staging.appendingPathComponent("video.mov"), fileType: .mov)
+        let i = AVAssetWriterInput(mediaType: .video, outputSettings: [
+            AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: width, AVVideoHeightKey: height
+        ])
+        i.expectsMediaDataInRealTime = true
+        guard w.canAdd(i) else { throw TrackError.writer("エンコーダを追加できません。") }
+        w.add(i)
+        guard w.startWriting() else { throw w.error ?? TrackError.writer("開始できません。") }
+        writer = w; input = i; writerWidth = width; writerHeight = height
+    }
+
+    func noteDrop(_ reason: String) {
+        info.camera_dropped += 1
+        captureTiming.camera_drop_reasons[reason,default:0] += 1
+    }
+
+    func offerVideo(_ sample: CMSampleBuffer, pts: CMTime, width: Int, height: Int, hostPTS: Double?, callbackHost: Double) -> FrameTicket? {
+        info.camera_frames += 1
+        if captureTiming.first_camera_callback_host_s == nil { captureTiming.first_camera_callback_host_s = callbackHost }
+        if let prior = lastCaptureCallback { captureTiming.max_capture_callback_gap_ms = max(captureTiming.max_capture_callback_gap_ms,(callbackHost-prior)*1000) }
+        if let prior = lastCapturePTS { captureTiming.max_capture_pts_gap_ms = max(captureTiming.max_capture_pts_gap_ms,(pts.seconds-prior)*1000) }
+        lastCaptureCallback = callbackHost; lastCapturePTS = pts.seconds
+        guard capacity.wait(timeout:.now()) == .success else {
+            captureTiming.writer_queue_drops += 1
+            return nil
+        }
+        let ticket = FrameTicket()
+        io.async {
+            defer { self.capacity.signal() }
+            guard self.failure == nil else { self.rejectedFrames += 1; return }
+            do { try self.appendVideo(sample,ticket:ticket,pts:pts,width:width,height:height,hostPTS:hostPTS) }
+            catch { self.failure = error; self.rejectedFrames += 1 }
+        }
+        return ticket
+    }
+
+    private func appendVideo(_ sample: CMSampleBuffer,ticket: FrameTicket,pts: CMTime,width: Int,height: Int,hostPTS: Double?) throws {
+        try prepareWriter(width:width,height:height)
+        guard let writer, let input, width == writerWidth, height == writerHeight else { throw TrackError.badCapture }
+        guard writer.status == .writing else { throw writer.error ?? TrackError.writer("書き込み状態が無効です。") }
+        guard input.isReadyForMoreMediaData, lastPTS.map({ CMTimeCompare(pts,$0)>0 }) ?? true else {
+            writerTiming.writer_not_ready_drops += 1
+            rejectedFrames += 1
+            return
+        }
+        if firstPTS == nil { writer.startSession(atSourceTime:pts) }
+        let now = LabClock.now
+        guard input.append(sample) else { throw writer.error ?? TrackError.writer("フレームを保存できません。") }
+        let elapsed = (LabClock.now-now)*1000
+        writerTiming.max_append_wall_ms = max(writerTiming.max_append_wall_ms,elapsed)
+        if firstPTS == nil {
+            firstPTS = pts
+            writerTiming.first_saved_frame_host_s = hostPTS
+            writerTiming.first_append_wall_ms = elapsed
+        }
+        if let prior = lastPTS { writerTiming.max_saved_pts_gap_ms = max(writerTiming.max_saved_pts_gap_ms,CMTimeSubtract(pts,prior).seconds*1000) }
+        lastPTS = pts
+        let ms = Int((CMTimeSubtract(pts,firstPTS!).seconds*1000).rounded())
+        ticket.videoMS = ms
+        lastVideoMS = ms
+        acceptedFrames += 1
+    }
+
+    func appendPose(_ joints: [Joint], latency: Double,ticket: FrameTicket) {
+        io.async {
+            guard self.failure == nil, let ms = ticket.videoMS else { return }
+            do {
+                var data = try self.encoder.encode(PoseFrame(t_ms:ms,inference_ms:latency,joints:joints))
+                data.append(0x0A)
+                try self.poseFile.write(contentsOf:data)
+                self.poseRows += 1
+                if !joints.isEmpty { self.poseDetected += 1 }
+            } catch { self.failure = error }
+        }
     }
 
     func finish(_ complete: @escaping (Result<URL, Error>) -> Void) {
-        closePose()
-        guard let writer, let input, info.video_frames > 0 else {
-            abort()
-            complete(.failure(TrackError.noFrames))
-            return
-        }
-        input.markAsFinished()
-        writer.finishWriting {
-            do {
-                guard writer.status == .completed else {
-                    throw writer.error ?? TrackError.writer("録画を確定できません。")
+        let base = info
+        let baseTiming = captureTiming
+        io.async {
+            self.closePose()
+            if let failure = self.failure { self.removeStaging(); complete(.failure(failure)); return }
+            guard let writer = self.writer, let input = self.input, self.acceptedFrames > 0 else {
+                self.removeStaging()
+                complete(.failure(TrackError.noFrames)); return
+            }
+            var final = RunInfo(camera_position:base.camera_position,start_utc:base.start_utc,
+                                target_pose_fps:base.target_pose_fps,requested_capture_fps:base.requested_capture_fps,
+                                width:self.writerWidth,height:self.writerHeight,
+                                pose_busy_skips:base.pose_busy_skips,camera_frames:base.camera_frames,camera_dropped:base.camera_dropped,
+                                video_frames:self.acceptedFrames,video_dropped:self.rejectedFrames + baseTiming.writer_queue_drops,
+                                pose_attempts:base.pose_attempts,pose_errors:base.pose_errors,pose_rows:self.poseRows,
+                                pose_detected:self.poseDetected,last_video_ms:self.lastVideoMS)
+            var timing = baseTiming
+            timing.first_saved_frame_host_s = self.writerTiming.first_saved_frame_host_s
+            timing.writer_prepare_wall_ms = self.writerTiming.writer_prepare_wall_ms
+            timing.first_append_wall_ms = self.writerTiming.first_append_wall_ms
+            timing.max_append_wall_ms = self.writerTiming.max_append_wall_ms
+            timing.max_saved_pts_gap_ms = self.writerTiming.max_saved_pts_gap_ms
+            timing.writer_not_ready_drops = self.writerTiming.writer_not_ready_drops
+            final.capture_timing = timing
+            let manifest = final
+            input.markAsFinished()
+            writer.finishWriting {
+                do {
+                    guard writer.status == .completed else { throw writer.error ?? TrackError.writer("録画を確定できません。") }
+                    let json = JSONEncoder()
+                    json.dateEncodingStrategy = .iso8601
+                    json.outputFormatting = [.prettyPrinted, .sortedKeys]
+                    try json.encode(manifest).write(to:self.staging.appendingPathComponent("run.json"),options:.atomic)
+                    try FileManager.default.moveItem(at:self.staging,to:self.destination)
+                    complete(.success(self.destination))
+                } catch {
+                    try? FileManager.default.removeItem(at:self.staging)
+                    complete(.failure(error))
                 }
-                let manifest = JSONEncoder()
-                manifest.dateEncodingStrategy = .iso8601
-                manifest.outputFormatting = [.prettyPrinted, .sortedKeys]
-                try manifest.encode(self.info).write(to: self.staging.appendingPathComponent("run.json"), options: .atomic)
-                try FileManager.default.moveItem(at: self.staging, to: self.destination)
-                complete(.success(self.destination))
-            } catch {
-                try? FileManager.default.removeItem(at: self.staging)
-                complete(.failure(error))
             }
         }
     }
 
     private func closePose() {
-        if !closed {
-            try? poseFile.close()
-            closed = true
-        }
+        if !closed { try? poseFile.close(); closed = true }
     }
-
-    func abort() {
+    private func removeStaging() {
         closePose()
         if writer?.status == .writing { writer?.cancelWriting() }
-        try? FileManager.default.removeItem(at: staging)
+        try? FileManager.default.removeItem(at:staging)
     }
+    func abort() { io.async { self.removeStaging() } }
 }

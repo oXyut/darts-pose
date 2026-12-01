@@ -13,6 +13,11 @@ struct LabMessage: Codable {
 }
 
 enum LabClock {
+    static func captureHostTime(_ pts: CMTime,clock: CMClock?) -> Double? {
+        guard pts.isNumeric, let clock else { return nil }
+        let result = CMSyncConvertTime(pts,from:clock,to:CMClockGetHostTimeClock())
+        return result.isNumeric && result.seconds.isFinite ? result.seconds : nil
+    }
     static var now: Double { CMClockGetTime(CMClockGetHostTimeClock()).seconds }
     // NTP-style estimate: remote minus local, and network round-trip excluding remote processing.
     static func estimate(_ t0: Double, _ t1: Double, _ t2: Double, _ t3: Double) -> (offset: Double, rtt: Double)? {

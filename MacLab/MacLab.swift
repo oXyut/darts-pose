@@ -40,6 +40,17 @@ final class MacRecorder: NSObject, AVCaptureFileOutputRecordingDelegate {
     func stop() { queue.async { if self.output.isRecording { self.output.stopRecording() } } }
     private func ready(_ ok: Bool) { DispatchQueue.main.async { self.onReady?(ok) } }
     private func finish(_ ok: Bool) { DispatchQueue.main.async { self.onFinish?(ok) } }
+    @available(macOS 15.2, *)
+    func fileOutput(_ output: AVCaptureFileOutput,didStartRecordingTo url: URL,startPTS: CMTime,from connections: [AVCaptureConnection]) {
+        let callback = LabClock.now
+        guard let host = LabClock.captureHostTime(startPTS,clock:camera.synchronizationClock) else { return }
+        let fields = ["first_saved_frame_host_s": host,"did_start_callback_host_s":callback]
+        let sidecar = url.deletingLastPathComponent().appendingPathComponent("mac-timing.json")
+        if let data = try? JSONEncoder().encode(fields) {
+            try? data.write(to:sidecar,options:.atomic)
+        }
+    }
+
     func fileOutput(_ output: AVCaptureFileOutput, didFinishRecordingTo url: URL, from connections: [AVCaptureConnection], error: Error?) {
         let saved = error == nil || ((error as NSError?)?.userInfo[AVErrorRecordingSuccessfullyFinishedKey] as? Bool == true)
         finish(saved && FileManager.default.fileExists(atPath:url.path))
@@ -62,7 +73,9 @@ final class Control: ObservableObject {
     let recorder = MacRecorder()
     private var run: UUID?
     private var pings: [UUID:Double] = [:]
-    private var results: [(Double,Double)] = []
+    private var postPings: [UUID:(t0:Double,folder:URL)] = [:]
+    private var postBest: [URL:Double] = [:]
+    private var results: [(Double,Double,Double)] = []
     private var offset: Double?
     private var macSaved = false
     private var started = false
@@ -131,9 +144,21 @@ final class Control: ObservableObject {
     private func receive(_ m: LabMessage) {
         if m.kind == "preview-on" { phonePreviewAllowed = true; return }
         if m.kind == "preview-off" { phonePreviewAllowed = false; phoneImage = nil; return }
+        if m.kind == "pong", let id = m.id, let post = postPings.removeValue(forKey:id) {
+            if let b = m.b, let c = m.c, let best = LabClock.estimate(post.t0,b,c,LabClock.now),
+               best.rtt < postBest[post.folder,default:.infinity] {
+                postBest[post.folder] = best.rtt
+                let meta = ["phone_minus_mac_s":best.offset,"best_rtt_s":best.rtt,
+                            "mac_probe_midpoint_host_s": (post.t0+LabClock.now)/2]
+                if let data = try? JSONEncoder().encode(meta) {
+                    try? data.write(to:post.folder.appendingPathComponent("post-sync.json"),options:.atomic)
+                }
+            }
+            return
+        }
         if m.kind == "pong", let id = m.id, let t0 = pings.removeValue(forKey:id), let b = m.b, let c = m.c,
            let estimate = LabClock.estimate(t0,b,c,LabClock.now) {
-            results.append((estimate.offset,estimate.rtt))
+            results.append((estimate.offset,estimate.rtt,(t0+LabClock.now)/2))
             if let best = results.min(by:{$0.1 < $1.1}) {
                 offset = best.0
                 status = String(format:"接続済み · 最短往復 %.1f ms（映像の同期誤差ではありません）",best.1*1000)
@@ -154,7 +179,7 @@ final class Control: ObservableObject {
             .appendingPathComponent(id.uuidString,isDirectory:true)
         do {
             try FileManager.default.createDirectory(at:folder,withIntermediateDirectories:true,attributes:[.posixPermissions:0o700])
-            let meta = ["mac_requested_start_host_s":due,"phone_requested_start_host_s":due+offset,"best_rtt_s":best.1,"phone_minus_mac_s":offset]
+            let meta = ["mac_requested_start_host_s":due,"phone_requested_start_host_s":due+offset,"best_rtt_s":best.1,"phone_minus_mac_s":offset,"mac_probe_midpoint_host_s":best.2]
             try JSONEncoder().encode(meta).write(to:folder.appendingPathComponent("sync-request.json"),options:.atomic)
         } catch { status = "保存先を作成できませんでした"; return }
         directory = folder; files = []; macSaved = false; started = false; phoneArmed = false
@@ -196,7 +221,24 @@ final class Control: ObservableObject {
         } catch { status = "iPhoneのファイルを保存できませんでした" }
     }
     private func checkComplete() {
-        if macSaved && Set(files) == expected { busy = false; run = nil; status = "両方の録画を保存済み。同期精度は別途測定してください。" }
+        guard run != nil, macSaved, Set(files) == expected else { return }
+        busy = false; run = nil; status = "両方の録画を保存済み。同期精度は別途測定してください。"
+        if let directory, paired { probeAfterTransfer(directory) }
+    }
+
+    private func probeAfterTransfer(_ folder: URL) {
+        for i in 0..<5 {
+            DispatchQueue.main.asyncAfter(deadline:.now()+Double(i)*0.12) {
+                guard self.paired, self.directory == folder, !self.busy else { return }
+                let id = UUID(), now = LabClock.now
+                self.postPings[id] = (now,folder)
+                self.peer.send(.init(kind:"ping",id:id,a:now))
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline:.now()+2) {
+            self.postPings = self.postPings.filter { $0.value.folder != folder }
+            self.postBest.removeValue(forKey:folder)
+        }
     }
 }
 

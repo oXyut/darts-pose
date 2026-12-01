@@ -31,6 +31,7 @@ struct RunInfo: Codable {
     var pose_rows = 0
     var pose_detected = 0
     var last_video_ms = 0
+    var capture_timing: CaptureTiming?
 }
 struct Telemetry {
     var camera = 0.0
@@ -161,6 +162,7 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
         generation += 1
         latestLatency = 0
         reassertedPortrait = false
+        lastCameraDimensions = nil
         count = 0; callbacks = 0; lost = 0
         statsStart = ProcessInfo.processInfo.systemUptime
         session.startRunning()
@@ -336,6 +338,8 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
         }
     }
 
+    private var lastCameraDimensions: (Int,Int)?
+    private var labPrepared: Take?
     private var labID: UUID?
     private var labCompletion: ((URL?) -> Void)?
 
@@ -345,18 +349,25 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
             guard self.active, self.take == nil, !self.writing, self.labID == nil, wait.isFinite, wait >= 0.25, wait <= 5 else {
                 DispatchQueue.main.async { accepted(false) }; return
             }
+            guard let (w,h) = self.lastCameraDimensions else { DispatchQueue.main.async { accepted(false) }; return }
+            do {
+                let prepared = try Take(root:self.root,targetFPS:self.limit,captureFPS:self.requestedCaptureFPS,
+                                        cameraPosition:self.position == .front ? "front" : "back",plannedStart:due)
+                prepared.prewarm(width:w,height:h)
+                self.labPrepared = prepared
+            } catch { DispatchQueue.main.async { accepted(false) }; self.report(error); return }
             self.labID = id; self.labCompletion = completed
-            self.capture.asyncAfter(deadline: .now() + wait) {
+            self.capture.asyncAfter(deadline: .now() + max(0,due-LabClock.now)) {
                 guard self.labID == id else { return }
-                guard self.active, self.take == nil, !self.writing else { self.finishLab(nil); return }
-                do {
-                    self.take = try Take(root: self.root, targetFPS: self.limit, captureFPS: self.requestedCaptureFPS,
-                                         cameraPosition: self.position == .front ? "front" : "back")
-                    DispatchQueue.main.async { self.recording = true }
-                    self.capture.asyncAfter(deadline: .now() + 30) {
-                        if self.labID == id { self.finishCurrent() }
-                    }
-                } catch { self.finishLab(nil); self.report(error) }
+                guard self.active, self.take == nil, !self.writing, let prepared = self.labPrepared else {
+                    self.finishLab(nil); return
+                }
+                self.labPrepared = nil
+                self.take = prepared
+                DispatchQueue.main.async { self.recording = true }
+                self.capture.asyncAfter(deadline: .now() + 30) {
+                    if self.labID == id { self.finishCurrent() }
+                }
             }
             DispatchQueue.main.async { accepted(true) }
         }
@@ -371,6 +382,7 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
 
     private func finishLab(_ url: URL?) {
         let callback = labCompletion
+        labPrepared?.abort(); labPrepared = nil
         labID = nil; labCompletion = nil
         if let callback { DispatchQueue.main.async { callback(url) } }
     }
@@ -411,7 +423,8 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
     func captureOutput(_ output: AVCaptureOutput, didDrop sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
         guard active, connection === self.output.connection(with: .video) else { return }
         lost += 1
-        take?.info.camera_dropped += 1
+        let reason = CMGetAttachment(sampleBuffer,key:kCMSampleBufferAttachmentKey_DroppedFrameReason,attachmentModeOut:nil) as? String ?? "unknown"
+        take?.noteDrop(reason)
     }
 
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
@@ -435,18 +448,11 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
             return
         }
         reassertedPortrait = false
-        let current = take
-        var videoT: Int?
-        if let current {
-            do { videoT = try current.appendVideo(sampleBuffer, pts: pts, width: width, height: height) }
-            catch {
-                take = nil
-                current.abort()
-                finishLab(nil)
-                DispatchQueue.main.async { self.recording = false }
-                report(error)
-            }
-        }
+        lastCameraDimensions = (width,height)
+        let capturedTake = take
+        let host = LabClock.captureHostTime(pts,clock:session.synchronizationClock)
+        let ticket = capturedTake?.offerVideo(sampleBuffer,pts:pts,width:width,height:height,
+                                               hostPTS:host,callbackHost:LabClock.now)
         let now = ProcessInfo.processInfo.systemUptime
         let elapsed = now - statsStart
         if elapsed >= 1 {
@@ -470,8 +476,6 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
         }
         inFlight = true
         let currentGeneration = generation
-        let capturedTake = take
-        let alignedTime = videoT
         capturedTake?.info.pose_attempts += 1
         inference.async {
             let start = ProcessInfo.processInfo.systemUptime
@@ -501,15 +505,8 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
                 switch outcome {
                 case .success(let points):
                     self.callbacks += 1
-                    if let capturedTake, self.take === capturedTake, let alignedTime {
-                        do { try capturedTake.appendPose(PoseFrame(t_ms: alignedTime, inference_ms: latency, joints: points)) }
-                        catch {
-                            self.take = nil
-                            capturedTake.abort()
-                            self.finishLab(nil)
-                            DispatchQueue.main.async { self.recording = false }
-                            self.report(error)
-                        }
+                    if let capturedTake, self.take === capturedTake, let ticket {
+                        capturedTake.appendPose(points,latency:latency,ticket:ticket)
                     }
                     DispatchQueue.main.async {
                         self.preview = previewImage.map { AlignedPreview(image: $0, joints: points) }
