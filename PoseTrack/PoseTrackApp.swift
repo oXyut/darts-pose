@@ -7,32 +7,6 @@ struct PoseTrackApp: App {
     var body: some Scene { WindowGroup { Studio() } }
 }
 
-struct Preview: UIViewRepresentable {
-    let session: AVCaptureSession
-
-    final class LayerView: UIView {
-        override class var layerClass: AnyClass { AVCaptureVideoPreviewLayer.self }
-        var preview: AVCaptureVideoPreviewLayer { layer as! AVCaptureVideoPreviewLayer }
-    }
-
-    func makeUIView(context: Context) -> LayerView {
-        let v = LayerView()
-        v.preview.videoGravity = .resizeAspect
-        v.preview.session = session
-        return v
-    }
-
-    func updateUIView(_ view: LayerView, context: Context) {
-        if let c = view.preview.connection {
-            if c.isVideoRotationAngleSupported(90) { c.videoRotationAngle = 90 }
-            if c.isVideoMirroringSupported {
-                c.automaticallyAdjustsVideoMirroring = false
-                c.isVideoMirrored = false
-            }
-        }
-    }
-}
-
 struct Skeleton: View {
     let joints: [Joint]
     let frame: CGSize
@@ -88,10 +62,18 @@ struct Studio: View {
 
             ZStack {
                 Color.black
-                Preview(session: tracker.session)
-                Skeleton(joints: tracker.joints, frame: tracker.frameSize)
+                if let preview = tracker.preview {
+                    Image(decorative: preview.image, scale: 1, orientation: .up)
+                        .resizable().scaledToFit()
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .accessibilityHidden(true)
+                    Skeleton(joints: preview.joints, frame: CGSize(width: preview.image.width, height: preview.image.height))
+                } else if tracker.ready {
+                    ProgressView("映像を待機中").font(.footnote)
+                }
                 if !tracker.ready {
                     Button("カメラを開始") { tracker.start() }.buttonStyle(.borderedProminent)
+                        .disabled(tracker.switchingCamera)
                         .accessibilityIdentifier("startCamera")
                 }
                 if tracker.recording {
@@ -113,9 +95,30 @@ struct Studio: View {
                 metric("入力落ち", "\(tracker.stats.drops)")
             }.accessibilityIdentifier("metrics")
 
+            HStack {
+                Text("カメラ").font(.caption).foregroundStyle(.secondary)
+                Picker("カメラ", selection: Binding(get: { tracker.frontCamera }, set: { tracker.setCamera(front: $0) })) {
+                    Text("背面").tag(false)
+                    Text("前面").tag(true)
+                }.pickerStyle(.segmented)
+                    .disabled(tracker.recording || tracker.saving || tracker.switchingCamera)
+                    .accessibilityIdentifier("cameraSide")
+            }
+            HStack {
+                Text("撮影").font(.caption).foregroundStyle(.secondary)
+                Picker("撮影FPS", selection: Binding(get: { tracker.captureFPS }, set: { tracker.setCaptureRate($0) })) {
+                    ForEach([30, 60, 120], id: \.self) { Text("\($0) FPS").tag($0) }
+                }.pickerStyle(.segmented).disabled(tracker.ready || tracker.saving || tracker.switchingCamera)
+                if tracker.ready && !tracker.recording && !tracker.saving {
+                    Button("カメラ停止") { tracker.suspend() }.font(.caption)
+                }
+            }
+            HStack {
+                Text("推論上限").font(.caption).foregroundStyle(.secondary)
             Picker("推論上限", selection: Binding(get: { tracker.targetFPS }, set: { tracker.setRate($0) })) {
                 ForEach([10, 20, 30], id: \.self) { Text("\($0) FPS").tag($0) }
             }.pickerStyle(.segmented).disabled(tracker.recording || tracker.saving)
+            }
 
             Button {
                 if tracker.recording { tracker.endRecording() } else { tracker.beginRecording() }
@@ -125,7 +128,7 @@ struct Studio: View {
                     .font(.headline).frame(maxWidth: .infinity).padding(.vertical, 6)
             }.buttonStyle(.borderedProminent)
                 .tint(tracker.recording ? .red : .mint)
-                .disabled(!tracker.ready || tracker.saving)
+                .disabled(!tracker.ready || tracker.saving || tracker.switchingCamera)
                 .accessibilityIdentifier("record")
         }
         .padding()
