@@ -365,7 +365,7 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
     func labStop(id: UUID) {
         capture.async {
             guard self.labID == id else { return }
-            if self.take != nil { self.finishCurrent() } else { self.finishLab(nil) }
+            if self.take != nil { self.finishCurrent() } else if !self.writing { self.finishLab(nil) }
         }
     }
 
