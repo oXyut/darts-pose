@@ -428,7 +428,10 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
     }
 
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
-        guard active, connection === self.output.connection(with: .video), let model, let pixel = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        guard active, connection === self.output.connection(with: .video) else { return }
+        let callbackHost = LabClock.now
+        take?.noteRawCallback(host:callbackHost)
+        guard let model, let pixel = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
         guard pts.isNumeric else { return }
         count += 1
@@ -436,6 +439,7 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
         // Never draw landscape coordinates over a portrait preview or save a mismatched take.
         // Apply orientation once more if the first buffers were queued before reconfiguration.
         if width > height {
+            take?.noteOrientationRejection()
             if !reassertedPortrait {
                 reassertedPortrait = true
                 Self.setPortrait(connection)
@@ -452,7 +456,7 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
         let capturedTake = take
         let host = LabClock.captureHostTime(pts,clock:session.synchronizationClock)
         let ticket = capturedTake?.offerVideo(sampleBuffer,pts:pts,width:width,height:height,
-                                               hostPTS:host,callbackHost:LabClock.now)
+                                               hostPTS:host,callbackHost:callbackHost)
         let now = ProcessInfo.processInfo.systemUptime
         let elapsed = now - statsStart
         if elapsed >= 1 {

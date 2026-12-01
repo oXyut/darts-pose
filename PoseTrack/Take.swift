@@ -11,6 +11,10 @@ struct CaptureTiming: Codable {
     var requested_start_host_s: Double?
     var first_saved_frame_host_s: Double?
     var first_camera_callback_host_s: Double?
+    var first_raw_callback_host_s: Double?
+    var raw_callbacks: Int? = 0
+    var orientation_rejected_callbacks: Int? = 0
+    var max_raw_callback_gap_ms: Double? = 0
     var writer_prepare_wall_ms: Double?
     var first_append_wall_ms: Double?
     var max_append_wall_ms = 0.0
@@ -26,13 +30,14 @@ final class Take {
     // Mutated only on Pipeline's capture queue, then copied when finishing.
     var info: RunInfo
     private var captureTiming: CaptureTiming
+    private var lastRawCallback: Double?
     private var lastCapturePTS: Double?
     private var lastCaptureCallback: Double?
     private let staging: URL
     private let destination: URL
     private let poseFile: FileHandle
     private let encoder = JSONEncoder()
-    private let io = DispatchQueue(label:"posetrack.writer",qos:.userInitiated)
+    private let io: DispatchQueue
     private let capacity = DispatchSemaphore(value:2)
     private var writer: AVAssetWriter?
     private var input: AVAssetWriterInput?
@@ -49,7 +54,9 @@ final class Take {
     private var failure: Error?
     private var closed = false
 
-    init(root: URL, targetFPS: Int, captureFPS: Int, cameraPosition: String, plannedStart: Double? = nil) throws {
+    init(root: URL, targetFPS: Int, captureFPS: Int, cameraPosition: String, plannedStart: Double? = nil,
+         writerQueue: DispatchQueue = DispatchQueue(label:"posetrack.writer",qos:.userInitiated)) throws {
+        io = writerQueue
         let fm = FileManager.default
         try fm.createDirectory(at: root, withIntermediateDirectories: true)
         let now = Date()
@@ -92,6 +99,19 @@ final class Take {
         w.add(i)
         guard w.startWriting() else { throw w.error ?? TrackError.writer("開始できません。") }
         writer = w; input = i; writerWidth = width; writerHeight = height
+    }
+
+    func noteRawCallback(host: Double) {
+        captureTiming.raw_callbacks = (captureTiming.raw_callbacks ?? 0) + 1
+        if captureTiming.first_raw_callback_host_s == nil { captureTiming.first_raw_callback_host_s = host }
+        if let prior = lastRawCallback {
+            captureTiming.max_raw_callback_gap_ms = max(captureTiming.max_raw_callback_gap_ms ?? 0,(host-prior)*1000)
+        }
+        lastRawCallback = host
+    }
+
+    func noteOrientationRejection() {
+        captureTiming.orientation_rejected_callbacks = (captureTiming.orientation_rejected_callbacks ?? 0) + 1
     }
 
     func noteDrop(_ reason: String) {
