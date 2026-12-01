@@ -1,0 +1,208 @@
+import AVFoundation
+import AppKit
+import SwiftUI
+
+final class MacRecorder: NSObject, AVCaptureFileOutputRecordingDelegate {
+    private let queue = DispatchQueue(label: "mac.capture")
+    private let camera = AVCaptureSession()
+    private let output = AVCaptureMovieFileOutput()
+    var onReady: ((Bool) -> Void)?
+    var onFinish: ((Bool) -> Void)?
+
+    func prepare() {
+        AVCaptureDevice.requestAccess(for: .video) { ok in
+            self.queue.async {
+                guard ok else { self.ready(false); return }
+                if self.camera.inputs.isEmpty {
+                    guard let device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .unspecified)
+                            ?? AVCaptureDevice.default(for: .video),
+                          let input = try? AVCaptureDeviceInput(device: device),
+                          self.camera.canAddInput(input), self.camera.canAddOutput(self.output)
+                    else { self.ready(false); return }
+                    self.camera.beginConfiguration()
+                    if self.camera.canSetSessionPreset(.hd1280x720) { self.camera.sessionPreset = .hd1280x720 }
+                    self.camera.addInput(input); self.camera.addOutput(self.output)
+                    self.camera.commitConfiguration()
+                }
+                self.camera.startRunning(); self.ready(self.camera.isRunning)
+            }
+        }
+    }
+    func start(at url: URL) {
+        queue.async {
+            guard self.camera.isRunning, !self.output.isRecording else { self.finish(false); return }
+            self.output.maxRecordedDuration = CMTime(seconds: 30, preferredTimescale: 600)
+            self.output.startRecording(to: url, recordingDelegate: self)
+        }
+    }
+    func stop() { queue.async { if self.output.isRecording { self.output.stopRecording() } } }
+    private func ready(_ ok: Bool) { DispatchQueue.main.async { self.onReady?(ok) } }
+    private func finish(_ ok: Bool) { DispatchQueue.main.async { self.onFinish?(ok) } }
+    func fileOutput(_ output: AVCaptureFileOutput, didFinishRecordingTo url: URL, from connections: [AVCaptureConnection], error: Error?) {
+        let saved = error == nil || ((error as NSError?)?.userInfo[AVErrorRecordingSuccessfullyFinishedKey] as? Bool == true)
+        finish(saved && FileManager.default.fileExists(atPath:url.path))
+    }
+}
+
+final class Control: ObservableObject {
+    @Published var code = ""
+    @Published var status = "Macカメラの準備とペアリングをしてください"
+    @Published var paired = false
+    @Published var cameraReady = false
+    @Published var busy = false
+    @Published var canStop = false
+    @Published var files: [String] = []
+    @Published var directory: URL?
+    let peer = LabPeer()
+    let recorder = MacRecorder()
+    private var run: UUID?
+    private var pings: [UUID:Double] = [:]
+    private var results: [(Double,Double)] = []
+    private var offset: Double?
+    private var macSaved = false
+    private var started = false
+    private var phoneArmed = false
+    private let expected = Set(["landmarks.ndjson","run.json","video.mov"])
+    var canStart: Bool { paired && cameraReady && offset != nil && !busy }
+
+    init() {
+        peer.onReady = { [weak self] ok in
+            guard let self else { return }
+            self.paired = ok
+            if ok { self.code = ""; self.sync() }
+            else { self.offset = nil; self.status = self.busy ? "切断 · 各端末で録画を続けます（最長30秒）" : "iPhoneとの接続が切れました" }
+        }
+        peer.onError = { [weak self] in self?.status = $0 }
+        peer.onMessage = { [weak self] in self?.receive($0) }
+        peer.onFile = { [weak self] in self?.receiveFile($0,$1) }
+        recorder.onReady = { [weak self] ok in self?.cameraReady = ok; if !ok { self?.status = "Macカメラの準備に失敗。カメラ権限を確認してください。" } }
+        recorder.onFinish = { [weak self] ok in
+            guard let self else { return }
+            self.macSaved = ok
+            self.canStop = false
+            if !ok { self.status = "Mac動画の保存に失敗。iPhoneの記録は独立して保存されます。" }
+            else { self.checkComplete() }
+        }
+    }
+    func pair() {
+        guard !busy else { return }
+        paired = false; offset = nil
+        code = (0..<6).map { _ in String(format:"%02X", UInt8.random(in:0...255)) }.joined()
+        peer.host(code:code); status = "iPhone側でこのコードを入力してください"
+    }
+    func sync() {
+        offset = nil; pings = [:]; results = []
+        status = "時刻差を測定中"
+        for i in 0..<5 {
+            DispatchQueue.main.asyncAfter(deadline:.now()+Double(i)*0.12) {
+                guard self.paired else { return }
+                let id = UUID(), now = LabClock.now
+                self.pings[id] = now
+                self.peer.send(.init(kind:"ping",id:id,a:now))
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline:.now()+1.5) {
+            if self.offset == nil && self.paired { self.status = "時刻差を測れませんでした。再計測を押してください。" }
+        }
+    }
+    private func receive(_ m: LabMessage) {
+        if m.kind == "pong", let id = m.id, let t0 = pings.removeValue(forKey:id), let b = m.b, let c = m.c,
+           let estimate = LabClock.estimate(t0,b,c,LabClock.now) {
+            results.append((estimate.offset,estimate.rtt))
+            if let best = results.min(by:{$0.1 < $1.1}) {
+                offset = best.0
+                status = String(format:"接続済み · 最短往復 %.1f ms（映像の同期誤差ではありません）",best.1*1000)
+            }
+            return
+        }
+        guard let run, run == m.id else { return }
+        if m.kind == "armed" { phoneArmed = true }
+        if m.kind == "rejected" || m.kind == "failed" {
+            status = "iPhoneは録画を完了できませんでした"
+            if !started { busy = false; self.run = nil }
+        }
+    }
+    func begin() {
+        guard canStart, let offset, let best = results.min(by:{$0.1 < $1.1}) else { return }
+        let id = UUID(), due = LabClock.now + 3
+        let folder = URL.documentsDirectory.appendingPathComponent("PoseTrack-Lab",isDirectory:true)
+            .appendingPathComponent(id.uuidString,isDirectory:true)
+        do {
+            try FileManager.default.createDirectory(at:folder,withIntermediateDirectories:true,attributes:[.posixPermissions:0o700])
+            let meta = ["mac_requested_start_host_s":due,"phone_requested_start_host_s":due+offset,"best_rtt_s":best.1,"phone_minus_mac_s":offset]
+            try JSONEncoder().encode(meta).write(to:folder.appendingPathComponent("sync-request.json"),options:.atomic)
+        } catch { status = "保存先を作成できませんでした"; return }
+        directory = folder; files = []; macSaved = false; started = false; phoneArmed = false
+        run = id; busy = true
+        guard peer.send(.init(kind:"start",id:id,a:due+offset)) else { busy = false; run = nil; return }
+        status = "3秒後に開始予定。iPhoneの準備応答を待っています"
+        DispatchQueue.main.asyncAfter(deadline:.now()+max(0,due-LabClock.now)) {
+            guard self.run == id else { return }
+            guard self.phoneArmed else {
+                self.peer.send(.init(kind:"stop",id:id))
+                self.busy = false; self.run = nil; self.status = "準備応答なし。Mac録画は開始しませんでした"; return
+            }
+            self.started = true; self.canStop = true; self.status = "収録中 · 最長30秒"
+            self.recorder.start(at:folder.appendingPathComponent("mac.mov"))
+        }
+        DispatchQueue.main.asyncAfter(deadline:.now()+90) {
+            guard self.run == id && self.busy else { return }
+            self.busy = false; self.canStop = false; self.run = nil
+            self.status = "検証を終了: 未受信のファイルがあります。端末側の記録を確認してください。"
+        }
+    }
+    func stop() {
+        guard canStop, let run else { return }
+        canStop = false
+        recorder.stop(); peer.send(.init(kind:"stop",id:run))
+        status = "保存と転送を待っています"
+    }
+    private func receiveFile(_ name: String,_ source: URL) {
+        guard let run, let directory, name.hasPrefix(run.uuidString+"-") else { return }
+        let file = String(name.dropFirst(run.uuidString.count+1))
+        guard expected.contains(file), !files.contains(file) else { return }
+        do {
+            let bytes = try source.resourceValues(forKeys:[.fileSizeKey]).fileSize ?? 0
+            guard bytes > 0, bytes <= (file == "video.mov" ? 512_000_000 : 12_000_000) else { return }
+            try FileManager.default.copyItem(at:source,to:directory.appendingPathComponent("iphone-"+file))
+            files = files + [file]
+            if Set(files) == expected { peer.send(.init(kind:"received",id:run)) }
+            checkComplete()
+        } catch { status = "iPhoneのファイルを保存できませんでした" }
+    }
+    private func checkComplete() {
+        if macSaved && Set(files) == expected { busy = false; run = nil; status = "両方の録画を保存済み。同期精度は別途測定してください。" }
+    }
+}
+
+@main
+struct PoseMacLab: App {
+    @StateObject var lab = Control()
+    var body: some Scene {
+        WindowGroup("PoseTrack · Mac検証") {
+            VStack(alignment:.leading,spacing:14) {
+                Text("Mac × iPhone 収録ラボ").font(.largeTitle.bold())
+                Text("同一ネットワークで接続。カメラ映像は録画中に配信しません。").foregroundStyle(.secondary)
+                HStack {
+                    Button(lab.cameraReady ? "Macカメラ準備済み" : "Macカメラを準備") { lab.recorder.prepare() }.disabled(lab.cameraReady)
+                    Button("接続コードを表示") { lab.pair() }.disabled(lab.busy)
+                    if !lab.code.isEmpty { Text(lab.code).monospaced().textSelection(.enabled) }
+                }
+                HStack {
+                    Button("3秒後に両方を録画") { lab.begin() }.buttonStyle(.borderedProminent).disabled(!lab.canStart)
+                    Button("停止して回収") { lab.stop() }.disabled(!lab.canStop)
+                    Button("時刻差を再計測") { lab.sync() }.disabled(!lab.paired || lab.busy)
+                }
+                Text(lab.status)
+                if let dir = lab.directory {
+                    HStack {
+                        Button("Finderで記録を確認") { NSWorkspace.shared.open(dir) }
+                        if !lab.files.isEmpty { Text("iPhone: \(lab.files.count) / 3").monospacedDigit() }
+                    }
+                }
+                Spacer(minLength:0)
+                Text("録画は最大30秒。実際に両映像が何ms揃うかは、同じ光の合図を撮影して検証します。").font(.footnote).foregroundStyle(.secondary)
+            }.padding(24).frame(minWidth:560,minHeight:300)
+        }
+    }
+}

@@ -315,7 +315,7 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
 
     func suspend() {
         capture.async {
-            if self.take != nil { self.finishCurrent() }
+            if self.take != nil { self.finishCurrent() } else if !self.writing { self.finishLab(nil) }
             self.active = false
             self.generation += 1
             if self.session.isRunning { self.session.stopRunning() }
@@ -336,9 +336,48 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
         }
     }
 
+    private var labID: UUID?
+    private var labCompletion: ((URL?) -> Void)?
+
+    func labStart(id: UUID, due: Double, accepted: @escaping (Bool) -> Void, completed: @escaping (URL?) -> Void) {
+        capture.async {
+            let wait = due - LabClock.now
+            guard self.active, self.take == nil, !self.writing, self.labID == nil, wait.isFinite, wait >= 0.25, wait <= 5 else {
+                DispatchQueue.main.async { accepted(false) }; return
+            }
+            self.labID = id; self.labCompletion = completed
+            self.capture.asyncAfter(deadline: .now() + wait) {
+                guard self.labID == id else { return }
+                guard self.active, self.take == nil, !self.writing else { self.finishLab(nil); return }
+                do {
+                    self.take = try Take(root: self.root, targetFPS: self.limit, captureFPS: self.requestedCaptureFPS,
+                                         cameraPosition: self.position == .front ? "front" : "back")
+                    DispatchQueue.main.async { self.recording = true }
+                    self.capture.asyncAfter(deadline: .now() + 30) {
+                        if self.labID == id { self.finishCurrent() }
+                    }
+                } catch { self.finishLab(nil); self.report(error) }
+            }
+            DispatchQueue.main.async { accepted(true) }
+        }
+    }
+
+    func labStop(id: UUID) {
+        capture.async {
+            guard self.labID == id else { return }
+            if self.take != nil { self.finishCurrent() } else { self.finishLab(nil) }
+        }
+    }
+
+    private func finishLab(_ url: URL?) {
+        let callback = labCompletion
+        labID = nil; labCompletion = nil
+        if let callback { DispatchQueue.main.async { callback(url) } }
+    }
+
     func beginRecording() {
         capture.async {
-            guard self.active, self.take == nil, !self.writing else { return }
+            guard self.active, self.take == nil, !self.writing, self.labID == nil else { return }
             do {
                 self.take = try Take(root: self.root, targetFPS: self.limit, captureFPS: self.requestedCaptureFPS, cameraPosition: self.position == .front ? "front" : "back")
                 DispatchQueue.main.async { self.recording = true }
@@ -356,6 +395,10 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
         take.finish { result in
             self.capture.async {
                 self.writing = false
+                switch result {
+                case .success(let url): self.finishLab(url)
+                case .failure: self.finishLab(nil)
+                }
                 DispatchQueue.main.async {
                     self.saving = false
                     self.refresh()
@@ -399,6 +442,7 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
             catch {
                 take = nil
                 current.abort()
+                finishLab(nil)
                 DispatchQueue.main.async { self.recording = false }
                 report(error)
             }
@@ -462,6 +506,7 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
                         catch {
                             self.take = nil
                             capturedTake.abort()
+                            self.finishLab(nil)
                             DispatchQueue.main.async { self.recording = false }
                             self.report(error)
                         }

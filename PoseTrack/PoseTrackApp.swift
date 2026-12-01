@@ -46,6 +46,8 @@ struct Studio: View {
     @StateObject private var tracker = Pipeline()
     @Environment(\.scenePhase) private var phase
     @State private var showRuns = false
+    @State private var showLab = false
+    @StateObject private var lab = PhoneLab()
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -55,6 +57,7 @@ struct Studio: View {
                     Text("BLAZEPOSE · DEVICE LAB").font(.caption2.monospaced()).foregroundStyle(.mint)
                 }
                 Spacer()
+                Button("Mac連携") { lab.pipeline = tracker; showLab = true }.font(.caption)
                 Button { showRuns = true } label: {
                     Label("記録", systemImage: "folder").font(.subheadline)
                 }.accessibilityIdentifier("runs")
@@ -136,6 +139,7 @@ struct Studio: View {
         .onChange(of: phase) { _, next in
             if next == .background { tracker.suspend() }
         }
+        .sheet(isPresented: $showLab) { PhoneLabView(lab: lab, pipeline: tracker) }
         .sheet(isPresented: $showRuns) { runs }
         .alert("PoseTrack", isPresented: Binding(get: { tracker.error != nil }, set: { if !$0 { tracker.error = nil } })) {
             Button("閉じる", role: .cancel) { tracker.error = nil }
