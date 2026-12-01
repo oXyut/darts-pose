@@ -1,5 +1,6 @@
 import AVFoundation
 import Combine
+import CoreImage
 import Foundation
 import MediaPipeTasksVision
 
@@ -16,9 +17,11 @@ struct PoseFrame: Codable {
 struct RunInfo: Codable {
     let schema_version = 1
     let model = "pose_landmarker_lite"
+    let camera_position: String
     let coordinate_space = "normalized_unmirrored_portrait"
     let start_utc: Date
-    let target_pose_fps, width, height: Int
+    let target_pose_fps, requested_capture_fps, width, height: Int
+    var pose_busy_skips = 0
     var camera_frames = 0
     var camera_dropped = 0
     var video_frames = 0
@@ -36,12 +39,14 @@ struct Telemetry {
     var latency = 0.0
 }
 enum TrackError: LocalizedError {
-    case noCamera, cameraDenied, noModel, badCapture, noFrames, writer(String), interrupted
+    case noCamera, cameraDenied, noModel, badCapture, unsupportedFPS(Int), unexpectedOrientation, noFrames, writer(String), interrupted
     var errorDescription: String? {
         switch self {
-        case .noCamera: return "背面カメラが見つかりません。iPhone実機で実行してください。"
+        case .noCamera: return "選択したカメラが見つかりません。iPhone実機で実行してください。"
         case .cameraDenied: return "設定でPoseTrackのカメラアクセスを許可してください。"
         case .noModel: return "モデルがありません。Macで tools/fetch-model.sh を実行して再ビルドしてください。"
+        case .unsupportedFPS(let fps): return "選択したカメラには \(fps) FPS の対応フォーマットがありません。別のFPSを選んでください。"
+        case .unexpectedOrientation: return "カメラが縦向きの映像を返しませんでした。カメラを停止して、iPhoneを縦にして開始してください。"
         case .badCapture: return "カメラを構成できませんでした。"
         case .noFrames: return "録画フレームがありません。少し待ってから停止してください。"
         case .writer(let reason): return "保存に失敗: \(reason)"
@@ -50,24 +55,40 @@ enum TrackError: LocalizedError {
     }
 }
 
+struct AlignedPreview {
+    let image: CGImage
+    let joints: [Joint]
+}
+
 final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     let session = AVCaptureSession()
     @Published private(set) var ready = false
     @Published private(set) var recording = false
     @Published private(set) var saving = false
-    @Published private(set) var joints: [Joint] = []
-    @Published private(set) var frameSize = CGSize(width: 720, height: 1280)
+    @Published private(set) var preview: AlignedPreview?
+    var joints: [Joint] { preview?.joints ?? [] }
     @Published private(set) var stats = Telemetry()
     @Published private(set) var runs: [URL] = []
     @Published var error: String?
     @Published private(set) var targetFPS = 20
+    @Published private(set) var captureFPS = 30
+    @Published private(set) var frontCamera = false
+    @Published private(set) var switchingCamera = false
 
     // The capture callbacks and all capture/recording mutations use this queue.
     private let capture = DispatchQueue(label: "pose.capture", qos: .userInitiated)
+    private let inference = DispatchQueue(label: "pose.inference", qos: .userInitiated)
+    private lazy var previewRenderer = CIContext(options: [.cacheIntermediates: false])
+    private var inFlight = false
+    private var generation = 0
+    private var requestedCaptureFPS = 30
+    private var position: AVCaptureDevice.Position = .back
+    private var latestLatency = 0.0
+    private var reassertedPortrait = false
     private let output = AVCaptureVideoDataOutput()
     private var model: PoseLandmarker?
     private var take: Take?
-    private var configured = false
+    private var camera: AVCaptureDevice?
     private var active = false
     private var writing = false
     private var epoch: CMTime?
@@ -117,65 +138,190 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
 
     private func enqueueStart() {
         capture.async {
+            guard !self.active else { return }
+            do { try self.startCamera() } catch { self.report(error) }
+        }
+    }
+
+    private func startCamera() throws {
+        if camera == nil { try configure() }
+        try applyCaptureFormat()
+        guard let path = Bundle.main.path(forResource: "pose_landmarker_lite", ofType: "task") else {
+            throw TrackError.noModel
+        }
+        let options = PoseLandmarkerOptions()
+        options.baseOptions.modelAssetPath = path
+        options.baseOptions.delegate = .CPU
+        options.runningMode = .video
+        options.numPoses = 1
+        model = try PoseLandmarker(options: options)
+        epoch = nil
+        lastPoseMS = -1_000_000
+        nextPoseMS = nil
+        generation += 1
+        latestLatency = 0
+        reassertedPortrait = false
+        count = 0; callbacks = 0; lost = 0
+        statsStart = ProcessInfo.processInfo.systemUptime
+        session.startRunning()
+        guard session.isRunning, let connection = output.connection(with: .video) else {
+            if session.isRunning { session.stopRunning() }
+            throw TrackError.badCapture
+        }
+        guard Self.setPortrait(connection) else {
+            session.stopRunning()
+            throw TrackError.badCapture
+        }
+        active = true
+        DispatchQueue.main.async { self.ready = true }
+    }
+
+    func setCamera(front: Bool) {
+        guard !switchingCamera else { return }
+        switchingCamera = true
+        capture.async {
+            defer { DispatchQueue.main.async { self.switchingCamera = false } }
+            let chosen: AVCaptureDevice.Position = front ? .front : .back
+            guard self.take == nil, !self.writing, self.position != chosen else { return }
+            guard let device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: chosen)
+                ?? (front ? AVCaptureDevice.default(.builtInTrueDepthCamera, for: .video, position: .front) : nil)
+            else { self.report(TrackError.noCamera); return }
+            let previousPosition = self.position
+            let previousFPS = self.requestedCaptureFPS
+            let nextFPS = self.format(on: device, rate: previousFPS) != nil ? previousFPS : 30
+            guard self.format(on: device, rate: nextFPS) != nil else {
+                self.report(TrackError.unsupportedFPS(nextFPS)); return
+            }
+            let resume = self.active
+            self.resetCamera()
+            self.position = chosen
+            self.requestedCaptureFPS = nextFPS
             do {
-                if self.active { return }
-                if !self.configured { try self.configure() }
-                guard let path = Bundle.main.path(forResource: "pose_landmarker_lite", ofType: "task") else {
-                    throw TrackError.noModel
+                if resume { try self.startCamera() }
+                DispatchQueue.main.async {
+                    self.frontCamera = front
+                    self.captureFPS = nextFPS
                 }
-                let options = PoseLandmarkerOptions()
-                options.baseOptions.modelAssetPath = path
-                options.baseOptions.delegate = .CPU
-                options.runningMode = .video
-                options.numPoses = 1
-                self.model = try PoseLandmarker(options: options)
-                self.epoch = nil
-                self.lastPoseMS = -1_000_000
-                self.nextPoseMS = nil
-                self.count = 0; self.callbacks = 0; self.lost = 0
-                self.statsStart = ProcessInfo.processInfo.systemUptime
-                self.session.startRunning()
-                guard self.session.isRunning else { throw TrackError.badCapture }
-                self.active = true
-                DispatchQueue.main.async { self.ready = true }
-            } catch { self.report(error) }
+            } catch {
+                self.resetCamera()
+                self.position = previousPosition
+                self.requestedCaptureFPS = previousFPS
+                if resume {
+                    do { try self.startCamera() } catch { self.report(error); return }
+                }
+                self.report(error)
+            }
+        }
+    }
+
+    private func resetCamera() {
+        active = false
+        generation += 1
+        output.setSampleBufferDelegate(nil, queue: nil)
+        if session.isRunning { session.stopRunning() }
+        session.beginConfiguration()
+        if session.outputs.contains(where: { $0 === output }) { session.removeOutput(output) }
+        session.inputs.forEach { session.removeInput($0) }
+        session.commitConfiguration()
+        camera = nil
+        model = nil
+        DispatchQueue.main.async {
+            self.ready = false; self.preview = nil; self.stats = Telemetry()
         }
     }
 
     private func configure() throws {
-        guard let device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back)
+        guard let device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: position)
+            ?? (position == .front ? AVCaptureDevice.default(.builtInTrueDepthCamera, for: .video, position: .front) : nil)
         else { throw TrackError.noCamera }
         let input = try AVCaptureDeviceInput(device: device)
         session.beginConfiguration()
         defer { session.commitConfiguration() }
-        guard session.canSetSessionPreset(.hd1280x720), session.canAddInput(input), session.canAddOutput(output)
+        guard session.canAddInput(input), session.canAddOutput(output)
         else { throw TrackError.badCapture }
-        session.sessionPreset = .hd1280x720
+        session.sessionPreset = .inputPriority
         session.addInput(input)
         output.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
         output.alwaysDiscardsLateVideoFrames = true
         session.addOutput(output)
-        guard let c = output.connection(with: .video), c.isVideoRotationAngleSupported(90) else {
+        guard let c = output.connection(with: .video), Self.setPortrait(c) else {
             session.removeOutput(output); session.removeInput(input)
             throw TrackError.badCapture
         }
-        c.videoRotationAngle = 90
-        if c.isVideoMirroringSupported {
-            c.automaticallyAdjustsVideoMirroring = false
-            c.isVideoMirrored = false
-        }
         output.setSampleBufferDelegate(self, queue: capture)
-        configured = true
+        camera = device
+    }
+
+    // Both the data output and the preview use the camera-specific portrait orientation.
+    // A fixed rotation angle can differ from portrait across capture formats and positions.
+    @discardableResult
+    static func setPortrait(_ connection: AVCaptureConnection) -> Bool {
+        if connection.isVideoOrientationSupported {
+            connection.videoOrientation = .portrait
+        } else if connection.isVideoRotationAngleSupported(90) {
+            connection.videoRotationAngle = 90
+        } else {
+            return false
+        }
+        if connection.isVideoMirroringSupported {
+            connection.automaticallyAdjustsVideoMirroring = false
+            connection.isVideoMirrored = false
+        }
+        return true
+    }
+
+    private func format(on camera: AVCaptureDevice, rate: Int) -> AVCaptureDevice.Format? {
+        let fps = Double(rate)
+        let compatible = camera.formats.filter { f in
+            let d = CMVideoFormatDescriptionGetDimensions(f.formatDescription)
+            return d.width >= 1280 && d.width <= 1920 && d.height >= 720 && d.height <= 1080 &&
+                Int(d.width) * 9 == Int(d.height) * 16 &&
+                f.videoSupportedFrameRateRanges.contains { $0.minFrameRate <= fps && fps <= $0.maxFrameRate }
+        }
+        return compatible.min { a, b in
+            let aa = CMVideoFormatDescriptionGetDimensions(a.formatDescription)
+            let bb = CMVideoFormatDescriptionGetDimensions(b.formatDescription)
+            if aa.width != bb.width { return aa.width < bb.width }
+            return !a.isVideoBinned && b.isVideoBinned
+        }
+    }
+
+    private func applyCaptureFormat() throws {
+        guard let camera else { throw TrackError.noCamera }
+        guard let chosen = format(on: camera, rate: requestedCaptureFPS) else {
+            throw TrackError.unsupportedFPS(requestedCaptureFPS)
+        }
+        try camera.lockForConfiguration()
+        defer { camera.unlockForConfiguration() }
+        session.beginConfiguration()
+        defer { session.commitConfiguration() }
+        camera.activeFormat = chosen
+        let duration = CMTime(value: 1, timescale: CMTimeScale(requestedCaptureFPS))
+        camera.activeVideoMinFrameDuration = duration
+        camera.activeVideoMaxFrameDuration = duration
+        guard let c = output.connection(with: .video), Self.setPortrait(c) else {
+            throw TrackError.badCapture
+        }
+    }
+
+    func setCaptureRate(_ fps: Int) {
+        guard [30, 60, 120].contains(fps) else { return }
+        capture.async {
+            guard !self.active, self.take == nil, !self.writing else { return }
+            self.requestedCaptureFPS = fps
+            DispatchQueue.main.async { self.captureFPS = fps }
+        }
     }
 
     func suspend() {
         capture.async {
             if self.take != nil { self.finishCurrent() }
             self.active = false
+            self.generation += 1
             if self.session.isRunning { self.session.stopRunning() }
             self.model = nil
             DispatchQueue.main.async {
-                self.ready = false; self.joints = []; self.stats = Telemetry()
+                self.ready = false; self.preview = nil; self.stats = Telemetry()
             }
         }
     }
@@ -194,7 +340,7 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
         capture.async {
             guard self.active, self.take == nil, !self.writing else { return }
             do {
-                self.take = try Take(root: self.root, targetFPS: self.limit)
+                self.take = try Take(root: self.root, targetFPS: self.limit, captureFPS: self.requestedCaptureFPS, cameraPosition: self.position == .front ? "front" : "back")
                 DispatchQueue.main.async { self.recording = true }
             } catch { self.report(error) }
         }
@@ -220,17 +366,32 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
     }
 
     func captureOutput(_ output: AVCaptureOutput, didDrop sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
-        guard active else { return }
+        guard active, connection === self.output.connection(with: .video) else { return }
         lost += 1
         take?.info.camera_dropped += 1
     }
 
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
-        guard active, let model, let pixel = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        guard active, connection === self.output.connection(with: .video), let model, let pixel = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
         guard pts.isNumeric else { return }
         count += 1
         let width = CVPixelBufferGetWidth(pixel), height = CVPixelBufferGetHeight(pixel)
+        // Never draw landscape coordinates over a portrait preview or save a mismatched take.
+        // Apply orientation once more if the first buffers were queued before reconfiguration.
+        if width > height {
+            if !reassertedPortrait {
+                reassertedPortrait = true
+                Self.setPortrait(connection)
+                capture.asyncAfter(deadline: .now() + .milliseconds(800)) { [weak self, generation] in
+                    guard let self, self.active, self.generation == generation, self.reassertedPortrait else { return }
+                    self.report(TrackError.unexpectedOrientation)
+                    self.suspend()
+                }
+            }
+            return
+        }
+        reassertedPortrait = false
         let current = take
         var videoT: Int?
         if let current {
@@ -242,63 +403,80 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
                 report(error)
             }
         }
+        let now = ProcessInfo.processInfo.systemUptime
+        let elapsed = now - statsStart
+        if elapsed >= 1 {
+            let snapshot = Telemetry(camera: Double(count) / elapsed, pose: Double(callbacks) / elapsed,
+                                     drops: lost, latency: latestLatency)
+            DispatchQueue.main.async { self.stats = snapshot }
+            count = 0; callbacks = 0; lost = 0; statsStart = now
+        }
         if epoch == nil { epoch = pts }
         guard let epoch else { return }
         let ms = Int((CMTimeSubtract(pts, epoch).seconds * 1000).rounded())
-        // Follow a time grid, rather than rounding 20 Hz down to 15 Hz on a 30 Hz camera.
         let step = 1000 / Double(limit)
         let due = nextPoseMS ?? Double(ms)
         guard ms > lastPoseMS, Double(ms) + 1 >= due else { return }
         let missed = max(0, floor((Double(ms) - due + 1) / step))
         nextPoseMS = due + (missed + 1) * step
         lastPoseMS = ms
-        let start = ProcessInfo.processInfo.systemUptime
-        var result: [Joint] = []
-        var succeeded = false
-        if let current, take === current { current.info.pose_attempts += 1 }
-        do {
-            let image = try MPImage(sampleBuffer: sampleBuffer)
-            let detected = try model.detect(videoFrame: image, timestampInMilliseconds: ms)
-            result = (detected.landmarks.first ?? []).enumerated().compactMap { i, j in
-                guard j.x.isFinite, j.y.isFinite, j.z.isFinite else { return nil }
-                let v = j.visibility?.floatValue
-                let p = j.presence?.floatValue
-                return Joint(i: i, x: j.x, y: j.y, z: j.z,
-                             visibility: v.flatMap { $0.isFinite ? $0 : nil },
-                             presence: p.flatMap { $0.isFinite ? $0 : nil })
-            }
-            if result.count != 33 { result = [] }
-            succeeded = true
-        } catch {
-            if let current, take === current { current.info.pose_errors += 1 }
-            if callbacks == 0 { report(error) }
+        guard !inFlight else {
+            take?.info.pose_busy_skips += 1
+            return
         }
-        let now = ProcessInfo.processInfo.systemUptime
-        let latency = (now - start) * 1000
-        if succeeded {
-            callbacks += 1
-            if let current, take === current, let videoT {
-                do { try current.appendPose(PoseFrame(t_ms: videoT, inference_ms: latency, joints: result)) }
-                catch {
-                    take = nil
-                    current.abort()
-                    DispatchQueue.main.async { self.recording = false }
-                    report(error)
+        inFlight = true
+        let currentGeneration = generation
+        let capturedTake = take
+        let alignedTime = videoT
+        capturedTake?.info.pose_attempts += 1
+        inference.async {
+            let start = ProcessInfo.processInfo.systemUptime
+            let outcome: Result<[Joint], Error> = Result {
+                let image = try MPImage(sampleBuffer: sampleBuffer)
+                let detected = try model.detect(videoFrame: image, timestampInMilliseconds: ms)
+                let joints: [Joint] = (detected.landmarks.first ?? []).enumerated().compactMap { i, j in
+                    guard j.x.isFinite, j.y.isFinite, j.z.isFinite else { return nil }
+                    let v = j.visibility?.floatValue
+                    let p = j.presence?.floatValue
+                    return Joint(i: i, x: j.x, y: j.y, z: j.z,
+                                 visibility: v.flatMap { $0.isFinite ? $0 : nil },
+                                 presence: p.flatMap { $0.isFinite ? $0 : nil })
+                }
+                return joints.count == 33 ? joints : []
+            }
+            let latency = (ProcessInfo.processInfo.systemUptime - start) * 1000
+            // Render the exact buffer sent to BlazePose. No separate camera preview can mirror it.
+            let src = CIImage(cvPixelBuffer: pixel)
+            let scale = min(1.0, 480.0 / src.extent.width)
+            let scaled = src.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+            let previewImage = self.previewRenderer.createCGImage(scaled, from: scaled.extent.integral)
+            self.capture.async {
+                self.inFlight = false
+                guard self.active, self.generation == currentGeneration else { return }
+                self.latestLatency = latency
+                switch outcome {
+                case .success(let points):
+                    self.callbacks += 1
+                    if let capturedTake, self.take === capturedTake, let alignedTime {
+                        do { try capturedTake.appendPose(PoseFrame(t_ms: alignedTime, inference_ms: latency, joints: points)) }
+                        catch {
+                            self.take = nil
+                            capturedTake.abort()
+                            DispatchQueue.main.async { self.recording = false }
+                            self.report(error)
+                        }
+                    }
+                    DispatchQueue.main.async {
+                        self.preview = previewImage.map { AlignedPreview(image: $0, joints: points) }
+                    }
+                case .failure(let error):
+                    if let capturedTake, self.take === capturedTake { capturedTake.info.pose_errors += 1 }
+                    DispatchQueue.main.async {
+                        self.preview = previewImage.map { AlignedPreview(image: $0, joints: []) }
+                    }
+                    if self.callbacks == 0 { self.report(error) }
                 }
             }
-        }
-        let snapshot: Telemetry?
-        let elapsed = now - statsStart
-        if elapsed >= 1 {
-            snapshot = Telemetry(camera: Double(count) / elapsed, pose: Double(callbacks) / elapsed,
-                                 drops: lost, latency: latency)
-            count = 0; callbacks = 0; lost = 0; statsStart = now
-        } else { snapshot = nil }
-        let points = result
-        DispatchQueue.main.async {
-            self.frameSize = CGSize(width: width, height: height)
-            self.joints = points
-            if let snapshot { self.stats = snapshot }
         }
     }
 }

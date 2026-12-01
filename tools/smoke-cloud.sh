@@ -27,11 +27,11 @@ print("Project references, source inclusions and scheme XML passed")
 PY
 bash -n tools/fetch-model.sh
 python3 tools/check-recording.py "$tmp"
-sed -i 's/"t_ms": 800/"t_ms": 850/' "$tmp/landmarks.ndjson"
+python3 -c 'from pathlib import Path; import sys; p = Path(sys.argv[1]); p.write_text(p.read_text().replace(chr(34)+"t_ms"+chr(34)+": 800", chr(34)+"t_ms"+chr(34)+": 850"))' "$tmp/landmarks.ndjson"
 if python3 tools/check-recording.py "$tmp"; then
   echo 'Bad alignment fixture unexpectedly passed'; exit 1
 fi
-sed -i 's/"t_ms": 850/"t_ms": 400/' "$tmp/landmarks.ndjson"
+python3 -c 'from pathlib import Path; import sys; p = Path(sys.argv[1]); p.write_text(p.read_text().replace(chr(34)+"t_ms"+chr(34)+": 850", chr(34)+"t_ms"+chr(34)+": 400"))' "$tmp/landmarks.ndjson"
 if python3 tools/check-recording.py "$tmp"; then
   echo 'Non-monotonic fixture unexpectedly passed'; exit 1
 fi

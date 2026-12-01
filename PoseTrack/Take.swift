@@ -13,7 +13,7 @@ final class Take {
     private var lastPTS: CMTime?
     private var closed = false
 
-    init(root: URL, targetFPS: Int) throws {
+    init(root: URL, targetFPS: Int, captureFPS: Int, cameraPosition: String) throws {
         let fm = FileManager.default
         try fm.createDirectory(at: root, withIntermediateDirectories: true)
         let now = Date()
@@ -32,7 +32,7 @@ final class Take {
         }
         staging = temp
         destination = final
-        info = RunInfo(start_utc: now, target_pose_fps: targetFPS, width: 0, height: 0)
+        info = RunInfo(camera_position: cameraPosition, start_utc: now, target_pose_fps: targetFPS, requested_capture_fps: captureFPS, width: 0, height: 0)
     }
 
     func appendVideo(_ sample: CMSampleBuffer, pts: CMTime, width: Int, height: Int) throws -> Int? {
@@ -48,7 +48,7 @@ final class Take {
             guard w.startWriting() else { throw w.error ?? TrackError.writer("開始できません。") }
             w.startSession(atSourceTime: pts)
             writer = w; input = i; firstPTS = pts
-            info = RunInfo(start_utc: info.start_utc, target_pose_fps: info.target_pose_fps,
+            info = RunInfo(camera_position: info.camera_position, start_utc: info.start_utc, target_pose_fps: info.target_pose_fps, requested_capture_fps: info.requested_capture_fps,
                            width: width, height: height, camera_frames: 1,
                            camera_dropped: info.camera_dropped)
         }
