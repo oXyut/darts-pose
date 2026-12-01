@@ -44,6 +44,9 @@ final class LabPeer: NSObject, MCSessionDelegate, MCNearbyServiceAdvertiserDeleg
     var onReady: ((Bool) -> Void)?
     var onMessage: ((LabMessage) -> Void)?
     var onError: ((String) -> Void)?
+    var onPreview: ((Data) -> Void)?
+    private static let previewMagic = Data("PTPV1".utf8)
+    static let previewLimit = 48 * 1024
     // Called synchronously on the main thread while the temporary resource is still valid.
     var onFile: ((String, URL) -> Void)?
     private var isHost = false
@@ -76,6 +79,12 @@ final class LabPeer: NSObject, MCSessionDelegate, MCNearbyServiceAdvertiserDeleg
     private func send(_ message: LabMessage, to: MCPeerID) -> Bool {
         do { try link.send(JSONEncoder().encode(message), toPeers: [to], with: .reliable); return true }
         catch { onError?("送信できませんでした"); return false }
+    }
+    func sendPreview(_ jpeg: Data) {
+        guard !isHost, let peer, !jpeg.isEmpty, jpeg.count <= Self.previewLimit else { return }
+        var packet = Self.previewMagic
+        packet.append(jpeg)
+        try? link.send(packet, toPeers: [peer], with: .unreliable)
     }
     func share(_ url: URL, name: String) {
         guard let peer else { return }
@@ -117,6 +126,14 @@ final class LabPeer: NSObject, MCSessionDelegate, MCNearbyServiceAdvertiserDeleg
         }
     }
     func session(_ session: MCSession, didReceive data: Data, fromPeer p: MCPeerID) {
+        if data.starts(with: Self.previewMagic) {
+            guard data.count > Self.previewMagic.count, data.count <= Self.previewLimit + Self.previewMagic.count else { return }
+            DispatchQueue.main.async {
+                guard session === self.link, self.isHost, p == self.peer else { return }
+                self.onPreview?(Data(data.dropFirst(Self.previewMagic.count)))
+            }
+            return
+        }
         guard data.count <= 2048, let m = try? JSONDecoder().decode(LabMessage.self, from: data) else { return }
         DispatchQueue.main.async {
             guard session === self.link, self.attempt == p else { return }

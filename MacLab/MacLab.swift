@@ -1,10 +1,12 @@
 import AVFoundation
 import AppKit
 import SwiftUI
+import ImageIO
+import UniformTypeIdentifiers
 
 final class MacRecorder: NSObject, AVCaptureFileOutputRecordingDelegate {
     private let queue = DispatchQueue(label: "mac.capture")
-    private let camera = AVCaptureSession()
+    let camera = AVCaptureSession()
     private let output = AVCaptureMovieFileOutput()
     var onReady: ((Bool) -> Void)?
     var onFinish: ((Bool) -> Void)?
@@ -52,6 +54,9 @@ final class Control: ObservableObject {
     @Published var busy = false
     @Published var canStop = false
     @Published var files: [String] = []
+    @Published var phoneImage: CGImage?
+    private var phonePreviewID = 0
+    private var phonePreviewAllowed = false
     @Published var directory: URL?
     let peer = LabPeer()
     let recorder = MacRecorder()
@@ -69,11 +74,13 @@ final class Control: ObservableObject {
         peer.onReady = { [weak self] ok in
             guard let self else { return }
             self.paired = ok
+            if !ok { self.phoneImage = nil; self.phonePreviewAllowed = false }
             if ok { self.code = ""; self.sync() }
             else { self.offset = nil; self.status = self.busy ? "切断 · 各端末で録画を続けます（最長30秒）" : "iPhoneとの接続が切れました" }
         }
         peer.onError = { [weak self] in self?.status = $0 }
         peer.onMessage = { [weak self] in self?.receive($0) }
+        peer.onPreview = { [weak self] bytes in self?.showPreview(bytes) }
         peer.onFile = { [weak self] in self?.receiveFile($0,$1) }
         recorder.onReady = { [weak self] ok in self?.cameraReady = ok; if !ok { self?.status = "Macカメラの準備に失敗。カメラ権限を確認してください。" } }
         recorder.onFinish = { [weak self] ok in
@@ -84,9 +91,25 @@ final class Control: ObservableObject {
             else { self.checkComplete() }
         }
     }
+    private func showPreview(_ jpeg: Data) {
+        guard paired, phonePreviewAllowed, !busy,
+              let source = CGImageSourceCreateWithData(jpeg as CFData,nil),
+              CGImageSourceGetType(source) as String? == UTType.jpeg.identifier,
+              let properties = CGImageSourceCopyPropertiesAtIndex(source,0,nil) as? [CFString:Any],
+              let w = properties[kCGImagePropertyPixelWidth] as? Int,
+              let h = properties[kCGImagePropertyPixelHeight] as? Int,
+              (1...256).contains(w), (1...448).contains(h),
+              let image = CGImageSourceCreateImageAtIndex(source,0,nil)
+        else { return }
+        phonePreviewID += 1
+        let tag = phonePreviewID
+        phoneImage = image
+        DispatchQueue.main.asyncAfter(deadline:.now()+2) { if self.phonePreviewID == tag { self.phoneImage = nil } }
+    }
+
     func pair() {
         guard !busy else { return }
-        paired = false; offset = nil
+        paired = false; offset = nil; phoneImage = nil; phonePreviewAllowed = false
         code = (0..<6).map { _ in String(format:"%02X", UInt8.random(in:0...255)) }.joined()
         peer.host(code:code); status = "iPhone側でこのコードを入力してください"
     }
@@ -106,6 +129,8 @@ final class Control: ObservableObject {
         }
     }
     private func receive(_ m: LabMessage) {
+        if m.kind == "preview-on" { phonePreviewAllowed = true; return }
+        if m.kind == "preview-off" { phonePreviewAllowed = false; phoneImage = nil; return }
         if m.kind == "pong", let id = m.id, let t0 = pings.removeValue(forKey:id), let b = m.b, let c = m.c,
            let estimate = LabClock.estimate(t0,b,c,LabClock.now) {
             results.append((estimate.offset,estimate.rtt))
@@ -133,7 +158,7 @@ final class Control: ObservableObject {
             try JSONEncoder().encode(meta).write(to:folder.appendingPathComponent("sync-request.json"),options:.atomic)
         } catch { status = "保存先を作成できませんでした"; return }
         directory = folder; files = []; macSaved = false; started = false; phoneArmed = false
-        run = id; busy = true
+        run = id; busy = true; phoneImage = nil
         guard peer.send(.init(kind:"start",id:id,a:due+offset)) else { busy = false; run = nil; return }
         status = "3秒後に開始予定。iPhoneの準備応答を待っています"
         DispatchQueue.main.asyncAfter(deadline:.now()+max(0,due-LabClock.now)) {
@@ -175,6 +200,28 @@ final class Control: ObservableObject {
     }
 }
 
+struct MacCameraView: NSViewRepresentable {
+    let session: AVCaptureSession
+    final class Container: NSView {
+        let preview = AVCaptureVideoPreviewLayer()
+        override func layout() {
+            super.layout()
+            CATransaction.begin(); CATransaction.setDisableActions(true)
+            preview.frame = bounds
+            CATransaction.commit()
+        }
+    }
+    func makeNSView(context: Context) -> Container {
+        let view = Container()
+        view.wantsLayer = true
+        view.preview.session = session
+        view.preview.videoGravity = .resizeAspect
+        view.layer?.addSublayer(view.preview)
+        return view
+    }
+    func updateNSView(_ view: Container, context: Context) { view.needsLayout = true }
+}
+
 @main
 struct PoseMacLab: App {
     @StateObject var lab = Control()
@@ -193,6 +240,19 @@ struct PoseMacLab: App {
                     Button("停止して回収") { lab.stop() }.disabled(!lab.canStop)
                     Button("時刻差を再計測") { lab.sync() }.disabled(!lab.paired || lab.busy)
                 }
+                HStack(spacing:12) {
+                    previewTile("Macカメラ") {
+                        if lab.cameraReady { MacCameraView(session:lab.recorder.camera) }
+                        else { Text("Macカメラを準備してください").font(.caption) }
+                    }
+                    previewTile("iPhoneカメラ") {
+                        if let img = lab.phoneImage {
+                            Image(decorative:img,scale:1,orientation:.up).resizable().scaledToFit()
+                        } else {
+                            Text(lab.busy ? "録画・保存中はプレビュー休止" : lab.paired ? "iPhoneで確認用映像の共有をオン" : "iPhoneとの接続待ち").font(.caption)
+                        }
+                    }
+                }
                 Text(lab.status)
                 if let dir = lab.directory {
                     HStack {
@@ -202,7 +262,17 @@ struct PoseMacLab: App {
                 }
                 Spacer(minLength:0)
                 Text("録画は最大30秒。実際に両映像が何ms揃うかは、同じ光の合図を撮影して検証します。").font(.footnote).foregroundStyle(.secondary)
-            }.padding(24).frame(minWidth:560,minHeight:300)
+            }.padding(24).frame(minWidth:680,minHeight:510)
+        }
+    }
+
+    private func previewTile<Content: View>(_ title: String,@ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment:.leading,spacing:6) {
+            Text(title).font(.subheadline.bold())
+            ZStack {
+                Color.black
+                content().foregroundStyle(.white)
+            }.frame(maxWidth:.infinity).frame(height:235).clipShape(RoundedRectangle(cornerRadius:10))
         }
     }
 }
