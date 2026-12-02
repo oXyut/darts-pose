@@ -267,6 +267,25 @@ struct MacCameraView: NSViewRepresentable {
 @main
 struct PoseMacLab: App {
     @StateObject var lab = Control()
+    @State private var selectedReview: ReviewSelection?
+
+    private struct ReviewSelection: Identifiable {
+        let folder: URL
+        var id: URL { folder }
+    }
+
+    private func chooseReview() {
+        let panel = NSOpenPanel()
+        panel.title = "録画済みのセッションを選択"
+        panel.prompt = "同期再生"
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.directoryURL = URL.documentsDirectory.appendingPathComponent("PoseTrack-Lab", isDirectory: true)
+        if panel.runModal() == .OK, let folder = panel.url {
+            selectedReview = ReviewSelection(folder: folder)
+        }
+    }
+
     var body: some Scene {
         WindowGroup("PoseTrack · Mac検証") {
             VStack(alignment:.leading,spacing:14) {
@@ -296,6 +315,12 @@ struct PoseMacLab: App {
                     }
                 }
                 Text(lab.status)
+                HStack {
+                    Button("今回の録画を同期再生") {
+                        if let folder = lab.directory { selectedReview = ReviewSelection(folder: folder) }
+                    }.disabled(lab.busy || lab.directory == nil || lab.files.count != 3)
+                    Button("過去の録画を同期再生…") { chooseReview() }.disabled(lab.busy)
+                }
                 if let dir = lab.directory {
                     HStack {
                         Button("Finderで記録を確認") { NSWorkspace.shared.open(dir) }
@@ -305,6 +330,7 @@ struct PoseMacLab: App {
                 Spacer(minLength:0)
                 Text("録画は最大30秒。実際に両映像が何ms揃うかは、同じ光の合図を撮影して検証します。").font(.footnote).foregroundStyle(.secondary)
             }.padding(24).frame(minWidth:680,minHeight:510)
+                .sheet(item: $selectedReview) { SyncReviewSheet(folder: $0.folder) }
         }
     }
 
