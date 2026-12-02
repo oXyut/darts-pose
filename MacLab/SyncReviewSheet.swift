@@ -1,4 +1,5 @@
 import AVKit
+import Combine
 import SwiftUI
 
 struct SyncReviewSheet: View {
@@ -15,7 +16,9 @@ struct SyncReviewSheet: View {
                 Spacer()
                 Button("閉じる") { dismiss() }.keyboardShortcut(.cancelAction)
             }
-            if let review, let player {
+            if let error {
+                Text(error).foregroundStyle(.secondary).textSelection(.enabled)
+            } else if let review, let player {
                 HStack {
                     Text("Mac").frame(maxWidth: .infinity)
                     Text("iPhone").frame(maxWidth: .infinity)
@@ -30,8 +33,6 @@ struct SyncReviewSheet: View {
                 Text(review.usedPostProbe ? "録画前後の時計差で補正。元動画は変更しません。"
                                         : "録画前の時計差で補正。元動画は変更しません。")
                     .font(.footnote).foregroundStyle(.secondary)
-            } else if let error {
-                Text(error).foregroundStyle(.secondary)
             } else {
                 ProgressView("録画時刻を照合中")
             }
@@ -42,12 +43,22 @@ struct SyncReviewSheet: View {
                 let data = try await SyncReview.load(folder)
                 try Task.checkCancellation()
                 review = data
-                player = AVPlayer(playerItem: data.playerItem())
+                let item = data.playerItem()
+                player = AVPlayer(playerItem: item)
             } catch is CancellationError {} catch {
                 self.error = error.localizedDescription
             }
         }
-        .onDisappear { player?.pause() }
+        .onReceive(player?.currentItem?.publisher(for: \.status).eraseToAnyPublisher()
+                   ?? Empty<AVPlayerItem.Status, Never>().eraseToAnyPublisher()) { status in
+            guard status == .failed, let cause = player?.currentItem?.error else { return }
+            player?.pause()
+            error = ReviewStageError(stage: "同期動画の再生", cause: cause).localizedDescription
+        }
+        .onDisappear {
+            player?.pause()
+            player?.replaceCurrentItem(with: nil)
+        }
     }
 }
 

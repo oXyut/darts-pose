@@ -3,7 +3,7 @@ import CoreGraphics
 
 @main
 struct SyncReviewSmoke {
-    static func main() async throws {
+    @MainActor static func main() async throws {
         let earlyPhone = try SyncWindow(phoneZero: -1, macDuration: 4, phoneDuration: 5)
         precondition(earlyPhone.macTrim == 0 && earlyPhone.phoneTrim == 1 && earlyPhone.duration == 4)
         let earlyMac = try SyncWindow(phoneZero: 1.5, macDuration: 5, phoneDuration: 3)
@@ -25,6 +25,35 @@ struct SyncReviewSmoke {
         let review = try await SyncReview.load(folder)
         let item = review.playerItem()
         precondition(item.videoComposition != nil)
+        let player = AVPlayer(playerItem: item)
+        player.isMuted = true
+        defer { player.pause(); player.replaceCurrentItem(with: nil) }
+        let clock = ContinuousClock()
+        let readiness = clock.now.advanced(by: .seconds(5))
+        while item.status == .unknown && clock.now < readiness {
+            try await Task.sleep(for: .milliseconds(40))
+        }
+        guard item.status == .readyToPlay else {
+            throw ReviewStageError(stage: "再生の準備", cause: item.error ?? TestFailure.timeout)
+        }
+        player.play()
+        let playing = clock.now.advanced(by: .seconds(5))
+        while player.currentTime().seconds < 0.15 && clock.now < playing {
+            try await Task.sleep(for: .milliseconds(40))
+        }
+        precondition(player.currentTime().seconds >= 0.15, "Player time did not advance")
+        player.pause()
+        let seekTime = CMTime(seconds: review.window.duration / 2, preferredTimescale: 600)
+        var seekOK: Bool?
+        player.seek(to: seekTime, toleranceBefore: .zero, toleranceAfter: .zero) { success in
+            Task { @MainActor in seekOK = success }
+        }
+        let seekDeadline = clock.now.advanced(by: .seconds(5))
+        while seekOK == nil && clock.now < seekDeadline { try await Task.sleep(for: .milliseconds(40)) }
+        guard seekOK == true && abs(player.currentTime().seconds - seekTime.seconds) <= 0.034 else {
+            throw ReviewStageError(stage: "再生位置の移動", cause: item.error ?? TestFailure.timeout)
+        }
+        print("Player ready, playback clock advanced, seek passed")
         let tracks = try await review.asset.loadTracks(withMediaType: .video)
         precondition(tracks.count == 2)
         for (track, trim) in zip(tracks, [review.window.macTrim, review.window.phoneTrim]) {
@@ -55,3 +84,5 @@ struct SyncReviewSmoke {
         print(String(format: "Rendered both views; iPhone zero %+.6f s, shared %.3f s", review.window.phoneZero, review.window.duration))
     }
 }
+
+private enum TestFailure: Error { case timeout }

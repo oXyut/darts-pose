@@ -31,11 +31,21 @@ enum SyncReviewError: LocalizedError {
     }
 }
 
+struct ReviewStageError: LocalizedError {
+    let stage: String
+    let cause: Error
+    var errorDescription: String? {
+        let e = cause as NSError
+        return "\(stage)に失敗しました（\(e.domain) \(e.code)）。"
+    }
+}
+
 struct SyncReview {
     let asset: AVComposition
     let video: AVVideoComposition
     let window: SyncWindow
     let usedPostProbe: Bool
+    private let scratch: ReviewScratch?
 
     func playerItem() -> AVPlayerItem {
         let item = AVPlayerItem(asset: asset)
@@ -74,16 +84,47 @@ struct SyncReview {
             offset += f * (post.phone_minus_mac_s - offset)
         }
 
-        let sources = [AVURLAsset(url: path("mac.mov")), AVURLAsset(url: path("iphone-video.mov"))]
+        let mac = path("mac.mov"), phone = path("iphone-video.mov")
+        do {
+            return try await compose([mac, phone], phoneZero: p - offset - a, usedPostProbe: post != nil)
+        } catch let original as ReviewStageError {
+            // AVFoundation can read through a separate media service. Keep a private
+            // local copy for playback when the original folder cannot be opened there.
+            try Task.checkCancellation()
+            let scratch: ReviewScratch
+            do { scratch = try ReviewScratch(copying: [mac, phone]) }
+            catch { throw ReviewStageError(stage: "録画ファイルの一時読み込み", cause: error) }
+            defer { withExtendedLifetime(scratch) {} }
+            do {
+                return try await compose(scratch.urls, phoneZero: p - offset - a,
+                                         usedPostProbe: post != nil, scratch: scratch)
+            } catch {
+                if let fallback = error as? ReviewStageError {
+                    throw ReviewStageError(stage: fallback.stage + "（一時コピーも試行済み）", cause: fallback.cause)
+                }
+                if error is CancellationError { throw error }
+                throw original
+            }
+        }
+    }
+
+    private static func compose(_ urls: [URL], phoneZero: Double, usedPostProbe: Bool,
+                                scratch: ReviewScratch? = nil) async throws -> SyncReview {
+        let sources = urls.map { AVURLAsset(url: $0, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true]) }
+        let labels = ["Mac", "iPhone"]
         var tracks: [AVAssetTrack] = []
         var ranges: [CMTimeRange] = []
-        for source in sources {
-            guard let track = try await source.loadTracks(withMediaType: .video).first
-            else { throw SyncReviewError.noVideo }
-            tracks.append(track)
-            ranges.append(try await track.load(.timeRange))
+        for (source, label) in zip(sources, labels) {
+            do {
+                guard let track = try await source.loadTracks(withMediaType: .video).first
+                else { throw SyncReviewError.noVideo }
+                let range = try await track.load(.timeRange)
+                tracks.append(track)
+                ranges.append(range)
+            } catch is CancellationError { throw CancellationError() }
+            catch { throw ReviewStageError(stage: label + "動画の読み込み", cause: error) }
         }
-        let window = try SyncWindow(phoneZero: p - offset - a,
+        let window = try SyncWindow(phoneZero: phoneZero,
                                     macDuration: ranges[0].duration.seconds, phoneDuration: ranges[1].duration.seconds)
         func time(_ seconds: Double) -> CMTime { CMTime(seconds: seconds, preferredTimescale: 600_000) }
         let trims = [time(window.macTrim), time(window.phoneTrim)]
@@ -96,10 +137,15 @@ struct SyncReview {
                                                            preferredTrackID: kCMPersistentTrackID_Invalid)
             else { throw SyncReviewError.noVideo }
             let source = tracks[i]
-            try target.insertTimeRange(CMTimeRange(start: ranges[i].start + trims[i], duration: duration),
-                                       of: source, at: .zero)
-            let size = try await source.load(.naturalSize)
-            let transform = try await source.load(.preferredTransform)
+            let size: CGSize
+            let transform: CGAffineTransform
+            do {
+                try target.insertTimeRange(CMTimeRange(start: ranges[i].start + trims[i], duration: duration),
+                                           of: source, at: .zero)
+                size = try await source.load(.naturalSize)
+                transform = try await source.load(.preferredTransform)
+            } catch is CancellationError { throw CancellationError() }
+            catch { throw ReviewStageError(stage: labels[i] + "動画の合成", cause: error) }
             let bounds = CGRect(origin: .zero, size: size).applying(transform).standardized
             guard bounds.width > 0, bounds.height > 0 else { throw SyncReviewError.noVideo }
             let scale = min(width / bounds.width, height / bounds.height)
@@ -119,6 +165,31 @@ struct SyncReview {
         video.renderSize = CGSize(width: width * 2, height: height)
         video.frameDuration = CMTime(value: 1, timescale: 30)
         video.instructions = [instruction]
-        return SyncReview(asset: composition, video: video, window: window, usedPostProbe: post != nil)
+        return SyncReview(asset: composition, video: video, window: window, usedPostProbe: usedPostProbe, scratch: scratch)
     }
+}
+
+
+private final class ReviewScratch {
+    let folder: URL
+    let urls: [URL]
+
+    init(copying sources: [URL]) throws {
+        let fm = FileManager.default
+        let directory = fm.temporaryDirectory.appendingPathComponent("PoseLabReview-" + UUID().uuidString, isDirectory: true)
+        let copies = sources.map { directory.appendingPathComponent($0.lastPathComponent) }
+        try fm.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        do {
+            for (source, copy) in zip(sources, copies) {
+                try fm.copyItem(at: source, to: copy)
+            }
+        } catch {
+            try? fm.removeItem(at: directory)
+            throw error
+        }
+        folder = directory
+        urls = copies
+    }
+
+    deinit { try? FileManager.default.removeItem(at: folder) }
 }
