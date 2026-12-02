@@ -12,6 +12,9 @@
 		A00000000000000000000012 /* Take.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0000000000000000000000A /* Take.swift */; };
 		A00000000000000000000019 /* MediaPipeTasksVision in Frameworks */ = {isa = PBXBuildFile; productRef = A00000000000000000000018 /* MediaPipeTasksVision */; };
 		A0000000000000000000001A /* pose_landmarker_lite.task in Resources */ = {isa = PBXBuildFile; fileRef = A0000000000000000000000B /* pose_landmarker_lite.task */; };
+		C00000000000000000000001 = {isa = PBXBuildFile; fileRef = B00000000000000000000001; };
+		C00000000000000000000002 = {isa = PBXBuildFile; fileRef = B00000000000000000000002; };
+		D00000000000000000000002 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = D00000000000000000000001; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -20,6 +23,9 @@
 		A00000000000000000000009 /* Pipeline.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Pipeline.swift; sourceTree = "<group>"; };
 		A0000000000000000000000A /* Take.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Take.swift; sourceTree = "<group>"; };
 		A0000000000000000000000B /* pose_landmarker_lite.task */ = {isa = PBXFileReference; lastKnownFileType = file; path = pose_landmarker_lite.task; sourceTree = "<group>"; };
+		B00000000000000000000001 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LabPeer.swift; sourceTree = "<group>"; };
+		B00000000000000000000002 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhoneLab.swift; sourceTree = "<group>"; };
+		D00000000000000000000001 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -48,7 +54,10 @@
 				A00000000000000000000008 /* PoseTrackApp.swift */,
 				A00000000000000000000009 /* Pipeline.swift */,
 				A0000000000000000000000A /* Take.swift */,
+				B00000000000000000000002,
+				B00000000000000000000001,
 				A0000000000000000000000B /* pose_landmarker_lite.task */,
+				D00000000000000000000001,
 			);
 			path = PoseTrack;
 			sourceTree = "<group>";
@@ -120,6 +129,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				A0000000000000000000001A /* pose_landmarker_lite.task in Resources */,
+				D00000000000000000000002,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -133,6 +143,8 @@
 				A00000000000000000000010 /* PoseTrackApp.swift in Sources */,
 				A00000000000000000000011 /* Pipeline.swift in Sources */,
 				A00000000000000000000012 /* Take.swift in Sources */,
+				C00000000000000000000002,
+				C00000000000000000000001,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -166,7 +178,9 @@
 				CURRENT_PROJECT_VERSION = 1;
 
 				GENERATE_INFOPLIST_FILE = YES;
-				INFOPLIST_KEY_CFBundleDisplayName = PoseTrack;
+				ASSETCATALOG_COMPILER_APPICON_NAME = LabAppIcon;
+				INFOPLIST_KEY_CFBundleDisplayName = "PoseTrack Lab";
+				INFOPLIST_FILE = PoseTrack/LabInfo.plist;
 				INFOPLIST_KEY_NSCameraUsageDescription = "カメラ映像から関節位置を追跡し、端末に練習動画を保存します。";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
                 INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;
@@ -178,7 +192,7 @@
 					"@executable_path/Frameworks",
 				);
 				MARKETING_VERSION = 0.1.0;
-				PRODUCT_BUNDLE_IDENTIFIER = net.posetrack.device.lab;
+				PRODUCT_BUNDLE_IDENTIFIER = net.posetrack.device.orchestration;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SUPPORTED_PLATFORMS = iphoneos;
 				TARGETED_DEVICE_FAMILY = 1;
@@ -192,7 +206,9 @@
 				CURRENT_PROJECT_VERSION = 1;
 
 				GENERATE_INFOPLIST_FILE = YES;
-				INFOPLIST_KEY_CFBundleDisplayName = PoseTrack;
+				ASSETCATALOG_COMPILER_APPICON_NAME = LabAppIcon;
+				INFOPLIST_KEY_CFBundleDisplayName = "PoseTrack Lab";
+				INFOPLIST_FILE = PoseTrack/LabInfo.plist;
 				INFOPLIST_KEY_NSCameraUsageDescription = "カメラ映像から関節位置を追跡し、端末に練習動画を保存します。";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
                 INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;
@@ -204,7 +220,7 @@
 					"@executable_path/Frameworks",
 				);
 				MARKETING_VERSION = 0.1.0;
-				PRODUCT_BUNDLE_IDENTIFIER = net.posetrack.device.lab;
+				PRODUCT_BUNDLE_IDENTIFIER = net.posetrack.device.orchestration;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SUPPORTED_PLATFORMS = iphoneos;
 				TARGETED_DEVICE_FAMILY = 1;
