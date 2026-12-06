@@ -118,7 +118,8 @@ final class ThreeControl: ObservableObject {
 
     func refreshDevices() { devices = MacRecorder.availableDevices() }
     func prepareCamera(_ id: String) {
-        guard state == nil, !cameraBusy, awaitingMac == nil, !id.isEmpty else { return }
+        guard state == nil, !cameraBusy, awaitingMac == nil, !id.isEmpty,
+              !(cameraReady && selectedCameraID == id) else { return }
         invalidateBoardSetup()
         selectedCameraID = id; cameraReady = false; cameraBusy = true
         recorder.prepare(deviceID: id)
@@ -390,16 +391,22 @@ struct ThreeLabView: View {
                 }
                 .disabled(lab.state != nil || lab.cameraBusy)
                 Button("一覧更新") { lab.refreshDevices() }.disabled(lab.state != nil)
-                Button("選択したカメラを準備") { lab.prepareCamera(selected) }
-                    .disabled(selected.isEmpty || lab.state != nil || lab.cameraBusy)
+                Button(lab.canCalibrate(selected) ? "カメラ準備済み" : "選択したカメラを準備") {
+                    lab.prepareCamera(selected)
+                }
+                    .disabled(selected.isEmpty || lab.state != nil || lab.cameraBusy || lab.canCalibrate(selected))
             }
             HStack(spacing:10) {
                 VStack(alignment:.leading) {
                     Text("Mac / 盤面").bold()
                     ZStack {
                         Color.black
-                        if lab.cameraReady { MacCameraView(session:lab.recorder.camera) }
-                        else { Text("カメラ未準備").foregroundStyle(.white) }
+                        // Keep the preview layer attached throughout capture reconfiguration.
+                        // Detaching it on the main thread can deadlock with stopRunning on the capture queue.
+                        MacCameraView(session:lab.recorder.camera).opacity(lab.cameraReady ? 1 : 0)
+                        if !lab.cameraReady {
+                            Text(lab.cameraBusy ? "カメラ準備中…" : "カメラ未準備").foregroundStyle(.white)
+                        }
                     }.frame(height:175).clipShape(RoundedRectangle(cornerRadius:8))
                 }.frame(maxWidth:.infinity)
                 ForEach(LabSlot.allCases,id:\.self) { slot in
