@@ -314,7 +314,6 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
     }
 
     func updateInterfaceOrientation(_ orientation: UIInterfaceOrientation) {
-        guard isIPad else { return }
         let layout: CaptureLayout
         switch orientation {
         case .portrait: layout = .portrait

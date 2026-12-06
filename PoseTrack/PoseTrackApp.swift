@@ -58,7 +58,7 @@ private struct CaptureWindowOrientationReader: UIViewRepresentable {
         override func didMoveToWindow() {
             super.didMoveToWindow()
             stop(); previous = .unknown
-            guard window != nil, UIDevice.current.userInterfaceIdiom == .pad else { return }
+            guard window != nil else { return }
             read()
             // A 180° rotation or windowing change need not change the view's bounds.
             let t=Timer(timeInterval:0.25,repeats:true) { [weak self] _ in
@@ -85,6 +85,7 @@ private struct CaptureWindowOrientationReader: UIViewRepresentable {
 struct Studio: View {
     @StateObject private var tracker = Pipeline()
     @Environment(\.scenePhase) private var phase
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
     @State private var showRuns = false
     @State private var showLab = false
     @StateObject private var lab = PhoneLab()
@@ -103,35 +104,65 @@ struct Studio: View {
                 }.accessibilityIdentifier("runs")
             }
 
-            ZStack {
-                Color.black
-                if let preview = tracker.preview {
-                    Image(decorative: preview.image, scale: 1, orientation: .up)
-                        .resizable().scaledToFit()
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .accessibilityHidden(true)
-                    Skeleton(joints: preview.joints, frame: CGSize(width: preview.image.width, height: preview.image.height))
-                } else if tracker.ready {
-                    ProgressView("映像を待機中").font(.footnote)
+            if verticalSizeClass == .compact && UIDevice.current.userInterfaceIdiom == .phone {
+                HStack(alignment: .top, spacing: 12) {
+                    cameraPreview.frame(maxWidth: .infinity)
+                    ScrollView { captureControls }
+                        .frame(width: 300)
                 }
-                if !tracker.ready {
-                    Button("カメラを開始") { tracker.start() }.buttonStyle(.borderedProminent)
-                        .disabled(tracker.switchingCamera)
-                        .accessibilityIdentifier("startCamera")
-                }
-                if tracker.recording {
-                    Label("REC", systemImage: "circle.fill")
-                        .font(.caption.monospaced().bold()).foregroundStyle(.red)
-                        .padding(8).background(.black.opacity(0.7), in: Capsule())
-                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading).padding(10)
-                }
-            }.clipShape(RoundedRectangle(cornerRadius: 16))
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                cameraPreview
+                captureControls
+            }
+        }
+        .padding()
+        .background(CaptureWindowOrientationReader(changed:tracker.updateInterfaceOrientation).allowsHitTesting(false))
+        .preferredColorScheme(.dark)
+        .onChange(of: phase) { _, next in
+            if next == .background { tracker.suspend() }
+        }
+        .sheet(isPresented: $showLab) { PhoneLabView(lab: lab, pipeline: tracker) }
+        .sheet(isPresented: $showRuns) { runs }
+        .alert("PoseTrack", isPresented: Binding(get: { tracker.error != nil }, set: { if !$0 { tracker.error = nil } })) {
+            Button("閉じる", role: .cancel) { tracker.error = nil }
+        } message: { Text(tracker.error ?? "") }
+        .statusBarHidden(false)
+    }
 
+    private var cameraPreview: some View {
+        ZStack {
+            Color.black
+            if let preview = tracker.preview {
+                Image(decorative: preview.image, scale: 1, orientation: .up)
+                    .resizable().scaledToFit()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .accessibilityHidden(true)
+                Skeleton(joints: preview.joints, frame: CGSize(width: preview.image.width, height: preview.image.height))
+            } else if tracker.ready {
+                ProgressView("映像を待機中").font(.footnote)
+            }
+            if !tracker.ready {
+                Button("カメラを開始") { tracker.start() }.buttonStyle(.borderedProminent)
+                    .disabled(tracker.switchingCamera)
+                    .accessibilityIdentifier("startCamera")
+            }
+            if tracker.recording {
+                Label("REC", systemImage: "circle.fill")
+                    .font(.caption.monospaced().bold()).foregroundStyle(.red)
+                    .padding(8).background(.black.opacity(0.7), in: Capsule())
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading).padding(10)
+            }
+        }.clipShape(RoundedRectangle(cornerRadius: 16))
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+    }
+
+    private var captureControls: some View {
+        VStack(alignment: .leading, spacing: 10) {
             Text(tracker.ready ? (tracker.joints.isEmpty ? "姿勢を探索中" : "追跡中") : "カメラ停止中")
                 .font(.footnote).foregroundStyle(.secondary)
 
-            if UIDevice.current.userInterfaceIdiom == .pad, tracker.ready {
+            if tracker.ready {
                 Text(tracker.captureLayout.landscape ? "撮影：横向き" : "撮影：縦向き")
                     .font(.caption).foregroundStyle(.secondary)
                     .accessibilityIdentifier("captureOrientation")
@@ -180,18 +211,6 @@ struct Studio: View {
                 .disabled(!tracker.ready || tracker.saving || tracker.switchingCamera)
                 .accessibilityIdentifier("record")
         }
-        .padding()
-        .background(CaptureWindowOrientationReader(changed:tracker.updateInterfaceOrientation).allowsHitTesting(false))
-        .preferredColorScheme(.dark)
-        .onChange(of: phase) { _, next in
-            if next == .background { tracker.suspend() }
-        }
-        .sheet(isPresented: $showLab) { PhoneLabView(lab: lab, pipeline: tracker) }
-        .sheet(isPresented: $showRuns) { runs }
-        .alert("PoseTrack", isPresented: Binding(get: { tracker.error != nil }, set: { if !$0 { tracker.error = nil } })) {
-            Button("閉じる", role: .cancel) { tracker.error = nil }
-        } message: { Text(tracker.error ?? "") }
-        .statusBarHidden(false)
     }
 
     private func metric(_ title: String, _ value: String) -> some View {
