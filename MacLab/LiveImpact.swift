@@ -144,6 +144,42 @@ enum LiveImpactEstimator {
         return best
     }
 
+    /// Independent cue when gray-level motion is too weak or ambiguous. A compact
+    /// lime flight must be absent before the score update and persist in two late
+    /// windows. The cue does not estimate the time or the location of the tip.
+    static func persistentLime(_ input:[ImpactSlice],scoreAt:Double,config:LiveImpactConfig)
+        -> (before:ImpactSlice,after:ImpactSlice)? {
+        guard let early=framesNear(input,start:scoreAt-1.15),
+              let late1=framesNear(input,start:scoreAt+0.61),
+              let late2=framesNear(input,start:scoreAt+1.36),
+              let before=early.dropFirst(2).first,let after=late2.dropFirst(2).first else { return nil }
+        let w=config.w,h=config.h
+        guard w>0,h>0,config.board.count==w*h,
+              (early+late1+late2).allSatisfy({$0.pixels.count==w*h*4}) else { return nil }
+        func signal(_ frames:[ImpactSlice],_ p:Int)->(Double,Double,Double) {
+            let r=rg(frames,i:p),g=rg(frames,i:p+1),b=rg(frames,i:p+2)
+            return (r,g,b)
+        }
+        func lime(_ rgb:(Double,Double,Double))->Bool {
+            rgb.1>=95 && rgb.1-rgb.0>=12 && rgb.1-rgb.2>=24
+        }
+        var hits=[Int](),boardSize=0
+        for i in config.board.indices where config.board[i] {
+            boardSize+=1
+            let j=i*4, e=signal(early,j),l1=signal(late1,j),l2=signal(late2,j)
+            guard !lime(e),lime(l1),lime(l2),
+                  min(l1.1-e.1,l2.1-e.1)>=12,
+                  min(l1.1-l1.2,l2.1-l2.2)-(e.1-e.2)>=16 else { continue }
+            hits.append(i)
+        }
+        let limit=max(9,Int(0.012*Double(boardSize)))
+        guard (8...limit).contains(hits.count) else { return nil }
+        let xs=hits.map{$0%w},ys=hits.map{$0/w}
+        let limitSide=max(12,Int(Double(min(w,h))*0.15))
+        guard xs.max()!-xs.min()!<=limitSide,ys.max()!-ys.min()!<=limitSide else { return nil }
+        return (before,after)
+    }
+
     static func tipEvidence(_ input:[ImpactSlice],clear:ImpactSlice,scoreAt:Double,config:LiveImpactConfig,searchBox:CGRect?=nil)
         -> (stable:BoardPoint?, candidates:[BoardPoint]) {
         var points=[(Int,Int)]()

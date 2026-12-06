@@ -357,6 +357,7 @@ import UniformTypeIdentifiers
             let motion=LiveImpactEstimator.motion(history,scoreAt:at,config:cfg)
             let evidence=motion.map { _ in LiveImpactEstimator.tipEvidence(history,clear:clear,scoreAt:at,config:cfg) }
             let point=evidence?.stable
+            let lime=motion==nil ? LiveImpactEstimator.persistentLime(history,scoreAt:at,config:cfg) : nil
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.impactComputing=false
@@ -373,11 +374,16 @@ import UniformTypeIdentifiers
                             : gap>0.14 ? "盤面フレームに欠落" : "単一の着弾変化を確認できず"
                         self.impactPreviewText="着弾保留：\(why)（\(detail)）。Jev送信なし。"
                     } else { self.impactPreviewText="着弾保留：盤面変化は確認、先端は未確定。" }
-                    if let motion,let pts=evidence?.candidates,(!pts.isEmpty || self.hasJevKey),let ticket,let total,
-                       let pre=history.last(where:{$0.t<=motion-0.35}),
-                       let post=history.first(where:{$0.t>=motion+0.55}) {
+                    let deltaPair=motion.flatMap { cue -> (ImpactSlice,ImpactSlice)? in
+                        guard let a=history.last(where:{$0.t<=cue-0.35}),
+                              let b=history.first(where:{$0.t>=cue+0.55}) else { return nil }
+                        return (a,b)
+                    }
+                    let pts=evidence?.candidates ?? []
+                    if let (pre,post)=deltaPair ?? lime,(!pts.isEmpty || self.hasJevKey),let ticket,let total {
                         let window=history.filter { $0.t>=at-1.17 && $0.t<=at+0.94 }
                         self.visionImpact=(pre,post,cfg,pts,ticket,total,at,window,clear);self.hasVisionImpact=true
+                        if lime != nil { self.impactPreviewText="黄緑の羽の出現を確認。先端は未確定。Jevで探索できます。" }
                     }
                 }
             }

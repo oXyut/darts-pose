@@ -77,6 +77,36 @@ import ImageIO
         let longGap=clean.filter { !(0.25...0.47).contains($0.t) }
         precondition(LiveImpactEstimator.framesNear(longGap,start:0.25)==nil)
         print("Timing: nominal and one dropped frame accepted; large gap rejected")
+        func project(_ x:Double,_ y:Double)->BoardPoint { .init(x:0.5+0.37*x,y:0.5+0.37*y) }
+        let landmarks=[project(0,-1),project(1,0),project(0,1),project(-1,0),project(0,0)] +
+            [0.039,0.10,0.55,0.61,0.92].map { project($0,0) }
+        let board=try BoardCalibration(points:landmarks,diameterMM:400)
+        let cfg=LiveImpactConfig(BoardSetupSnapshot(calibration:board,frameWidth:160,frameHeight:160)!,tipMode:true)!
+        let rw=cfg.w,rh=cfg.h
+        let rgb=[UInt8](repeating:127,count:rw*rh*4)
+        func lime(_ input:[UInt8],x:Int)->[UInt8] {
+            var out=input
+            for y in (rh/2-2)...(rh/2+2) {
+                for xx in x...x+5 {
+                    let j=(y*rw+xx)*4
+                    out[j]=117;out[j+1]=174;out[j+2]=78
+                }
+            }
+            return out
+        }
+        let dart=lime(rgb,x:rw/2)
+        let two=lime(dart,x:rw/2+30)
+        func frames(_ before:[UInt8],_ first:[UInt8],_ last:[UInt8])->[ImpactSlice] {
+            (-43...44).map { i in
+                let t=Double(i)/24
+                return ImpactSlice(t:t,pixels:t<0 ? before : t<1.2 ? first : last,gray:[])
+            }
+        }
+        precondition(LiveImpactEstimator.persistentLime(frames(rgb,dart,dart),scoreAt:0,config:cfg) != nil)
+        for rejected in [frames(rgb,rgb,rgb),frames(dart,dart,dart),frames(rgb,dart,rgb),frames(rgb,two,two)] {
+            precondition(LiveImpactEstimator.persistentLime(rejected,scoreAt:0,config:cfg)==nil)
+        }
+        print("Lime cue: persistent new flight accepted; empty, existing, transient and two distant cues rejected")
         print("session key validation, enable and disable passed")
         print("review lifetime: capture stopped, later event and recalibration")
         print("choice validation, abstention, score rectangles and rendered contact sheet passed; no network")
