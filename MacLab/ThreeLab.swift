@@ -293,11 +293,12 @@ struct ThreeLabView: View {
                             }
                         }.frame(height:175).clipShape(RoundedRectangle(cornerRadius:8))
                         HStack {
-                            Button("接続コード") { lab.pair(slot) }.disabled(lab.state != nil)
+                            Button(slot.title + "用の接続コード") { lab.pair(slot) }.disabled(lab.state != nil)
                             if let code = lab.codes[slot] { Text(code).monospaced().textSelection(.enabled) }
                             else if let clock = lab.clocks[slot] {
                                 Text(String(format:"RTT %.1f ms",clock.best_rtt_s*1000)).monospacedDigit()
                             } else if lab.connected.contains(slot) { Text("時計差を計測中") }
+                            else { Text("未接続").foregroundStyle(.secondary) }
                         }
                     }.frame(maxWidth:.infinity)
                 }
