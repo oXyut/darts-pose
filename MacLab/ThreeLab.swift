@@ -365,8 +365,49 @@ struct ThreeLabView: View {
     @State private var showAISettings = false
     @State private var aiKeyInput = ""
     @State private var aiEnabled = DartVisionReview.configured
+    @State private var aiBusy = false
+    @State private var aiStatus: String?
+    @State private var showRemoveAIKey = false
+    @AppStorage("PoseTrackAIUseSavedKey") private var useSavedAIKey = false
     @StateObject private var boardReview = BoardReviewModel()
     @StateObject private var calibrationModel = BoardReviewModel()
+
+    private func loadSavedAIKey() async {
+        guard useSavedAIKey,!aiEnabled,!aiBusy else { return }
+        aiBusy=true
+        defer { aiBusy=false }
+        do {
+            if let key=try await Task.detached(priority:.userInitiated,operation:{
+                try DartVisionKeychain().read()
+            }).value {
+                aiEnabled=DartVisionReview.setSessionKey(key);aiStatus=nil
+            } else { aiStatus="保存済みのキーが見つかりません。" }
+        } catch { aiStatus="キーチェーンから読み込めません。macOSの許可を確認してください。" }
+    }
+
+    private func saveAIKey() {
+        guard !aiBusy,DartVisionReview.acceptsKey(aiKeyInput) else { return }
+        let key=aiKeyInput;aiKeyInput="";aiBusy=true;aiStatus=nil
+        Task {
+            defer { aiBusy=false }
+            do {
+                try await Task.detached(priority:.userInitiated,operation:{ try DartVisionKeychain().save(key) }).value
+                useSavedAIKey=true;aiEnabled=DartVisionReview.setSessionKey(key);showAISettings=false
+            } catch { aiStatus="キーチェーンに保存できませんでした。キーは有効化していません。" }
+        }
+    }
+
+    private func removeSavedAIKey() {
+        aiBusy=true
+        Task {
+            defer { aiBusy=false }
+            do {
+                try await Task.detached(priority:.userInitiated,operation:{ try DartVisionKeychain().remove() }).value
+                useSavedAIKey=false;DartVisionReview.disableForSession();aiEnabled=false
+                aiStatus="保存済みのキーを削除しました。"
+            } catch { aiStatus="保存済みのキーを削除できませんでした。" }
+        }
+    }
 
     private func openCalibration() {
         lab.invalidateBoardSetup()
@@ -464,26 +505,29 @@ struct ThreeLabView: View {
         .onChange(of:lab.cameraReady) { _,ready in
             if ready,!showBoard,!showCalibration,lab.canCalibrate(selected) { openCalibration() }
         }
+        .task { await loadSavedAIKey() }
         .sheet(isPresented:$showAISettings,onDismiss:{ aiKeyInput="" }) {
             VStack(alignment:.leading,spacing:12) {
                 Text("OpenAI Decisions（試験版）").font(.title2.bold())
-                Text("キーはこの起動中だけ使い、終了時に破棄します。画像を送るのはAI確認ボタンを押したときだけです。")
+                Text("キーはMacのキーチェーンに保存し、次回起動時も使います。画像を送るのはAI確認ボタンを押したときだけです。")
                     .fixedSize(horizontal:false,vertical:true)
-                SecureField("OpenAI APIキー",text:$aiKeyInput)
+                SecureField("OpenAI APIキー",text:$aiKeyInput).disabled(aiBusy)
+                if let aiStatus { Text(aiStatus).font(.caption) }
+                if aiBusy { ProgressView().controlSize(.small) }
                 HStack {
-                    if aiEnabled {
-                        Button("この起動では無効にする") {
-                            DartVisionReview.disableForSession();aiKeyInput="";aiEnabled=false;showAISettings=false
-                        }
+                    if useSavedAIKey {
+                        Button("保存を解除…") { showRemoveAIKey=true }.disabled(aiBusy)
                     }
                     Spacer()
-                    Button("キャンセル") { showAISettings=false }.keyboardShortcut(.cancelAction)
-                    Button("この起動中だけ有効にする") {
-                        guard DartVisionReview.setSessionKey(aiKeyInput) else { return }
-                        aiKeyInput="";aiEnabled=true;showAISettings=false
-                    }.keyboardShortcut(.defaultAction).disabled(!DartVisionReview.acceptsKey(aiKeyInput))
+                    Button("閉じる") { showAISettings=false }.keyboardShortcut(.cancelAction).disabled(aiBusy)
+                    Button("キーチェーンに保存して有効にする") { saveAIKey() }
+                        .keyboardShortcut(.defaultAction).disabled(aiBusy || !DartVisionReview.acceptsKey(aiKeyInput))
                 }
-            }.padding(22).frame(width:480)
+            }.padding(22).frame(width:510)
+             .confirmationDialog("このMacに保存したAPIキーを削除しますか？",isPresented:$showRemoveAIKey,titleVisibility:.visible) {
+                 Button("削除",role:.destructive) { removeSavedAIKey() }
+                 Button("キャンセル",role:.cancel) { }
+             }
         }
         .sheet(isPresented:$showCalibration,onDismiss:{ lab.recorder.boardFeed.setActive(false) }) {
             VStack {

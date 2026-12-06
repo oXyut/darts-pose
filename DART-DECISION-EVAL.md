@@ -46,10 +46,13 @@ python3 tools/review-dart-vision.py --provider jev --mode impact \
 
 ### Native Mac trial
 
-- No key means no remote buttons and no requests. In the Mac app, open AI settings and
-  use the masked input to enable a project key for the running app only. The key is
-  not written to disk. Do not send it to chat or put it in scripts or Git. Developer
-  builds can also receive `POSETRACK_DECISIONS_API_KEY` in their environment.
+- No key means no remote buttons and no requests. In Mac AI settings, use the
+  masked field to save a project key in the macOS Keychain. No key is written to
+  preferences or plain files. With permission the app reads the same entry after
+  restarting. The Mac may ask for permission after an app-signature change; do
+  not work around access control. The settings sheet can remove the saved key.
+  Keep the key out of chat, code, Git and command arguments. Developer-only
+  launches can also supply `POSETRACK_DECISIONS_API_KEY` privately.
 - Before recording, the score-box helper compares alternate trims entirely inside
   the user's rough selection. It accepts a box only after three recent local
   reads agree. It does not replace DARTSLIVE scoring.

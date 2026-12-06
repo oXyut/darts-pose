@@ -1,4 +1,5 @@
 import Foundation
+import Security
 import CoreGraphics
 import CoreText
 import ImageIO
@@ -171,5 +172,51 @@ struct ImpactReviewLifetime {
     func disposition(_ ticket:Ticket)->Disposition {
         guard ticket.run==run else { return .expired }
         return ticket==current ? .current : .earlier
+    }
+}
+
+
+/// A single app-owned generic password, never a preference or a plain file.
+struct DartVisionKeychain: @unchecked Sendable {
+    enum Failure: Error { case status(OSStatus), invalidKey }
+    var keychain: SecKeychain? = nil
+    // The injectable location is used only by tests to isolate a disposable keychain.
+    private var item: [String: Any] {
+        [kSecClass as String:kSecClassGenericPassword,
+         kSecAttrService as String:"net.posetrack.mac.threeview.decisions",
+         kSecAttrAccount as String:"OpenAI project key"]
+    }
+    func read() throws -> String? {
+        var request=item
+        if let keychain { request[kSecMatchSearchList as String]=[keychain] }
+        request[kSecMatchLimit as String]=kSecMatchLimitOne
+        request[kSecReturnData as String]=true
+        var data:CFTypeRef?
+        let status=SecItemCopyMatching(request as CFDictionary,&data)
+        if status==errSecItemNotFound { return nil }
+        guard status==errSecSuccess else { throw Failure.status(status) }
+        guard let data=data as? Data,let text=String(data:data,encoding:.utf8),
+              DartVisionReview.acceptsKey(text) else { throw Failure.invalidKey }
+        return text
+    }
+    func save(_ key:String) throws {
+        guard DartVisionReview.acceptsKey(key) else { throw Failure.invalidKey }
+        let data=Data(key.trimmingCharacters(in:.whitespacesAndNewlines).utf8)
+        var request=item
+        if let keychain { request[kSecUseKeychain as String]=keychain }
+        request[kSecValueData as String]=data
+        var status=SecItemAdd(request as CFDictionary,nil)
+        if status==errSecDuplicateItem {
+            var matching=item
+            if let keychain { matching[kSecMatchSearchList as String]=[keychain] }
+            status=SecItemUpdate(matching as CFDictionary,[kSecValueData as String:data] as CFDictionary)
+        }
+        guard status==errSecSuccess else { throw Failure.status(status) }
+    }
+    func remove() throws {
+        var request=item
+        if let keychain { request[kSecMatchSearchList as String]=[keychain] }
+        let status=SecItemDelete(request as CFDictionary)
+        guard status==errSecSuccess || status==errSecItemNotFound else { throw Failure.status(status) }
     }
 }
