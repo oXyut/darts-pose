@@ -66,3 +66,11 @@ python3 tools/review-dart-vision.py --provider jev --mode impact \
   per app launch. The existing local mode is independent.
 - Authenticating, observing live provider quality and latency, and adapting to
   movement of the board are separate from the software-only tests.
+
+## Native Mac Jev Box pilot
+
+TypeSafe's native \`/v1/systemone\` (Jev 1.14, experimental image support) is separate from OpenAI Decisions and the older Jev adapter. Configure the TypeSafe key once in the Mac app's AI settings; it is persisted in a separate Keychain entry. The synthetic connection check does not send camera images.
+
+- Score: preview the search bounds before sending that still crop; Jev proposes a box, Mac OCR checks the digits, and the user can accept the overlay or keep their existing crop. The scoreboard, not Jev or the geometry, supplies the displayed score.
+- Impact: a score transition and independent camera motion must already agree. If local localization was inconclusive, an explicit action can send two board-masked stills. The returned box narrows an independent multi-frame local tip fit; the box center is never used as the impact. No local agreement means hold, not a fabricated tip. A credible local candidate needs no cloud call.
+- No automatic requests/background upload. Do not send if a person/hand appears in the indicated image area. Score localisation and tip recovery need separate real-device validation.

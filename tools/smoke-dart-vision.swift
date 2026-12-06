@@ -1,5 +1,6 @@
 import Foundation
 import CoreGraphics
+import ImageIO
 @main struct Smoke {
     static func check(_ type:String="choice", _ name:String="candidate", _ choice:String="crop_0", _ confidence:Any=0.96) throws -> String? {
         let json = try JSONSerialization.data(withJSONObject:["answers":[["type":type,"name":name,"choice":choice,"confidence":confidence]]])
@@ -42,6 +43,31 @@ import CoreGraphics
         precondition(DartVisionReview.configured)
         DartVisionReview.disableForSession()
         precondition(!DartVisionReview.configured)
+        let fixture = #"{"answers":{"target":{"type":"box","box":{"left":0.1,"top":0.2,"right":0.5,"bottom":0.6},"confidence":0.95}}}"#
+        guard case .box(let box)=JevBox.decode(Data(fixture.utf8)) else { preconditionFailure("Box did not decode") }
+        precondition(abs(box.width-0.4)<1e-8)
+        for invalid in [fixture.replacingOccurrences(of:"0.95",with:"0.55"),
+                        fixture.replacingOccurrences(of:"0.5",with:"1.1"),
+                        fixture.replacingOccurrences(of:"0.5",with:"0.001"),
+                        fixture.replacingOccurrences(of:"target",with:"other")] {
+            guard case .failed=JevBox.decode(Data(invalid.utf8)) else { preconditionFailure("Invalid Box was accepted") }
+        }
+        let mapped=JevBox.scoreRegion(box:box,crop:CGRect(x:300,y:400,width:200,height:100),width:1000,height:800)!
+        precondition(abs(mapped.rect.midX-0.36)<1e-8 && abs(mapped.rect.midY-0.55)<1e-8)
+        let req=JevBox.makeRequest([pic,pic],instruction:"Synthetic only",token:"fake_typesafe_test_key_12345")!
+        precondition(req.url?.absoluteString=="https://api.typesafe.ai/v1/systemone")
+        precondition(req.value(forHTTPHeaderField:"TypeSafe-Danger-Zone-Images")=="true")
+        precondition(JevBox.makeRequest([pic],instruction:"a",token:"sk-proj-FAKE_TEST_123456789")==nil)
+        let body=try JSONSerialization.jsonObject(with:req.httpBody!) as! [String:Any]
+        let assets=body["assets"] as! [String:[String:String]], state=body["state"] as! [String:String]
+        precondition(Set(state.keys)==["current","before"] && Set(state.values)==Set(assets.keys))
+        for asset in assets.values {
+            let png=Data(base64Encoded:asset["data_base64"]!)!
+            let src=CGImageSourceCreateWithData(png as CFData,nil)!
+            let padded=CGImageSourceCreateImageAtIndex(src,0,nil)!
+            precondition(padded.width==280 && padded.height==280)
+        }
+        print("Jev Box: endpoint, request schema, image dimensions, score mapping and rejection checks passed; no network")
         print("session key validation, enable and disable passed")
         print("review lifetime: capture stopped, later event and recalibration")
         print("choice validation, abstention, score rectangles and rendered contact sheet passed; no network")

@@ -126,7 +126,7 @@ enum LiveImpactEstimator {
         tipEvidence(input,clear:clear,scoreAt:scoreAt,config:config).stable
     }
 
-    static func tipEvidence(_ input:[ImpactSlice],clear:ImpactSlice,scoreAt:Double,config:LiveImpactConfig)
+    static func tipEvidence(_ input:[ImpactSlice],clear:ImpactSlice,scoreAt:Double,config:LiveImpactConfig,searchBox:CGRect?=nil)
         -> (stable:BoardPoint?, candidates:[BoardPoint]) {
         func five(_ start:Double)->[ImpactSlice]? {
             var selected=[ImpactSlice]()
@@ -141,7 +141,7 @@ enum LiveImpactEstimator {
         var points=[(Int,Int)]()
         for (lead,lag) in [(0.75,0.55),(1.10,0.55),(0.75,0.70)] {
             if let pre=five(scoreAt-lead),let post=five(scoreAt+lag),
-               let xy=tip(pre,post,clear,config:config) { points.append(xy) }
+               let xy=tip(pre,post,clear,config:config,searchBox:searchBox) { points.append(xy) }
         }
         var distinct=[(Int,Int)]()
         for p in points where !distinct.contains(where: { hypot(Double($0.0-p.0),Double($0.1-p.1))<4 }) {
@@ -174,7 +174,7 @@ enum LiveImpactEstimator {
         return (max(min(a,b),min(c,d))+min(max(a,b),max(c,d)))*0.5
     }
 
-    static func tip(_ pre:[ImpactSlice],_ post:[ImpactSlice],_ clear:ImpactSlice,config:LiveImpactConfig)->(Int,Int)? {
+    static func tip(_ pre:[ImpactSlice],_ post:[ImpactSlice],_ clear:ImpactSlice,config:LiveImpactConfig,searchBox:CGRect?=nil)->(Int,Int)? {
         let w=config.w,h=config.h, n=w*h
         var dr=[Double](repeating:0,count:n),dg=dr,db=dr
         var oldR=dr,oldG=dr,oldB=dr
@@ -190,7 +190,12 @@ enum LiveImpactEstimator {
         let offsets=([dr,dg,db,oldR,oldG,oldB]).map { row in median(ids.map { row[$0] }) }
         var green=[Bool](repeating:false,count:n),motion=green,old=green
         var gx=[Double](), gy=[Double]()
+        let window=searchBox.map { box in
+            CGRect(x:box.minX*CGFloat(w),y:box.minY*CGFloat(h),width:box.width*CGFloat(w),height:box.height*CGFloat(h))
+                .insetBy(dx:-max(7,box.width*CGFloat(w)*0.18),dy:-max(7,box.height*CGFloat(h)*0.18))
+        }
         for i in 0..<n {
+            if let window,(!config.board[i] || !window.contains(CGPoint(x:i%w,y:i/w))) { continue }
             let r=dr[i]-offsets[0],g=dg[i]-offsets[1],b=db[i]-offsets[2]
             let strength=r*r+g*g+b*b
             if strength>22*22 && rg1[i]>8 && gb1[i]>15 && g-0.6*max(r,b)>10 {
@@ -234,7 +239,8 @@ enum LiveImpactEstimator {
             let projected=zip(gx,gy).map{($0-cx)*c+($1-cy)*s}.sorted()
             guard dist>=projected[Int(0.95*Double(projected.count-1))]+8 else { continue }
             let x=Int((cx+dist*c).rounded()),y=Int((cy+dist*s).rounded())
-            guard (0..<w).contains(x),(0..<h).contains(y),config.board[y*w+x] else { continue }
+            guard (0..<w).contains(x),(0..<h).contains(y),config.board[y*w+x],
+                  window?.contains(CGPoint(x:x,y:y)) ?? true else { continue }
             rays.append((support,dist,x,y))
         }
         guard let best=rays.max(by: { $0.0==$1.0 ? $0.1<$1.1 : $0.0<$1.0 }),

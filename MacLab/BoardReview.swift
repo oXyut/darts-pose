@@ -69,8 +69,13 @@ import UniformTypeIdentifiers
     @Published private(set) var visionBusy=false
     @Published private(set) var visionHint:String?
     @Published private(set) var hasVisionImpact=false
+    @Published private(set) var jevScoreSearch:CGRect?
+    @Published private(set) var jevScoreCandidate:ScoreRegion?
+    private var jevScoreImage:BoardVideoFrame?
+    var reviewImage:BoardVideoFrame? { jevScoreImage ?? frame }
+    private var jevScoreJob=UUID()
     private var visionImpact:(before:ImpactSlice,after:ImpactSlice,config:LiveImpactConfig,points:[BoardPoint],
-                              ticket:ImpactReviewLifetime.Ticket,total:Int)?
+                              ticket:ImpactReviewLifetime.Ticket,total:Int,time:Double,history:[ImpactSlice],clear:ImpactSlice)?
     struct VisionResult:Identifiable {
         let id:UUID
         let text:String
@@ -87,9 +92,11 @@ import UniformTypeIdentifiers
     }
     private static var visionRequests=0
     var hasVisionKey:Bool { DartVisionReview.configured }
+    var hasJevKey:Bool { JevBox.configured }
+    var canReviewImpact:Bool { hasJevKey || (hasVisionKey && visionImpact?.points.isEmpty==false) }
 
-    private func beginVision() -> Bool {
-        guard hasVisionKey,!visionBusy,Self.visionRequests<100 else { return false }
+    private func beginVision(jev:Bool=false) -> Bool {
+        guard (jev ? hasJevKey : hasVisionKey),!visionBusy,Self.visionRequests<100 else { return false }
         Self.visionRequests+=1;visionBusy=true;visionHint="AIが候補を比較中…"
         return true
     }
@@ -129,7 +136,98 @@ import UniformTypeIdentifiers
         }
     }
 
+    func prepareJevScoreSearch() {
+        guard live,let frame,let calibration,!visionBusy else { return }
+        discardJevScore()
+        let area:CGRect
+        if let region=scoreRegion {
+            area=region.rect.insetBy(dx:-0.065,dy:-0.065)
+        } else {
+            let marks=calibration.landmarks.prefix(4)
+            guard let left=marks.map({$0.x}).min(),let right=marks.map({$0.x}).max(),
+                  let bottom=marks.map({$0.y}).max() else { return }
+            let top=max(0,bottom-0.035)
+            area=CGRect(x:left-0.09,y:top,width:right-left+0.18,height:1-top)
+        }
+        let unit=area.intersection(CGRect(x:0,y:0,width:1,height:1))
+        guard !unit.isNull,unit.width>0.03,unit.height>0.03 else { return }
+        jevScoreSearch=unit;jevScoreImage=frame
+        visionHint="青い枠がTypeSafeへ送る範囲です。得点欄が内側にあり、人などが写っていないことを確認してください。"
+    }
+
+    func discardJevScore() {
+        jevScoreSearch=nil;jevScoreCandidate=nil;jevScoreImage=nil;jevScoreJob=UUID()
+    }
+
+    func searchJevScore() {
+        guard let area=jevScoreSearch,let frozen=jevScoreImage,live else { return }
+        let w=frozen.image.width,h=frozen.image.height
+        let crop=CGRect(x:area.minX*CGFloat(w),y:area.minY*CGFloat(h),width:area.width*CGFloat(w),height:area.height*CGFloat(h))
+            .integral.intersection(CGRect(x:0,y:0,width:w,height:h))
+        guard let image=frozen.image.cropping(to:crop),beginVision(jev:true) else { return }
+        let generation=scoreGeneration,job=jevScoreJob,ocr=scoreOCR
+        Task {
+            let answer=await JevBox.find([image],instruction:"Find only the complete multi-digit current TOTAL score number on the electronic DARTSLIVE Home display in state.current. Exclude round counter, individual throw values, labels, and other graphics.")
+            visionBusy=false
+            guard live,generation==scoreGeneration,job==jevScoreJob else { return }
+            jevScoreSearch=nil;jevScoreImage=nil
+            switch answer {
+            case .failed(let reason):visionHint=reason+" 元の得点枠は変更していません。"
+            case .box(let r):
+                guard let region=JevBox.scoreRegion(box:r,crop:crop,width:w,height:h) else {
+                    visionHint="Jevの得点枠が広すぎるか狭すぎるため保留。";return
+                }
+                let values=await Task.detached(priority:.utility) {
+                    region.crop(frozen.image).flatMap { ocr.read($0) }
+                }.value
+                guard live,generation==scoreGeneration,job==jevScoreJob else { return }
+                jevScoreCandidate=region
+                visionHint=values.map { "緑の枠が候補です。Macでの試し読み：\($0)点。合っていれば適用してください。" }
+                    ?? "緑の枠が候補ですが、得点を読み取れませんでした。元の枠は変更していません。"
+                if values==nil { jevScoreCandidate=nil }
+            }
+        }
+    }
+
+    func applyJevScore() {
+        guard let region=jevScoreCandidate else { return }
+        setScoreRegion(region)
+        visionHint="得点枠を適用しました。点数はDARTSLIVEの表示をMacで読み取ります。"
+    }
+
+    func reviewImpactWithJev() {
+        guard live,let snapshot=calibration,let evidence=visionImpact,
+              let before=DartVisionReview.boardImage(evidence.before,cfg:evidence.config),
+              let after=DartVisionReview.boardImage(evidence.after,cfg:evidence.config),
+              beginVision(jev:true) else { return }
+        visionImpact=nil;hasVisionImpact=false
+        Task {
+            let answer=await JevBox.find([before,after],instruction:"In state.current, tightly locate the full visible part of the ONE newly appeared yellow-green flight dart, including its flight, shaft, and board-facing tip. Compare with state.before; exclude every previous dart, board marking and shadow.")
+            let point:BoardPoint?,note:String
+            switch answer {
+            case .failed(let reason):point=nil;note=reason+" 着弾は保留。"
+            case .box(let box):
+                point=await Task.detached(priority:.utility) {
+                    guard box.width*box.height<=0.22 else { return nil as BoardPoint? }
+                    return LiveImpactEstimator.tipEvidence(evidence.history,clear:evidence.clear,scoreAt:evidence.time,
+                                                           config:evidence.config,searchBox:box).stable
+                }.value
+                note="Jevの枠内で新しい先端を確かめられず、着弾は保留。"
+            }
+            visionBusy=false;visionHint=nil
+            let disposition=visionLifetime.disposition(evidence.ticket)
+            guard live,disposition != .expired else { return }
+            let message:String
+            if let point,let landing=try? snapshot.measure(point) {
+                if disposition == .current { impactPreviewPoint=point }
+                message=String(format:"Jev補助候補：ブルから約 %.0f mm（未確認）",landing.distanceMM)
+            } else { message=note }
+            visionResults.append(.init(id:evidence.ticket.event,text:"合計 \(evidence.total) 点の投球 · "+message))
+            if visionResults.count>4 { visionResults.removeFirst(visionResults.count-4) }
+        }
+    }
     func reviewImpactWithVision() {
+        if hasJevKey { reviewImpactWithJev();return }
         guard live,let snapshot=calibration,let evidence=visionImpact,let before=DartVisionReview.boardImage(evidence.before,cfg:evidence.config),
               let after=DartVisionReview.boardImage(evidence.after,cfg:evidence.config,points:evidence.points),
               beginVision() else { return }
@@ -219,10 +317,11 @@ import UniformTypeIdentifiers
                     self.impactPreviewText=String(format:"着弾候補：ブルから約 %.0f mm（未確認）",landing.distanceMM)
                 } else {
                     self.impactPreviewText="着弾候補を絞れなかったため保留。"
-                    if let motion,let pts=evidence?.candidates,!pts.isEmpty,let ticket,let total,
+                    if let motion,let pts=evidence?.candidates,(!pts.isEmpty || self.hasJevKey),let ticket,let total,
                        let pre=history.last(where:{$0.t<=motion-0.35}),
                        let post=history.first(where:{$0.t>=motion+0.55}) {
-                        self.visionImpact=(pre,post,cfg,pts,ticket,total);self.hasVisionImpact=true
+                        let window=history.filter { $0.t>=at-1.14 && $0.t<=at+0.92 }
+                        self.visionImpact=(pre,post,cfg,pts,ticket,total,at,window,clear);self.hasVisionImpact=true
                     }
                 }
             }
@@ -230,7 +329,7 @@ import UniformTypeIdentifiers
     }
 
     func setScoreRegion(_ region:ScoreRegion?) {
-        scoreRegion=region
+        discardJevScore();scoreRegion=region
         resetImpactReview()
         impactPending=nil; impactJob=UUID()
         impactPreviewPoint=nil; impactPreviewText=nil; lastStableScoreAt=nil
@@ -238,7 +337,7 @@ import UniformTypeIdentifiers
     }
 
     func resetScoreReading() {
-        scoreGeneration=UUID()
+        discardJevScore();scoreGeneration=UUID()
         scores=ScoreTransitions()
         lastScoreSample = -Double.infinity
         scoreboardTotal=nil
@@ -427,7 +526,7 @@ import UniformTypeIdentifiers
 
     func clearCalibration() {
         guard throwsLog.isEmpty else { status="この計測には既に投球があります。変更する場合は別の盤面ウインドウを使ってください。"; return }
-        revision=UUID();points=[]; calibration=nil; current=nil; straight=nil; reference=nil
+        discardJevScore();revision=UUID();points=[]; calibration=nil; current=nil; straight=nil; reference=nil
         impactClear=nil; impactSetup=nil; stopImpactPreview(); resetImpactReview()
         autoAgreement=nil;autoRequested=false;autoSearching=false;autoAttempts=0;autoNextFrameAfter = -.infinity
         lastCandidate=nil; candidate=nil; candidateTime=nil;candidateSince=nil;baselineReady=false; impact=nil; lastTipFrame=nil;liveFeedback=nil
@@ -699,7 +798,18 @@ struct BoardReviewView: View {
                             }
                         }.disabled(model.frame==nil)
                     }
-                    if model.hasVisionKey && !recording && model.scoreRegion != nil {
+                    if model.hasJevKey && !recording && !pickingScore {
+                        if model.jevScoreSearch != nil {
+                            Button("青い範囲を送って検索") { model.searchJevScore() }.disabled(model.visionBusy)
+                            Button("取り消す") { model.discardJevScore() }.disabled(model.visionBusy)
+                        } else if model.jevScoreCandidate != nil {
+                            Button("緑の得点枠を適用") { model.applyJevScore() }.disabled(model.visionBusy)
+                            Button("元の枠を維持") { model.discardJevScore() }.disabled(model.visionBusy)
+                        } else {
+                            Button("Jevで得点欄を探す…") { model.prepareJevScoreSearch() }.disabled(model.visionBusy || model.calibration==nil)
+                        }
+                    }
+                    if model.hasVisionKey && !model.hasJevKey && !recording && model.scoreRegion != nil {
                         Button("AIで得点枠を確認") { model.refineScoreWithVision() }.disabled(model.visionBusy || pickingScore).help("選択済みの得点部分だけを OpenAI Decisions に送ります。")
                     }
                     if let total=model.scoreboardTotal {
@@ -728,8 +838,8 @@ struct BoardReviewView: View {
                recording || model.hasVisionImpact || model.visionBusy {
                 HStack {
                     Text(candidateText).font(.callout.bold()).foregroundStyle(.purple)
-                    if model.hasVisionKey && model.hasVisionImpact {
-                        Button("AIで着弾候補を確認") { model.reviewImpactWithVision() }.disabled(model.visionBusy).help("盤面だけの投球前後の画像を OpenAI Decisions に送ります。")
+                    if model.canReviewImpact && model.hasVisionImpact {
+                        Button(model.hasJevKey ? "Jevで着弾候補を探す" : "AIで着弾候補を確認") { model.reviewImpactWithVision() }.disabled(model.visionBusy).help("盤面だけの投球前後の画像を設定済みのAIに送ります。人や手が盤面に重なっている場合は送らないでください。")
                     }
                 }
             }
@@ -784,7 +894,7 @@ struct BoardReviewView: View {
         GeometryReader { geo in
             ZStack(alignment:.topLeading) {
                 Color.black
-                if let frame=model.frame {
+                if let frame=model.reviewImage {
                     let original=fitted(frame.image,size:geo.size)
                     let pivot=zoom>1 && model.points.count>=5 ? model.points[4] : .init(x:0.5,y:0.5)
                     let w=original.width*zoom,h=original.height*zoom
@@ -823,6 +933,13 @@ struct BoardReviewView: View {
                             let mark=CGRect(x:f.minX+rect.minX*f.width,y:f.minY+rect.minY*f.height,
                                             width:rect.width*f.width,height:rect.height*f.height)
                             c.stroke(Path(mark),with:.color(.orange),style:.init(lineWidth:1.5,dash:[4,2]))
+                        }
+                        for (rect,color) in [(model.jevScoreSearch,Color.cyan),(model.jevScoreCandidate?.rect,Color.green)] {
+                            if let rect {
+                                let mark=CGRect(x:f.minX+rect.minX*f.width,y:f.minY+rect.minY*f.height,
+                                                width:rect.width*f.width,height:rect.height*f.height)
+                                c.stroke(Path(mark),with:.color(color),style:.init(lineWidth:2,dash:[5,3]))
+                            }
                         }
                         if let first=firstScoreCorner { dot(c,viewPoint(first,f),.orange,4) }
                         if let point=model.impactPreviewPoint { dot(c,viewPoint(point,f),.purple,7) }

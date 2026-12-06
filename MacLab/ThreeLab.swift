@@ -364,6 +364,11 @@ struct ThreeLabView: View {
     @State private var showCalibration = false
     @State private var showAISettings = false
     @State private var aiKeyInput = ""
+    @State private var jevInput = ""
+    @State private var jevEnabled = JevBox.configured
+    @State private var jevBusy = false
+    @State private var jevStatus: String?
+    @AppStorage("PoseTrackAIUseSavedTypeSafeKey") private var useSavedJevKey = false
     @State private var aiEnabled = DartVisionReview.configured
     @State private var aiBusy = false
     @State private var aiStatus: String?
@@ -409,6 +414,42 @@ struct ThreeLabView: View {
         }
     }
 
+    private func loadJevKey() async {
+        guard useSavedJevKey,!jevEnabled,!jevBusy else { return }
+        jevBusy=true
+        defer { jevBusy=false }
+        do {
+            let key=try await Task.detached { try DartVisionKeychain(typeSafe:true).read() }.value
+            JevBox.setKey(key);jevEnabled=JevBox.configured
+            if !jevEnabled { jevStatus="保存済みのTypeSafeキーが見つかりません。" }
+        } catch { jevStatus="キーチェーンからTypeSafeキーを読み込めません。" }
+    }
+
+    private func saveJevKey() {
+        guard JevBox.acceptsKey(jevInput),!jevBusy else { return }
+        let key=jevInput;jevInput="";jevBusy=true
+        Task {
+            defer { jevBusy=false }
+            do {
+                try await Task.detached { try DartVisionKeychain(typeSafe:true).save(key) }.value
+                useSavedJevKey=true;JevBox.setKey(key);jevEnabled=JevBox.configured
+                jevStatus="TypeSafeキーを保存しました。次回の入力は不要です。"
+            } catch { jevStatus="TypeSafeキーをキーチェーンに保存できませんでした。" }
+        }
+    }
+
+    private func removeJevKey() {
+        guard !jevBusy else { return }
+        jevBusy=true
+        Task {
+            defer { jevBusy=false }
+            do {
+                try await Task.detached { try DartVisionKeychain(typeSafe:true).remove() }.value
+                useSavedJevKey=false;JevBox.setKey(nil);jevEnabled=false;jevStatus="保存済みのTypeSafeキーを削除しました。"
+            } catch { jevStatus="TypeSafeキーを削除できませんでした。" }
+        }
+    }
+
     private func openCalibration() {
         lab.invalidateBoardSetup()
         calibrationModel.setLive()
@@ -421,7 +462,7 @@ struct ThreeLabView: View {
             HStack {
                 Text("Mac × iPhone × iPad").font(.largeTitle.bold())
                 Spacer()
-                Button(aiEnabled ? "AI設定…（有効）" : "AI設定…") { showAISettings=true }
+                Button(jevEnabled ? "AI設定…（Jev Box有効）" : aiEnabled ? "AI設定…（有効）" : "AI設定…") { showAISettings=true }
                     .disabled(lab.state != nil)
             }
             Text("盤面1台＋フォーム2台。動画・骨格は停止後に回収。").foregroundStyle(.secondary)
@@ -505,10 +546,27 @@ struct ThreeLabView: View {
         .onChange(of:lab.cameraReady) { _,ready in
             if ready,!showBoard,!showCalibration,lab.canCalibrate(selected) { openCalibration() }
         }
-        .task { await loadSavedAIKey() }
-        .sheet(isPresented:$showAISettings,onDismiss:{ aiKeyInput="" }) {
+        .task { await loadSavedAIKey();await loadJevKey() }
+        .sheet(isPresented:$showAISettings,onDismiss:{ aiKeyInput="";jevInput="" }) {
             VStack(alignment:.leading,spacing:12) {
-                Text("OpenAI Decisions（試験版）").font(.title2.bold())
+                Text("TypeSafe Jev Box（試験版）").font(.title2.bold())
+                Text("得点欄と新しい矢の範囲を探します。OpenAIとは別のキーです。画像の送信は検索・確認ボタンを押したときだけです。")
+                    .fixedSize(horizontal:false,vertical:true)
+                SecureField("TypeSafe APIキー",text:$jevInput).disabled(jevBusy)
+                HStack {
+                    Button("TypeSafeキーをキーチェーンに保存") { saveJevKey() }
+                        .disabled(jevBusy || !JevBox.acceptsKey(jevInput))
+                    if useSavedJevKey { Button("TypeSafeキーを削除") { removeJevKey() }.disabled(jevBusy) }
+                }
+                if jevEnabled {
+                    Button("Jevを合成画像で確認") {
+                        jevBusy=true;jevStatus="TypeSafeへ合成画像を送信中…"
+                        Task { jevStatus=await JevBox.syntheticCheck();jevBusy=false }
+                    }.disabled(jevBusy)
+                }
+                if let jevStatus { Text(jevStatus).font(.caption) }
+                Divider()
+                Text("OpenAI Decisions（既存の候補確認）").font(.headline)
                 Text("キーはMacのキーチェーンに保存し、次回起動時も使います。画像を送るのはAI確認ボタンを押したときだけです。")
                     .fixedSize(horizontal:false,vertical:true)
                 SecureField("OpenAI APIキー",text:$aiKeyInput).disabled(aiBusy)
@@ -528,7 +586,7 @@ struct ThreeLabView: View {
                         Button("保存を解除…") { showRemoveAIKey=true }.disabled(aiBusy)
                     }
                     Spacer()
-                    Button("閉じる") { showAISettings=false }.keyboardShortcut(.cancelAction).disabled(aiBusy)
+                    Button("閉じる") { showAISettings=false }.keyboardShortcut(.cancelAction).disabled(aiBusy || jevBusy)
                     Button("キーチェーンに保存して有効にする") { saveAIKey() }
                         .keyboardShortcut(.defaultAction).disabled(aiBusy || !DartVisionReview.acceptsKey(aiKeyInput))
                 }

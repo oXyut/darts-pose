@@ -12,7 +12,7 @@ struct DartVisionReview {
         let description: String
     }
 
-    private final class SessionCredential: @unchecked Sendable {
+    fileprivate final class SessionCredential: @unchecked Sendable {
         let lock=NSLock()
         var value:String?
         func read()->String? { lock.withLock { value } }
@@ -89,7 +89,7 @@ struct DartVisionReview {
         }
     }
 
-    private final class FixedEndpoint: NSObject, URLSessionTaskDelegate, Sendable {
+    fileprivate final class FixedEndpoint: NSObject, URLSessionTaskDelegate, Sendable {
         func urlSession(_ session:URLSession,task:URLSessionTask,
                         willPerformHTTPRedirection response:HTTPURLResponse,
                         newRequest request:URLRequest,completionHandler:@escaping @Sendable (URLRequest?) -> Void) {
@@ -128,7 +128,7 @@ struct DartVisionReview {
         } catch { return .network }
     }
 
-    private static func dataURL(_ img:CGImage)->String? {
+    fileprivate static func dataURL(_ img:CGImage)->String? {
         guard (1...900).contains(img.width),(1...900).contains(img.height) else { return nil }
         let bytes=NSMutableData()
         guard let target=CGImageDestinationCreateWithData(bytes,UTType.png.identifier as CFString,1,nil) else { return nil }
@@ -179,13 +179,13 @@ struct DartVisionReview {
         return ctx.makeImage()
     }
 
-    private static func context(w:Int,h:Int)->CGContext? {
+    fileprivate static func context(w:Int,h:Int)->CGContext? {
         guard let c=CGContext(data:nil,width:w,height:h,bitsPerComponent:8,bytesPerRow:4*w,
                     space:CGColorSpaceCreateDeviceRGB(),bitmapInfo:CGImageAlphaInfo.noneSkipLast.rawValue) else { return nil }
         c.setFillColor(red:0,green:0,blue:0,alpha:1);c.fill(CGRect(x:0,y:0,width:w,height:h));return c
     }
 
-    private static func label(_ value:String,ctx:CGContext,x:Int,y:Int,size:CGFloat=14) {
+    fileprivate static func label(_ value:String,ctx:CGContext,x:Int,y:Int,size:CGFloat=14) {
         let font=CTFontCreateWithName("Helvetica-Bold" as CFString,size,nil)
         let s=NSAttributedString(string:value,attributes:[
             .init(kCTFontAttributeName as String):font,
@@ -222,11 +222,15 @@ struct ImpactReviewLifetime {
 struct DartVisionKeychain: @unchecked Sendable {
     enum Failure: Error { case status(OSStatus), invalidKey }
     var keychain: SecKeychain? = nil
+    var typeSafe = false
+    private func valid(_ key:String)->Bool {
+        typeSafe ? JevBox.acceptsKey(key) : DartVisionReview.acceptsKey(key)
+    }
     // The injectable location is used only by tests to isolate a disposable keychain.
     private var item: [String: Any] {
         [kSecClass as String:kSecClassGenericPassword,
-         kSecAttrService as String:"net.posetrack.mac.threeview.decisions",
-         kSecAttrAccount as String:"OpenAI project key"]
+         kSecAttrService as String:typeSafe ? "net.posetrack.mac.threeview.typesafe" : "net.posetrack.mac.threeview.decisions",
+         kSecAttrAccount as String:typeSafe ? "TypeSafe API key" : "OpenAI project key"]
     }
     func read() throws -> String? {
         var request=item
@@ -238,11 +242,11 @@ struct DartVisionKeychain: @unchecked Sendable {
         if status==errSecItemNotFound { return nil }
         guard status==errSecSuccess else { throw Failure.status(status) }
         guard let data=data as? Data,let text=String(data:data,encoding:.utf8),
-              DartVisionReview.acceptsKey(text) else { throw Failure.invalidKey }
+              valid(text) else { throw Failure.invalidKey }
         return text
     }
     func save(_ key:String) throws {
-        guard DartVisionReview.acceptsKey(key) else { throw Failure.invalidKey }
+        guard valid(key) else { throw Failure.invalidKey }
         let data=Data(key.trimmingCharacters(in:.whitespacesAndNewlines).utf8)
         var request=item
         if let keychain { request[kSecUseKeychain as String]=keychain }
@@ -260,5 +264,106 @@ struct DartVisionKeychain: @unchecked Sendable {
         if let keychain { request[kSecMatchSearchList as String]=[keychain] }
         let status=SecItemDelete(request as CFDictionary)
         guard status==errSecSuccess || status==errSecItemNotFound else { throw Failure.status(status) }
+    }
+}
+
+
+/// TypeSafe System One Box. Coordinates are a search hint, never a measurement.
+enum JevBox {
+    private static let credential=DartVisionReview.SessionCredential()
+    static var configured:Bool { credential.read() != nil }
+    static func acceptsKey(_ input:String)->Bool {
+        let key=input.trimmingCharacters(in:.whitespacesAndNewlines)
+        return !key.hasPrefix("sk-proj-") && key.range(of:#"^[A-Za-z0-9_.~-]{16,500}$"#,options:.regularExpression) != nil
+    }
+    static func setKey(_ key:String?) {
+        credential.set(key.flatMap { acceptsKey($0) ? $0.trimmingCharacters(in:.whitespacesAndNewlines) : nil })
+    }
+    enum Answer:Equatable {
+        case box(CGRect), failed(String)
+    }
+    private struct Reply:Decodable {
+        struct Item:Decodable {
+            struct Edges:Decodable { let left,right,top,bottom:Double }
+            let type:String
+            let box:Edges
+            let confidence:Double
+        }
+        let answers:[String:Item]
+    }
+    static func decode(_ data:Data)->Answer {
+        guard data.count<=256_000,
+              let item=(try? JSONDecoder().decode(Reply.self,from:data))?.answers["target"],
+              item.type=="box",(0...1).contains(item.confidence),
+              item.box.left>=0,item.box.right<=1,item.box.top>=0,item.box.bottom<=1,
+              item.box.left<item.box.right,item.box.top<item.box.bottom else {
+            return .failed("Jevの座標形式が不正です。")
+        }
+        guard item.confidence>=0.75 else { return .failed("Jevの確信度が低いため保留。") }
+        let b=item.box
+        return .box(CGRect(x:b.left,y:b.top,width:b.right-b.left,height:b.bottom-b.top))
+    }
+    static func makeRequest(_ images:[CGImage],instruction:String,token:String)->URLRequest? {
+        guard (1...2).contains(images.count),acceptsKey(token) else { return nil }
+        var entries=[String:[String:String]](),state=[String:String]()
+        for (i,img) in images.enumerated() {
+            // Keep the full image (no padding/cropping); separate x/y scaling preserves normalized edges.
+            let w=max(280,min(900,img.width)),h=max(280,min(900,img.height))
+            guard let ctx=DartVisionReview.context(w:w,h:h) else { return nil }
+            ctx.interpolationQuality = .high
+            ctx.draw(img,in:CGRect(x:0,y:0,width:w,height:h))
+            guard let img=ctx.makeImage(),let encoded=DartVisionReview.dataURL(img),
+                  let comma=encoded.firstIndex(of:",") else { return nil }
+            let id=UUID().uuidString
+            state[images.count==1 || i==1 ? "current" : "before"]=id
+            entries[id]=["type":"image","format":"png","data_base64":String(encoded[encoded.index(after:comma)...])]
+        }
+        let body:[String:Any]=["model":"jev-1.14.0","state":state,"assets":entries,
+            "questions":["target":["type":"box","instructions":instruction]]]
+        guard let data=try? JSONSerialization.data(withJSONObject:body),data.count<=3_200_000 else { return nil }
+        var req=URLRequest(url:URL(string:"https://api.typesafe.ai/v1/systemone")!)
+        req.httpMethod="POST";req.httpBody=data
+        req.setValue("Bearer "+token,forHTTPHeaderField:"Authorization")
+        req.setValue("application/json",forHTTPHeaderField:"Content-Type")
+        req.setValue("true",forHTTPHeaderField:"TypeSafe-Danger-Zone-Images")
+        return req
+    }
+    static func find(_ images:[CGImage],instruction:String) async -> Answer {
+        guard let key=credential.read(),let req=makeRequest(images,instruction:instruction,token:key) else {
+            return .failed("キーか画像を確認できず、送信していません。")
+        }
+        let config=URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest=6;config.timeoutIntervalForResource=8
+        let session=URLSession(configuration:config,delegate:DartVisionReview.FixedEndpoint(),delegateQueue:nil)
+        defer { session.finishTasksAndInvalidate() }
+        do {
+            let (bytes,response)=try await session.data(for:req)
+            guard let code=(response as? HTTPURLResponse)?.statusCode else { return .failed("Jevに接続できません。") }
+            guard code==200 else { return .failed("TypeSafe HTTP \(code)。") }
+            return decode(bytes)
+        } catch { return .failed("Jevに接続できないか、時間切れです。") }
+    }
+    static func syntheticCheck() async ->String {
+        guard let ctx=DartVisionReview.context(w:480,h:300) else { return "合成画像を準備できません。" }
+        ctx.setFillColor(red:0.9,green:0.15,blue:0.2,alpha:1)
+        ctx.fill(CGRect(x:290,y:160,width:125,height:100))
+        guard let image=ctx.makeImage() else { return "合成画像を準備できません。" }
+        switch await find([image],instruction:"Find the red rectangle in state.current; exclude the black background.") {
+        case .box(let r):
+            let expected=CGRect(x:290.0/480,y:40.0/300,width:125.0/480,height:100.0/300)
+            let overlap=r.intersection(expected)
+            let iou=overlap.isNull ? 0 : overlap.width*overlap.height/(r.width*r.height+expected.width*expected.height-overlap.width*overlap.height)
+            return iou>=0.5 ? "Jev実APIで合成画像の赤い枠を検出しました。" : "Jev実APIには接続できましたが、合成画像の枠が一致しません。"
+        case .failed(let reason):return reason
+        }
+    }
+    /// Compose coordinates from the exact integral crop sent, not from the SwiftUI canvas.
+    static func scoreRegion(box:CGRect,crop:CGRect,width:Int,height:Int)->ScoreRegion? {
+        guard width>0,height>0 else { return nil }
+        let w=CGFloat(width),h=CGFloat(height)
+        let raw=CGRect(x:(crop.minX+box.minX*crop.width)/w,y:(crop.minY+box.minY*crop.height)/h,
+                       width:box.width*crop.width/w,height:box.height*crop.height/h)
+        let padded=raw.insetBy(dx:-max(0.003,raw.width*0.13),dy:-max(0.003,raw.height*0.14))
+        return ScoreRegion(padded.intersection(CGRect(x:crop.minX/w,y:crop.minY/h,width:crop.width/w,height:crop.height/h)))
     }
 }
