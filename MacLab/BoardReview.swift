@@ -146,8 +146,9 @@ import UniformTypeIdentifiers
             let marks=calibration.landmarks.prefix(4)
             guard let left=marks.map({$0.x}).min(),let right=marks.map({$0.x}).max(),
                   let bottom=marks.map({$0.y}).max() else { return }
-            let top=max(0,bottom-0.035)
-            area=CGRect(x:left-0.09,y:top,width:right-left+0.18,height:1-top)
+            let top=min(0.89,bottom+0.055)
+            let width=max(0.19,min(0.44,(right-left)*1.48))
+            area=CGRect(x:(left+right-width)/2,y:top,width:width,height:1-top)
         }
         let unit=area.intersection(CGRect(x:0,y:0,width:1,height:1))
         guard !unit.isNull,unit.width>0.03,unit.height>0.03 else { return }
@@ -183,7 +184,7 @@ import UniformTypeIdentifiers
                 guard live,generation==scoreGeneration,job==jevScoreJob else { return }
                 jevScoreCandidate=region
                 visionHint=values.map { "緑の枠が候補です。Macでの試し読み：\($0)点。合っていれば適用してください。" }
-                    ?? "緑の枠が候補ですが、得点を読み取れませんでした。元の枠は変更していません。"
+                    ?? "Jevの候補から得点を読み取れなかったため保留。元の枠は変更していません。"
                 if values==nil { jevScoreCandidate=nil }
             }
         }

@@ -307,8 +307,14 @@ enum JevBox {
         guard (1...2).contains(images.count),acceptsKey(token) else { return nil }
         var entries=[String:[String:String]](),state=[String:String]()
         for (i,img) in images.enumerated() {
-            // Keep the full image (no padding/cropping); separate x/y scaling preserves normalized edges.
-            let w=max(280,min(900,img.width)),h=max(280,min(900,img.height))
+            // Preserve the aspect ratio and normalized coordinates. Reject crops too thin
+            // to fit both TypeSafe's minimum dimensions and our encoding limit.
+            let shortSide=min(img.width,img.height),longSide=max(img.width,img.height)
+            guard shortSide>0 else { return nil }
+            let minScale=280.0/Double(shortSide),maxScale=900.0/Double(longSide)
+            guard minScale<=maxScale else { return nil }
+            let scale=max(minScale,min(1,maxScale))
+            let w=Int((Double(img.width)*scale).rounded()),h=Int((Double(img.height)*scale).rounded())
             guard let ctx=DartVisionReview.context(w:w,h:h) else { return nil }
             ctx.interpolationQuality = .high
             ctx.draw(img,in:CGRect(x:0,y:0,width:w,height:h))

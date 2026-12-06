@@ -65,7 +65,7 @@ import ImageIO
             let png=Data(base64Encoded:asset["data_base64"]!)!
             let src=CGImageSourceCreateWithData(png as CFData,nil)!
             let padded=CGImageSourceCreateImageAtIndex(src,0,nil)!
-            precondition(padded.width==280 && padded.height==280)
+            precondition(padded.width==672 && padded.height==280)
         }
         print("Jev Box: endpoint, request schema, image dimensions, score mapping and rejection checks passed; no network")
         print("session key validation, enable and disable passed")
