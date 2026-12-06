@@ -1,3 +1,4 @@
+import UIKit
 import AVFoundation
 import Combine
 import CoreImage
@@ -63,7 +64,9 @@ struct AlignedPreview {
 
 final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     let session = AVCaptureSession()
+    private let isIPad = UIDevice.current.userInterfaceIdiom == .pad
     @Published private(set) var ready = false
+    @Published private(set) var multitaskingCamera: Bool?
     @Published private(set) var recording = false
     @Published private(set) var saving = false
     @Published private(set) var preview: AlignedPreview?
@@ -165,6 +168,11 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
         lastCameraDimensions = nil
         count = 0; callbacks = 0; lost = 0
         statsStart = ProcessInfo.processInfo.systemUptime
+        if isIPad {
+            let supported = session.isMultitaskingCameraAccessSupported
+            if supported { session.isMultitaskingCameraAccessEnabled = true }
+            DispatchQueue.main.async { self.multitaskingCamera = supported }
+        }
         session.startRunning()
         guard session.isRunning, let connection = output.connection(with: .video) else {
             if session.isRunning { session.stopRunning() }
@@ -343,7 +351,20 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
     private var labID: UUID?
     private var labCompletion: ((URL?) -> Void)?
 
-    func labStart(id: UUID, due: Double, accepted: @escaping (Bool) -> Void, completed: @escaping (URL?) -> Void) {
+    private var labCommitRequired = false
+    private var labCommitted = false
+    private var labDue: Double?
+
+    func labCommit(id: UUID, accepted: @escaping (Bool) -> Void) {
+        capture.async {
+            let allowed = self.labID == id && self.labCommitRequired && self.active
+                && (self.labDue.map { LabClock.now < $0 } ?? false)
+            if allowed { self.labCommitted = true }
+            DispatchQueue.main.async { accepted(allowed) }
+        }
+    }
+
+    func labStart(id: UUID, due: Double, requiresCommit: Bool = false, accepted: @escaping (Bool) -> Void, completed: @escaping (URL?) -> Void) {
         capture.async {
             let wait = due - LabClock.now
             guard self.active, self.take == nil, !self.writing, self.labID == nil, wait.isFinite, wait >= 0.25, wait <= 5 else {
@@ -357,9 +378,10 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
                 self.labPrepared = prepared
             } catch { DispatchQueue.main.async { accepted(false) }; self.report(error); return }
             self.labID = id; self.labCompletion = completed
+            self.labCommitRequired = requiresCommit; self.labCommitted = false; self.labDue = due
             self.capture.asyncAfter(deadline: .now() + max(0,due-LabClock.now)) {
                 guard self.labID == id else { return }
-                guard self.active, self.take == nil, !self.writing, let prepared = self.labPrepared else {
+                guard (!self.labCommitRequired || self.labCommitted), self.active, self.take == nil, !self.writing, let prepared = self.labPrepared else {
                     self.finishLab(nil); return
                 }
                 self.labPrepared = nil
@@ -383,7 +405,7 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
     private func finishLab(_ url: URL?) {
         let callback = labCompletion
         labPrepared?.abort(); labPrepared = nil
-        labID = nil; labCompletion = nil
+        labID = nil; labCompletion = nil; labDue = nil; labCommitRequired = false; labCommitted = false
         if let callback { DispatchQueue.main.async { callback(url) } }
     }
 
