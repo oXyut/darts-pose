@@ -1,6 +1,7 @@
 import AVFoundation
 import CoreImage
 import SwiftUI
+import Combine
 
 struct BoardVideoFrame {
     let image: CGImage
@@ -9,6 +10,7 @@ struct BoardVideoFrame {
 
 final class BoardFeed: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     @Published private(set) var latest: BoardVideoFrame?
+    let impactSamples=PassthroughSubject<ImpactSlice,Never>()
     let queue = DispatchQueue(label:"board.frame.sample",qos:.utility)
     let output = AVCaptureVideoDataOutput()
     private let context = CIContext(options:[.cacheIntermediates:false])
@@ -16,6 +18,10 @@ final class BoardFeed: NSObject, ObservableObject, AVCaptureVideoDataOutputSampl
     private var busy = false
     private var active = false
     private var generation = 0
+    private var impactConfig:LiveImpactConfig?
+    private var impactGeneration=0
+    private var lastImpact = -Double.infinity
+    private var impactBusy=false
     weak var session: AVCaptureSession?
 
     override init() {
@@ -25,14 +31,40 @@ final class BoardFeed: NSObject, ObservableObject, AVCaptureVideoDataOutputSampl
     }
     func setActive(_ flag: Bool) {
         if !flag { latest = nil }
-        queue.async { self.active=flag; self.generation += 1; self.last = -1 }
+        queue.async { self.active=flag; self.generation += 1; self.last = -1; self.lastImpact = -.infinity }
+    }
+    func setImpactConfig(_ config:LiveImpactConfig?) {
+        queue.async { self.impactConfig=config; self.impactGeneration+=1; self.lastImpact = -.infinity }
+    }
+
+    private func captureImpact(_ full:CIImage,at seconds:Double) {
+        guard let cfg=impactConfig,!impactBusy,seconds-lastImpact>=0.027 else { return }
+        let source=full.extent
+        let sx=source.width/CGFloat(cfg.width),sy=source.height/CGFloat(cfg.height)
+        guard abs(sx-sy)<0.004 else { return }
+        let roi=CGRect(x:source.minX+cfg.crop.minX*sx,
+                       y:source.minY+(CGFloat(cfg.height)-cfg.crop.maxY)*sy,
+                       width:cfg.crop.width*sx,height:cfg.crop.height*sy).integral
+        guard source.contains(roi),let image=context.createCGImage(full,from:roi),
+              let sample=LiveImpactConfig.captureCropped(image,w:cfg.w,h:cfg.h,at:seconds) else { return }
+        lastImpact=seconds
+        impactBusy=true
+        let g=generation,k=impactGeneration
+        DispatchQueue.main.async {
+            self.queue.async {
+                self.impactBusy=false
+                guard self.active,g==self.generation,k==self.impactGeneration else { return }
+                DispatchQueue.main.async { self.impactSamples.send(sample) }
+            }
+        }
     }
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
-        guard active, !busy,
-              let seconds=LabClock.captureHostTime(sampleBuffer.presentationTimeStamp,clock:session?.synchronizationClock),
-              last < 0 || seconds-last >= 0.16, let p=CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
-        last=seconds
+        guard active, let seconds=LabClock.captureHostTime(sampleBuffer.presentationTimeStamp,clock:session?.synchronizationClock),
+              let p=CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         let full=CIImage(cvPixelBuffer:p)
+        captureImpact(full,at:seconds)
+        guard !busy,last < 0 || seconds-last >= 0.16 else { return }
+        last=seconds
         let scale=min(1,1920/max(full.extent.width,full.extent.height))
         let raw=full.transformed(by:.init(scaleX:scale,y:scale))
         guard !raw.extent.isEmpty, let cg=context.createCGImage(raw,from:raw.extent) else { return }

@@ -18,14 +18,20 @@ import ImageIO
     let reader=ScoreReader()
     var detector=ScoreTransitions()
     var durations=[Double]()
-    for (index,path) in CommandLine.arguments.dropFirst().enumerated() {
+    var args=Array(CommandLine.arguments.dropFirst())
+    var fps=5.0
+    if args.first=="--fps",args.count>=2,let rate=Double(args[1]),rate.isFinite,rate>0 {
+        fps=rate
+        args.removeFirst(2)
+    }
+    for (index,path) in args.enumerated() {
         guard let source=CGImageSourceCreateWithURL(URL(fileURLWithPath:path) as CFURL,nil),
               let im=CGImageSourceCreateImageAtIndex(source,0,nil) else { continue }
         let start=ProcessInfo.processInfo.systemUptime
         let value=reader.read(im)
         let duration=(ProcessInfo.processInfo.systemUptime-start)*1000
         durations.append(duration)
-        if let e=detector.accept(value,at:0.2*Double(index)) { print("t=\(e.observedAt) total=\(e.displayedTotal) delta=\(String(describing:e.delta))");fflush(stdout) }
+        if let e=detector.accept(value,at:Double(index)/fps) { print("t=\(e.observedAt) total=\(e.displayedTotal) delta=\(String(describing:e.delta))");fflush(stdout) }
     }
     if !durations.isEmpty {
         let time=durations.sorted()

@@ -442,7 +442,7 @@ struct ThreeLabView: View {
             Text(lab.boardSetup == nil ? "録画前：盤面カメラを準備し、［盤面を補正…］で確認してください。" : "盤面補正済み。カメラやボードを動かしたら補正し直してください。")
                 .font(.callout)
             Text(lab.status)
-            Text("録画中は着弾を手動指定して骨格を照合。iPadの完全なバックグラウンド撮影には非対応。").font(.footnote).foregroundStyle(.secondary)
+            Text("着弾の自動候補は試験版。投球への記録・骨格照合は手動。iPadの完全なバックグラウンド撮影には非対応。").font(.footnote).foregroundStyle(.secondary)
             Spacer()
         }.padding(24)
         .onChange(of:selected) { _,_ in lab.invalidateBoardSetup() }
@@ -457,7 +457,7 @@ struct ThreeLabView: View {
                         .keyboardShortcut(.cancelAction)
                     Button("補正を確定") {
                         guard let setup=calibrationModel.reviewedSetup else { return }
-                        calibrationModel.saveReference()
+                        calibrationModel.saveReference(prepareLiveImpact:true)
                         lab.acceptBoardSetup(setup,cameraID:selected)
                         if boardReview.canChangeSource {
                             boardReview.setLive()
@@ -472,7 +472,7 @@ struct ThreeLabView: View {
              .onAppear { lab.recorder.boardFeed.setActive(true) }
              .onReceive(lab.recorder.boardFeed.$latest) { calibrationModel.incoming($0) }
         }
-        .sheet(isPresented:$showBoard,onDismiss:{ lab.recorder.boardFeed.setActive(false) }) {
+        .sheet(isPresented:$showBoard,onDismiss:{ boardReview.stopImpactPreview(); lab.recorder.boardFeed.setImpactConfig(nil); lab.recorder.boardFeed.setActive(false) }) {
             VStack {
                 HStack {
                     Spacer()
@@ -487,7 +487,15 @@ struct ThreeLabView: View {
                     recording:lab.state != nil)
             }.frame(minWidth:1000,minHeight:690)
              .onReceive(lab.recorder.boardFeed.$latest) { boardReview.incoming($0) }
-             .onAppear { if boardReview.live { lab.recorder.boardFeed.setActive(true) } }
+             .onReceive(lab.recorder.boardFeed.impactSamples) { boardReview.addImpactSample($0) }
+             .onChange(of:lab.state != nil) { _,active in
+                if active { lab.recorder.boardFeed.setImpactConfig(boardReview.armImpactPreview()) }
+                else { boardReview.stopImpactPreview();lab.recorder.boardFeed.setImpactConfig(nil) }
+             }
+             .onAppear {
+                if boardReview.live { lab.recorder.boardFeed.setActive(true) }
+                if lab.state != nil { lab.recorder.boardFeed.setImpactConfig(boardReview.armImpactPreview()) }
+             }
         }
     }
 }

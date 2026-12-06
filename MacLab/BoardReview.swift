@@ -53,9 +53,86 @@ import UniformTypeIdentifiers
     private var lastScoreSample = -Double.infinity
     private var scoreGeneration=UUID()
     private var scoreMisses=0
+    @Published private(set) var impactPreviewPoint:BoardPoint?
+    @Published private(set) var impactPreviewText:String?
+    private var impactClear:ImpactSlice?
+    private var impactSetup:LiveImpactConfig?
+    private var recentFrames=[BoardVideoFrame]()
+    private var impactStream:LiveImpactConfig?
+    private var impactFrames=[ImpactSlice]()
+    private var impactPending:Double?
+    private var lastStableScoreAt:Double?
+    private var impactJob=UUID()
+    private var impactComputing=false
+    private let impactWorker=DispatchQueue(label:"board.impact.detect",qos:.utility)
+
+    func armImpactPreview() -> LiveImpactConfig? {
+        impactPending=nil
+        lastStableScoreAt=nil
+        impactFrames.removeAll()
+        impactPreviewPoint=nil
+        impactPreviewText=nil
+        impactJob=UUID()
+        impactStream=nil
+        guard live,impactClear != nil,let cfg=impactSetup else { return nil }
+        impactStream=cfg
+        return cfg
+    }
+
+    func stopImpactPreview() {
+        impactStream=nil
+        impactFrames.removeAll()
+        impactPending=nil
+        impactJob=UUID()
+    }
+
+    private func scoreImpact(_ event:ScoreTransitions.Event) {
+        guard impactStream != nil else { return }
+        let previousRead=lastStableScoreAt
+        lastStableScoreAt=event.observedAt
+        guard let previousRead else { return } // Initial total is not a throw.
+        impactPreviewPoint=nil
+        impactPending=nil
+        impactJob=UUID()
+        guard event.delta != nil else { impactPreviewText=nil; return }
+        guard event.observedAt-previousRead>=2*LiveImpactEstimator.tolerance else {
+            impactPreviewText="更新が近すぎるため、着弾候補を保留。"
+            return
+        }
+        impactPending=event.observedAt
+        impactPreviewText="盤面映像から候補を確認中…"
+    }
+
+    func addImpactSample(_ sample:ImpactSlice) {
+        guard let cfg=impactStream,live,let clear=impactClear,clear.pixels.count==sample.pixels.count else { return }
+        guard impactFrames.last.map({$0.t<sample.t}) ?? true else { return }
+        impactFrames.append(sample)
+        impactFrames.removeAll { sample.t-$0.t>LiveImpactEstimator.retention }
+        if impactFrames.count>150 { impactFrames.removeFirst(impactFrames.count-150) }
+        guard !impactComputing,let at=impactPending,sample.t>=at+LiveImpactEstimator.wait else { return }
+        impactPending=nil
+        let generation=impactJob, history=impactFrames
+        impactComputing=true
+        impactWorker.async { [weak self] in
+            // Numeric scores do not participate in tip localization.
+            let motion=LiveImpactEstimator.motion(history,scoreAt:at,config:cfg)
+            let point=motion==nil ? nil : LiveImpactEstimator.stableTip(history,clear:clear,scoreAt:at,config:cfg)
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.impactComputing=false
+                guard self.impactJob==generation,self.impactStream != nil else { return }
+                self.impactPreviewPoint=point
+                if let point,let landing=try? self.calibration?.measure(point) {
+                    self.impactPreviewText=String(format:"着弾候補：ブルから約 %.0f mm（未確認）",landing.distanceMM)
+                } else { self.impactPreviewText="着弾候補を絞れなかったため保留。" }
+            }
+        }
+    }
 
     func setScoreRegion(_ region:ScoreRegion?) {
         scoreRegion=region
+        impactPending=nil; impactJob=UUID()
+        impactPreviewPoint=nil; impactPreviewText=nil; lastStableScoreAt=nil
         resetScoreReading()
     }
 
@@ -70,7 +147,7 @@ import UniformTypeIdentifiers
 
     private func readScore(_ frame:BoardVideoFrame) {
         guard let region=scoreRegion,!scoreReading,
-              frame.seconds-lastScoreSample>=0.19,
+              frame.seconds-lastScoreSample>=0.145,
               let crop=region.crop(frame.image) else { return }
         scoreReading=true
         lastScoreSample=frame.seconds
@@ -85,10 +162,11 @@ import UniformTypeIdentifiers
                 guard self.scoreGeneration==generation,self.live else { return }
                 if let event=self.scores.accept(value,at:seconds) {
                     self.scoreboardTotal=event.displayedTotal
+                    self.scoreImpact(event)
                 }
                 self.scoreMisses=value==nil ? self.scoreMisses+1 : 0
                 if self.scoreMisses>=5 { self.scoreboardText="得点欄を読めません。最後の読取値を表示しています。" }
-                else if self.scoreboardTotal != nil { self.scoreboardText="得点表示から読取。投球への割り当てはまだ行いません。" }
+                else if self.scoreboardTotal != nil { self.scoreboardText="得点欄の読取。投球への得点割り当ては行いません。" }
             }
         }
     }
@@ -107,6 +185,8 @@ import UniformTypeIdentifiers
         diameter=setup.calibration.diameterMM
         calibration=setup.calibration
         setScoreRegion(model.scoreRegion)
+        impactClear=model.impactClear
+        impactSetup=model.impactSetup
         reference=model.reference
         baselineReady=reference != nil
         status="収録前に確認した補正を適用しました。"
@@ -161,7 +241,7 @@ import UniformTypeIdentifiers
     func setLive() {
         guard canChangeSource else { status="保存済みの投球を維持するため、別の盤面ウインドウで開いてください。";return }
         task?.cancel(); gen=nil; poses=[]; poseSources=0
-        range=0; position=0; frame=nil; live=true; source="ライブ・Mac時刻"
+        range=0; position=0; frame=nil; recentFrames.removeAll(); live=true; source="ライブ・Mac時刻"
         clearCalibration()
         status="収録画面で盤面カメラを準備すると映ります。"
     }
@@ -169,6 +249,9 @@ import UniformTypeIdentifiers
     func incoming(_ image: BoardVideoFrame?) {
         guard live, let image else { return }
         frame=image
+        if recentFrames.last?.seconds != image.seconds { recentFrames.append(image) }
+        recentFrames.removeAll { image.seconds-$0.seconds>1.4 }
+        if recentFrames.count>5 { recentFrames.removeFirst(recentFrames.count-5) }
         readScore(image)
         if autoRequested,image.seconds>=autoNextFrameAfter { autoRequested=false; detect(on:image) }
         process(image.image,seconds:image.seconds)
@@ -242,6 +325,7 @@ import UniformTypeIdentifiers
     func clearCalibration() {
         guard throwsLog.isEmpty else { status="この計測には既に投球があります。変更する場合は別の盤面ウインドウを使ってください。"; return }
         revision=UUID();points=[]; calibration=nil; current=nil; straight=nil; reference=nil
+        impactClear=nil; impactSetup=nil; stopImpactPreview()
         autoAgreement=nil;autoRequested=false;autoSearching=false;autoAttempts=0;autoNextFrameAfter = -.infinity
         lastCandidate=nil; candidate=nil; candidateTime=nil;candidateSince=nil;baselineReady=false; impact=nil; lastTipFrame=nil;liveFeedback=nil
     }
@@ -266,8 +350,13 @@ import UniformTypeIdentifiers
         }
     }
 
-    func saveReference() {
+    func saveReference(prepareLiveImpact:Bool=false) {
         guard let frame,calibration != nil, let luma=BoardChangeDetector.luma(frame.image) else { return }
+        if prepareLiveImpact,let setup=reviewedSetup,let cfg=LiveImpactConfig(setup,tipMode:true) {
+            let patches=recentFrames.compactMap { cfg.capture($0.image,at:$0.seconds) }
+            impactClear=LiveImpactEstimator.emptyReference(patches)
+            impactSetup=impactClear==nil ? nil : cfg
+        }
         reference=luma; baselineReady=true; candidate=nil;lastCandidate=nil;candidateTime=nil;candidateSince=nil
         status="変化の比較元を保存しました（アプリ内のみ）。"
     }
@@ -496,6 +585,9 @@ struct BoardReviewView: View {
                          : model.scoreboardText).font(.caption)
                 }
             }
+            if let candidateText=model.impactPreviewText, recording, !calibrationOnly {
+                Text(candidateText).font(.callout.bold()).foregroundStyle(.purple)
+            }
             if calibrationOnly {
                 Text("盤面に何も刺さっていない状態で、外周とブルが合うことを見て確認してください。")
                 Text(model.status).font(.callout)
@@ -583,6 +675,7 @@ struct BoardReviewView: View {
                             c.stroke(Path(mark),with:.color(.orange),style:.init(lineWidth:1.5,dash:[4,2]))
                         }
                         if let first=firstScoreCorner { dot(c,viewPoint(first,f),.orange,4) }
+                        if let point=model.impactPreviewPoint { dot(c,viewPoint(point,f),.purple,7) }
                         if let p=model.candidate { dot(c,viewPoint(p,f),.yellow,7) }
                         if let p=model.current ?? model.lastLandingPoint { dot(c,viewPoint(p,f),.pink,5) }
                     }.allowsHitTesting(false)
