@@ -17,6 +17,15 @@ import CoreGraphics
              space:CGColorSpaceCreateDeviceRGB(),bitmapInfo:CGImageAlphaInfo.noneSkipLast.rawValue)!
         let pic=ctx.makeImage()!
         precondition(DartVisionReview.scoreContactSheet([pic,pic,pic,pic])?.height==328)
+        var run=ImpactReviewLifetime()
+        let first=run.startEvent()
+        // Starting/finishing file capture does not change the review lifetime.
+        precondition(run.disposition(first) == .current)
+        let next=run.startEvent()
+        precondition(run.disposition(first) == .earlier && run.disposition(next) == .current)
+        run.invalidate()
+        precondition(run.disposition(first) == .expired && run.disposition(next) == .expired)
+        print("review lifetime: capture stopped, later event and recalibration")
         print("choice validation, abstention, score rectangles and rendered contact sheet passed; no network")
     }
 }

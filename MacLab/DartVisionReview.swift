@@ -131,3 +131,25 @@ struct DartVisionReview {
         CTLineDraw(CTLineCreateWithAttributedString(s),ctx)
     }
 }
+
+
+/// Review lifetime is independent of the recorder's stop and local-worker job IDs.
+struct ImpactReviewLifetime {
+    struct Ticket: Equatable {
+        let run: UUID
+        let event: UUID
+    }
+    enum Disposition: Equatable { case current, earlier, expired }
+    private var run=UUID()
+    private(set) var current:Ticket?
+    mutating func startEvent()->Ticket {
+        let ticket=Ticket(run:run,event:UUID())
+        current=ticket
+        return ticket
+    }
+    mutating func invalidate() { run=UUID();current=nil }
+    func disposition(_ ticket:Ticket)->Disposition {
+        guard ticket.run==run else { return .expired }
+        return ticket==current ? .current : .earlier
+    }
+}
