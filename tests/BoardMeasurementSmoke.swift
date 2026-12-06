@@ -29,6 +29,16 @@ import Foundation
         precondition(off.estimatedPoints==0)
         let boundary=try c.measure(project(0,-0.55))
         precondition(boundary.nearBoundary && boundary.estimatedPoints==nil)
+        let proposal=BoardImpactProposal(id:UUID(),imagePoint:project(0,-0.55),landing:boundary,
+             tipFrameS:10.7,opticalImpactS:nil,scoreObservedAtS:10.3,observedPoints:17)
+        let confirmed=try proposal.confirmed(round:1,slot:1,poses:[])
+        let fromJSON=try JSONDecoder().decode(BoardThrow.self,from:JSONEncoder().encode(confirmed))
+        precondition(fromJSON.observedPoints==17 && fromJSON.estimatedPoints==nil && fromJSON.impactS==nil
+                     && fromJSON.scoreObservedAtS==10.3)
+        var legacy=try JSONSerialization.jsonObject(with:JSONEncoder().encode(confirmed)) as! [String:Any]
+        legacy.removeValue(forKey:"scoreObservedAtS")
+        let old=try JSONDecoder().decode(BoardThrow.self,from:JSONSerialization.data(withJSONObject:legacy))
+        precondition(old.scoreObservedAtS==nil && old.observedPoints==17)
         let divider=try c.measure(project(sin(.pi/20)*0.7,-cos(.pi/20)*0.7))
         precondition(divider.nearBoundary && divider.estimatedPoints==nil)
         let mapped=c.map.sourcePoint(.init(x:0.41,y:-0.27))
