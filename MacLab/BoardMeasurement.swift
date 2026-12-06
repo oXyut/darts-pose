@@ -308,23 +308,28 @@ struct BoardThrow: Codable, Identifiable {
     let observedPoints: Int?
     /// Present for an observed DARTSLIVE total change, never used as an impact timestamp.
     let scoreObservedAtS: Double?
+    /// First persistent visible flight; suitable for approximate pose alignment,
+    /// not interchangeable with the optical contact time.
+    let firstVisibleFlightS:Double?
+    var poseAnchorS:Double? { impactS ?? firstVisibleFlightS }
     let poses: [BoardPoseLink]
     var id: String { "\(round)-\(slot)" }
     var estimatedPoints: Int? { kind == .miss ? 0 : landing?.estimatedPoints }
 
     init(round: Int, slot: Int, kind: Kind, tipFrameS: Double?, impactS: Double?, imagePoint: BoardPoint?,
-         landing: BoardLanding?, observedPoints: Int?, poses: [BoardPoseLink], scoreObservedAtS:Double?=nil) throws {
+         landing: BoardLanding?, observedPoints: Int?, poses: [BoardPoseLink], scoreObservedAtS:Double?=nil, firstVisibleFlightS:Double?=nil) throws {
         guard (1...8).contains(round), (1...3).contains(slot),
               observedPoints.map({ (0...60).contains($0) }) ?? true,
               scoreObservedAtS.map({ $0.isFinite && $0>=0 && observedPoints != nil }) ?? true,
               tipFrameS.map({ $0.isFinite && $0>=0 }) ?? true,
               impactS.map({ $0.isFinite && $0>=0 }) ?? true,
+              firstVisibleFlightS.map({ $0.isFinite && $0>=0 }) ?? true,
               kind != .hit || (landing != nil && imagePoint != nil && tipFrameS != nil),
               kind == .hit || (landing == nil && imagePoint == nil)
         else { throw BoardError.invalidThrow }
         self.round=round; self.slot=slot; self.kind=kind; self.tipFrameS=tipFrameS; self.impactS=impactS
         self.imagePoint=imagePoint; self.landing=landing; self.observedPoints=observedPoints; self.scoreObservedAtS=scoreObservedAtS
-        self.poses=poses
+        self.firstVisibleFlightS=firstVisibleFlightS;self.poses=poses
     }
 }
 
@@ -335,13 +340,16 @@ struct BoardImpactProposal: Identifiable {
     let landing:BoardLanding
     let tipFrameS:Double
     let opticalImpactS:Double?
+    var firstVisibleFlightS:Double?=nil
+    var poseAnchorS:Double? { opticalImpactS ?? firstVisibleFlightS }
     let scoreObservedAtS:Double
     let observedPoints:Int
 
     func confirmed(round:Int,slot:Int,poses:[BoardPoseLink]) throws -> BoardThrow {
         try BoardThrow(round:round,slot:slot,kind:.hit,tipFrameS:tipFrameS,impactS:opticalImpactS,
                        imagePoint:imagePoint,landing:landing,observedPoints:observedPoints,
-                       poses:opticalImpactS==nil ? [] : poses,scoreObservedAtS:scoreObservedAtS)
+                       poses:poseAnchorS==nil ? [] : poses,scoreObservedAtS:scoreObservedAtS,
+                       firstVisibleFlightS:firstVisibleFlightS)
     }
 }
 

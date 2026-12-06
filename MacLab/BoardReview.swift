@@ -96,7 +96,7 @@ import UniformTypeIdentifiers
     var reviewImage:BoardVideoFrame? { jevScoreImage ?? frame }
     private var jevScoreJob=UUID()
     private var visionImpact:(before:ImpactSlice,after:ImpactSlice,config:LiveImpactConfig,points:[BoardPoint],
-                              ticket:ImpactReviewLifetime.Ticket,total:Int,time:Double,history:[ImpactSlice],clear:ImpactSlice,flight:CGRect?,delta:Int?,motion:Double?)?
+                              ticket:ImpactReviewLifetime.Ticket,total:Int,time:Double,history:[ImpactSlice],clear:ImpactSlice,flight:CGRect?,delta:Int?,motion:Double?,firstVisible:Double?)?
     struct VisionResult:Identifiable {
         let id:UUID
         let text:String
@@ -282,7 +282,8 @@ import UniformTypeIdentifiers
                 if let delta=evidence.delta,impactProposals.count<24,
                    !impactProposals.contains(where:{$0.id==evidence.ticket.event}) {
                     impactProposals.append(.init(id:evidence.ticket.event,imagePoint:point,landing:landing,
-                        tipFrameS:evidence.after.t,opticalImpactS:evidence.motion,scoreObservedAtS:evidence.time,observedPoints:delta))
+                        tipFrameS:evidence.after.t,opticalImpactS:evidence.motion,firstVisibleFlightS:evidence.firstVisible,
+                        scoreObservedAtS:evidence.time,observedPoints:delta))
                     impactProposals.sort { $0.scoreObservedAtS < $1.scoreObservedAtS }
                 }
                 message=String(format:"Jev補助候補：ブルから約 %.0f mm（未確認）",landing.distanceMM)
@@ -427,7 +428,8 @@ import UniformTypeIdentifiers
                        self.impactProposals.count<24,
                        !self.impactProposals.contains(where:{$0.id==ticket.event}) {
                         self.impactProposals.append(.init(id:ticket.event,imagePoint:point,landing:landing,
-                            tipFrameS:representative.t,opticalImpactS:motion,scoreObservedAtS:at,observedPoints:delta))
+                            tipFrameS:representative.t,opticalImpactS:motion,firstVisibleFlightS:lime?.firstVisibleS,
+                            scoreObservedAtS:at,observedPoints:delta))
                     }
                 } else {
                     if motion==nil {
@@ -447,7 +449,7 @@ import UniformTypeIdentifiers
                         : narrowed?.candidates.isEmpty==false ? (narrowed?.candidates ?? []) : (primary?.candidates ?? [])
                     if let (pre,post)=lime.map({($0.before,$0.after)}) ?? deltaPair,(!pts.isEmpty || self.hasJevKey),let ticket,let total {
                         let window=history.filter { $0.t>=at-1.23 && $0.t<=at+1.63 }
-                        self.visionImpact=(pre,post,cfg,pts,ticket,total,at,window,clear,lime?.flight,delta,motion);self.hasVisionImpact=true
+                        self.visionImpact=(pre,post,cfg,pts,ticket,total,at,window,clear,lime?.flight,delta,motion,lime?.firstVisibleS);self.hasVisionImpact=true
                         if lime != nil { self.impactPreviewText="黄緑の羽の出現を確認。先端は未確定。Jevで探索できます。" }
                     }
                     if point != nil,let delta {
@@ -767,16 +769,22 @@ import UniformTypeIdentifiers
             status="そのラウンド・投順は記録済みです。";return
         }
         do {
-            let poses=candidate.opticalImpactS.map { livePoseAt?($0) ?? [] } ?? []
+            let poses=candidate.poseAnchorS.map { livePoseAt?($0) ?? [] } ?? []
             let entry=try candidate.confirmed(round:round,slot:slot,poses:poses)
             throwsLog.append(entry)
             impactProposals.remove(at:index)
             if slot<3 { slot += 1 } else if round<8 { round += 1;slot=1 }
             current=nil;observed="";lastTipFrame=nil;impact=nil
             status="R\(entry.round)・第\(entry.slot)投を実得点\(candidate.observedPoints)点で記録しました。"
-            liveFeedback=candidate.opticalImpactS==nil
-                ? "着弾の正確な時刻がないため、この投球のフォームは照合していません。"
-                : BoardLiveFeedback.text(poses.filter { $0.device=="iphone" })
+            if candidate.poseAnchorS==nil {
+                liveFeedback="投球映像の時刻を特定できず、フォームは未照合。"
+            } else if poses.isEmpty {
+                liveFeedback="投球前の骨格は未受信。"
+            } else if candidate.opticalImpactS==nil {
+                liveFeedback="矢羽が見え始めた時刻を基準に、骨格 \(poses.count) フレームを記録。厳密な着弾時刻ではありません。"
+            } else {
+                liveFeedback=BoardLiveFeedback.text(poses.filter { $0.device=="iphone" })
+            }
         } catch { status=error.localizedDescription }
     }
 
@@ -820,10 +828,11 @@ import UniformTypeIdentifiers
         let maxT=start+35
         poses=seq;poseSources=seq.count
         throwsLog=throwsLog.map { entry in
-            guard let t=entry.impactS, t>=minT,t<=maxT else { return entry }
+            guard let t=entry.poseAnchorS, t>=minT,t<=maxT else { return entry }
             return (try? BoardThrow(round:entry.round,slot:entry.slot,kind:entry.kind,tipFrameS:entry.tipFrameS,
-                impactS:t,imagePoint:entry.imagePoint,landing:entry.landing,observedPoints:entry.observedPoints,
-                poses:seq.flatMap {$0.preceding(t)},scoreObservedAtS:entry.scoreObservedAtS)) ?? entry
+                impactS:entry.impactS,imagePoint:entry.imagePoint,landing:entry.landing,observedPoints:entry.observedPoints,
+                poses:seq.flatMap {$0.preceding(t)},scoreObservedAtS:entry.scoreObservedAtS,
+                firstVisibleFlightS:entry.firstVisibleFlightS)) ?? entry
         }
         status="回収した骨格データを、記録した着弾時刻に照合しました。"
     }

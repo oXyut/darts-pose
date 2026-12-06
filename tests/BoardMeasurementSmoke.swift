@@ -48,7 +48,15 @@ import Foundation
         precondition(BoardPoseSummary.rightElbowVerticalTravel(Array(elbowFrames.prefix(2)))==nil)
         let proposal=BoardImpactProposal(id:UUID(),imagePoint:project(0,-0.55),landing:boundary,
              tipFrameS:10.7,opticalImpactS:nil,scoreObservedAtS:10.3,observedPoints:17)
-        let confirmed=try proposal.confirmed(round:1,slot:1,poses:[])
+        let confirmed=try proposal.confirmed(round:1,slot:1,poses:elbowFrames)
+        precondition(confirmed.poses.isEmpty && confirmed.poseAnchorS==nil)
+        var withFlight=proposal
+        withFlight.firstVisibleFlightS=10.2
+        let approximate=try withFlight.confirmed(round:1,slot:2,poses:elbowFrames)
+        precondition(approximate.poses.count==4 && approximate.impactS==nil && approximate.poseAnchorS==10.2)
+        let decodedApprox=try JSONDecoder().decode(BoardThrow.self,from:JSONEncoder().encode(approximate))
+        precondition(decodedApprox.firstVisibleFlightS==10.2 && decodedApprox.scoreObservedAtS==10.3)
+
         let fromJSON=try JSONDecoder().decode(BoardThrow.self,from:JSONEncoder().encode(confirmed))
         precondition(fromJSON.observedPoints==17 && fromJSON.estimatedPoints==nil && fromJSON.impactS==nil
                      && fromJSON.scoreObservedAtS==10.3)
