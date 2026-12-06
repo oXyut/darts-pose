@@ -42,6 +42,46 @@ struct Skeleton: View {
     }
 }
 
+// Observe this app window's orientation, not the device's gravity or a global scene.
+private struct CaptureWindowOrientationReader: UIViewRepresentable {
+    let changed: (UIInterfaceOrientation) -> Void
+
+    func makeUIView(context: Context) -> Observer { Observer() }
+    func updateUIView(_ view: Observer, context: Context) { view.changed=changed; view.read() }
+    static func dismantleUIView(_ view: Observer, coordinator: ()) { view.stop() }
+
+    final class Observer: UIView {
+        var changed: ((UIInterfaceOrientation) -> Void)?
+        private var timer: Timer?
+        private var previous: UIInterfaceOrientation = .unknown
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            stop(); previous = .unknown
+            guard window != nil, UIDevice.current.userInterfaceIdiom == .pad else { return }
+            read()
+            // A 180° rotation or windowing change need not change the view's bounds.
+            let t=Timer(timeInterval:0.25,repeats:true) { [weak self] _ in
+                MainActor.assumeIsolated { self?.read() }
+            }
+            RunLoop.main.add(t,forMode:.common)
+            timer=t
+        }
+
+        override func layoutSubviews() { super.layoutSubviews(); read() }
+        func stop() { timer?.invalidate();timer=nil }
+        func read() {
+            guard let scene=window?.windowScene else { return }
+            let current: UIInterfaceOrientation
+            if #available(iOS 26.0,*) { current=scene.effectiveGeometry.interfaceOrientation }
+            else { current=scene.interfaceOrientation }
+            guard current != .unknown,current != previous,let changed else { return }
+            previous=current
+            changed(current)
+        }
+    }
+}
+
 struct Studio: View {
     @StateObject private var tracker = Pipeline()
     @Environment(\.scenePhase) private var phase
@@ -91,6 +131,12 @@ struct Studio: View {
             Text(tracker.ready ? (tracker.joints.isEmpty ? "姿勢を探索中" : "追跡中") : "カメラ停止中")
                 .font(.footnote).foregroundStyle(.secondary)
 
+            if UIDevice.current.userInterfaceIdiom == .pad, tracker.ready {
+                Text(tracker.captureLayout.landscape ? "撮影：横向き" : "撮影：縦向き")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .accessibilityIdentifier("captureOrientation")
+            }
+
             HStack(spacing: 6) {
                 metric("入力 FPS", tracker.stats.camera.formatted(.number.precision(.fractionLength(1))))
                 metric("推論 FPS", tracker.stats.pose.formatted(.number.precision(.fractionLength(1))))
@@ -135,6 +181,7 @@ struct Studio: View {
                 .accessibilityIdentifier("record")
         }
         .padding()
+        .background(CaptureWindowOrientationReader(changed:tracker.updateInterfaceOrientation).allowsHitTesting(false))
         .preferredColorScheme(.dark)
         .onChange(of: phase) { _, next in
             if next == .background { tracker.suspend() }

@@ -6,6 +6,7 @@ trap 'rm -rf "$tmp"' EXIT
 {
   echo 'import Foundation'
   sed -n '/^struct Joint:/,/^struct Telemetry {/p' PoseTrack/Pipeline.swift | sed '$d'
+  sed -n '/^enum CaptureLayout:/,/^struct AlignedPreview /p' PoseTrack/Pipeline.swift | sed '$d'
   echo 'enum TrackError: Error { case writer(String), noFrames, badCapture }'
 } > "$tmp/Types.swift"
 xcrun swiftc -swift-version 5 -suppress-warnings -parse-as-library "$tmp/Types.swift" PoseTrack/LabPeer.swift PoseTrack/Take.swift tests/TakeTimingSmoke.swift -o "$tmp/smoke"

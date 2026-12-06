@@ -19,7 +19,8 @@ struct RunInfo: Codable {
     let schema_version = 1
     let model = "pose_landmarker_lite"
     let camera_position: String
-    let coordinate_space = "normalized_unmirrored_portrait"
+    var coordinate_space = "normalized_unmirrored_portrait"
+    var capture_orientation: String?
     let start_utc: Date
     let target_pose_fps, requested_capture_fps, width, height: Int
     var pose_busy_skips = 0
@@ -48,11 +49,36 @@ enum TrackError: LocalizedError {
         case .cameraDenied: return "設定でPoseTrackのカメラアクセスを許可してください。"
         case .noModel: return "モデルがありません。Macで tools/fetch-model.sh を実行して再ビルドしてください。"
         case .unsupportedFPS(let fps): return "選択したカメラには \(fps) FPS の対応フォーマットがありません。別のFPSを選んでください。"
-        case .unexpectedOrientation: return "カメラが縦向きの映像を返しませんでした。カメラを停止して、iPhoneを縦にして開始してください。"
+        case .unexpectedOrientation: return "選択した画面の向きで映像を取得できませんでした。向きを決めてからカメラを再開してください。"
         case .badCapture: return "カメラを構成できませんでした。"
         case .noFrames: return "録画フレームがありません。少し待ってから停止してください。"
         case .writer(let reason): return "保存に失敗: \(reason)"
         case .interrupted: return "カメラが中断されました。"
+        }
+    }
+}
+
+enum CaptureLayout: String, Equatable {
+    case portrait, landscapeLeft = "landscape_left", landscapeRight = "landscape_right"
+    case upsideDown = "portrait_upside_down"
+
+    var landscape: Bool { self == .landscapeLeft || self == .landscapeRight }
+    var coordinateSpace: String {
+        switch self {
+        case .portrait: return "normalized_unmirrored_portrait"
+        case .upsideDown: return "normalized_unmirrored_portrait_upside_down"
+        case .landscapeLeft, .landscapeRight: return "normalized_unmirrored_landscape"
+        }
+    }
+    func matches(width: Int, height: Int) -> Bool {
+        width>0 && height>0 && (landscape ? width>height : height>width)
+    }
+    var angle: Int {
+        switch self {
+        case .portrait: return 90
+        case .upsideDown: return 270
+        case .landscapeLeft: return 180
+        case .landscapeRight: return 0
         }
     }
 }
@@ -67,6 +93,9 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
     private let isIPad = UIDevice.current.userInterfaceIdiom == .pad
     @Published private(set) var ready = false
     @Published private(set) var multitaskingCamera: Bool?
+    @Published private(set) var captureLayout: CaptureLayout = .portrait
+    private var requestedLayout: CaptureLayout = .portrait
+    private var activeLayout: CaptureLayout = .portrait
     @Published private(set) var recording = false
     @Published private(set) var saving = false
     @Published private(set) var preview: AlignedPreview?
@@ -88,7 +117,7 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
     private var requestedCaptureFPS = 30
     private var position: AVCaptureDevice.Position = .back
     private var latestLatency = 0.0
-    private var reassertedPortrait = false
+    private var reassertedLayout = false
     private let output = AVCaptureVideoDataOutput()
     private var model: PoseLandmarker?
     private var take: Take?
@@ -148,6 +177,7 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
     }
 
     private func startCamera() throws {
+        activeLayout = requestedLayout
         if camera == nil { try configure() }
         try applyCaptureFormat()
         guard let path = Bundle.main.path(forResource: "pose_landmarker_lite", ofType: "task") else {
@@ -164,7 +194,7 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
         nextPoseMS = nil
         generation += 1
         latestLatency = 0
-        reassertedPortrait = false
+        reassertedLayout = false
         lastCameraDimensions = nil
         count = 0; callbacks = 0; lost = 0
         statsStart = ProcessInfo.processInfo.systemUptime
@@ -178,12 +208,13 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
             if session.isRunning { session.stopRunning() }
             throw TrackError.badCapture
         }
-        guard Self.setPortrait(connection) else {
+        guard Self.applyLayout(activeLayout,to:connection) else {
             session.stopRunning()
             throw TrackError.badCapture
         }
         active = true
-        DispatchQueue.main.async { self.ready = true }
+        let layout=activeLayout
+        DispatchQueue.main.async { self.ready = true; self.captureLayout=layout }
     }
 
     func setCamera(front: Bool) {
@@ -192,7 +223,7 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
         capture.async {
             defer { DispatchQueue.main.async { self.switchingCamera = false } }
             let chosen: AVCaptureDevice.Position = front ? .front : .back
-            guard self.take == nil, !self.writing, self.position != chosen else { return }
+            guard self.take == nil, !self.writing, self.labID == nil, self.position != chosen else { return }
             guard let device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: chosen)
                 ?? (front ? AVCaptureDevice.default(.builtInTrueDepthCamera, for: .video, position: .front) : nil)
             else { self.report(TrackError.noCamera); return }
@@ -254,7 +285,7 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
         output.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
         output.alwaysDiscardsLateVideoFrames = true
         session.addOutput(output)
-        guard let c = output.connection(with: .video), Self.setPortrait(c) else {
+        guard let c = output.connection(with: .video), Self.applyLayout(activeLayout,to:c) else {
             session.removeOutput(output); session.removeInput(input)
             throw TrackError.badCapture
         }
@@ -262,22 +293,55 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
         camera = device
     }
 
-    // Both the data output and the preview use the camera-specific portrait orientation.
-    // A fixed rotation angle can differ from portrait across capture formats and positions.
+    // The captured pixels are rotated before inference, preview and the MOV writer.
     @discardableResult
-    static func setPortrait(_ connection: AVCaptureConnection) -> Bool {
+    static func applyLayout(_ layout: CaptureLayout, to connection: AVCaptureConnection) -> Bool {
         if connection.isVideoOrientationSupported {
-            connection.videoOrientation = .portrait
-        } else if connection.isVideoRotationAngleSupported(90) {
-            connection.videoRotationAngle = 90
-        } else {
-            return false
-        }
+            switch layout {
+            case .portrait: connection.videoOrientation = .portrait
+            case .upsideDown: connection.videoOrientation = .portraitUpsideDown
+            case .landscapeLeft: connection.videoOrientation = .landscapeLeft
+            case .landscapeRight: connection.videoOrientation = .landscapeRight
+            }
+        } else if connection.isVideoRotationAngleSupported(CGFloat(layout.angle)) {
+            connection.videoRotationAngle = CGFloat(layout.angle)
+        } else { return false }
         if connection.isVideoMirroringSupported {
             connection.automaticallyAdjustsVideoMirroring = false
             connection.isVideoMirrored = false
         }
         return true
+    }
+
+    func updateInterfaceOrientation(_ orientation: UIInterfaceOrientation) {
+        guard isIPad else { return }
+        let layout: CaptureLayout
+        switch orientation {
+        case .portrait: layout = .portrait
+        case .portraitUpsideDown: layout = .upsideDown
+        case .landscapeLeft: layout = .landscapeLeft
+        case .landscapeRight: layout = .landscapeRight
+        default: return
+        }
+        capture.async {
+            self.requestedLayout=layout
+            self.applyRequestedLayoutIfIdle()
+        }
+    }
+
+    private func applyRequestedLayoutIfIdle() {
+        guard active, take == nil, !writing, labID == nil, requestedLayout != activeLayout,
+              let c=output.connection(with:.video) else { return }
+        let layout=requestedLayout
+        session.beginConfiguration()
+        let changed=Self.applyLayout(layout,to:c)
+        session.commitConfiguration()
+        guard changed else { report(TrackError.unexpectedOrientation);return }
+        activeLayout=layout
+        generation += 1
+        lastCameraDimensions=nil
+        reassertedLayout=false
+        DispatchQueue.main.async { self.captureLayout=layout;self.preview=nil }
     }
 
     private func format(on camera: AVCaptureDevice, rate: Int) -> AVCaptureDevice.Format? {
@@ -309,7 +373,7 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
         let duration = CMTime(value: 1, timescale: CMTimeScale(requestedCaptureFPS))
         camera.activeVideoMinFrameDuration = duration
         camera.activeVideoMaxFrameDuration = duration
-        guard let c = output.connection(with: .video), Self.setPortrait(c) else {
+        guard let c = output.connection(with: .video), Self.applyLayout(activeLayout,to:c) else {
             throw TrackError.badCapture
         }
     }
@@ -373,7 +437,8 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
             guard let (w,h) = self.lastCameraDimensions else { DispatchQueue.main.async { accepted(false) }; return }
             do {
                 let prepared = try Take(root:self.root,targetFPS:self.limit,captureFPS:self.requestedCaptureFPS,
-                                        cameraPosition:self.position == .front ? "front" : "back",plannedStart:due)
+                                        cameraPosition:self.position == .front ? "front" : "back",plannedStart:due,
+                                        coordinateSpace:self.activeLayout.coordinateSpace,orientation:self.activeLayout.rawValue)
                 prepared.prewarm(width:w,height:h)
                 self.labPrepared = prepared
             } catch { DispatchQueue.main.async { accepted(false) }; self.report(error); return }
@@ -407,13 +472,15 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
         labPrepared?.abort(); labPrepared = nil
         labID = nil; labCompletion = nil; labDue = nil; labCommitRequired = false; labCommitted = false
         if let callback { DispatchQueue.main.async { callback(url) } }
+        capture.async { self.applyRequestedLayoutIfIdle() }
     }
 
     func beginRecording() {
         capture.async {
             guard self.active, self.take == nil, !self.writing, self.labID == nil else { return }
             do {
-                self.take = try Take(root: self.root, targetFPS: self.limit, captureFPS: self.requestedCaptureFPS, cameraPosition: self.position == .front ? "front" : "back")
+                self.take = try Take(root: self.root, targetFPS: self.limit, captureFPS: self.requestedCaptureFPS, cameraPosition: self.position == .front ? "front" : "back",
+                                     coordinateSpace:self.activeLayout.coordinateSpace,orientation:self.activeLayout.rawValue)
                 DispatchQueue.main.async { self.recording = true }
             } catch { self.report(error) }
         }
@@ -458,22 +525,21 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
         guard pts.isNumeric else { return }
         count += 1
         let width = CVPixelBufferGetWidth(pixel), height = CVPixelBufferGetHeight(pixel)
-        // Never draw landscape coordinates over a portrait preview or save a mismatched take.
-        // Apply orientation once more if the first buffers were queued before reconfiguration.
-        if width > height {
+        // Reject queued buffers with dimensions inconsistent with this capture orientation.
+        if !activeLayout.matches(width:width,height:height) {
             take?.noteOrientationRejection()
-            if !reassertedPortrait {
-                reassertedPortrait = true
-                Self.setPortrait(connection)
+            if !reassertedLayout {
+                reassertedLayout = true
+                Self.applyLayout(activeLayout,to:connection)
                 capture.asyncAfter(deadline: .now() + .milliseconds(800)) { [weak self, generation] in
-                    guard let self, self.active, self.generation == generation, self.reassertedPortrait else { return }
+                    guard let self, self.active, self.generation == generation, self.reassertedLayout else { return }
                     self.report(TrackError.unexpectedOrientation)
                     self.suspend()
                 }
             }
             return
         }
-        reassertedPortrait = false
+        reassertedLayout = false
         lastCameraDimensions = (width,height)
         let capturedTake = take
         let host = LabClock.captureHostTime(pts,clock:session.synchronizationClock)

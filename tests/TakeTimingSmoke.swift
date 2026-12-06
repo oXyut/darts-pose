@@ -2,12 +2,12 @@ import AVFoundation
 import Foundation
 
 @main struct TakeTimingSmoke {
-    static func frame(at ms: Int) throws -> CMSampleBuffer {
+    static func frame(at ms: Int,width:Int=64,height:Int=96) throws -> CMSampleBuffer {
         var pixel: CVPixelBuffer?
-        precondition(CVPixelBufferCreate(nil,64,96,kCVPixelFormatType_32BGRA,nil,&pixel) == kCVReturnSuccess)
+        precondition(CVPixelBufferCreate(nil,width,height,kCVPixelFormatType_32BGRA,nil,&pixel) == kCVReturnSuccess)
         let buf = pixel!
         CVPixelBufferLockBaseAddress(buf,[])
-        memset(CVPixelBufferGetBaseAddress(buf),82,CVPixelBufferGetBytesPerRow(buf)*96)
+        memset(CVPixelBufferGetBaseAddress(buf),82,CVPixelBufferGetBytesPerRow(buf)*height)
         CVPixelBufferUnlockBaseAddress(buf,[])
         var desc: CMVideoFormatDescription?
         precondition(CMVideoFormatDescriptionCreateForImageBuffer(allocator:nil,imageBuffer:buf,formatDescriptionOut:&desc) == noErr)
@@ -21,6 +21,7 @@ import Foundation
     static func main() throws {
         try sourceGap()
         try writerBackpressure()
+        try landscapeRecording()
     }
 
     static func writerBackpressure() throws {
@@ -75,6 +76,43 @@ import Foundation
             .split(separator:"\n").map { try JSONDecoder().decode(PoseFrame.self,from:Data($0.utf8)).t_ms }
         precondition(rows == [0,33,66,165])
         print("Writer queue stall with continuous synthetic input: two queue drops, matched pose rows, saved PTS gap only")
+    }
+
+    static func landscapeRecording() throws {
+        precondition(CaptureLayout.landscapeLeft.matches(width:1920,height:1080))
+        precondition(CaptureLayout.landscapeRight.matches(width:1280,height:720))
+        precondition(!CaptureLayout.landscapeRight.matches(width:720,height:1280))
+        precondition(!CaptureLayout.portrait.matches(width:1920,height:1080))
+        precondition(Set([CaptureLayout.portrait.angle,CaptureLayout.upsideDown.angle,
+                          CaptureLayout.landscapeRight.angle,CaptureLayout.landscapeLeft.angle])==Set([0,90,180,270]))
+        let root=FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at:root) }
+        let q=DispatchQueue(label:"test.landscape.writer")
+        let layout=CaptureLayout.landscapeLeft
+        let take=try Take(root:root,targetFPS:30,captureFPS:30,cameraPosition:"back",
+                          coordinateSpace:layout.coordinateSpace,orientation:layout.rawValue,writerQueue:q)
+        take.prewarm(width:96,height:64)
+        q.sync {}
+        for ms in [0,33,66] {
+            let sample=try frame(at:ms,width:96,height:64)
+            let ticket=take.offerVideo(sample,pts:sample.presentationTimeStamp,width:96,height:64,
+                                       hostPTS:100+Double(ms)/1000,callbackHost:101+Double(ms)/1000)!
+            take.appendPose([Joint(i:16,x:0.7,y:0.4,z:0,visibility:1,presence:1)],latency:0,ticket:ticket)
+            q.sync {}
+        }
+        let done=DispatchSemaphore(value:0)
+        var result: Result<URL,Error>?
+        take.finish { result=$0;done.signal() }
+        precondition(done.wait(timeout:.now()+10) == .success)
+        let folder=try result!.get()
+        let decoder=JSONDecoder();decoder.dateDecodingStrategy = .iso8601
+        let meta=try decoder.decode(RunInfo.self,from:Data(contentsOf:folder.appendingPathComponent("run.json")))
+        precondition(meta.width==96 && meta.height==64 && meta.pose_rows==3)
+        precondition(meta.capture_orientation=="landscape_left" && meta.coordinate_space=="normalized_unmirrored_landscape")
+        let video=AVURLAsset(url:folder.appendingPathComponent("video.mov"))
+        let size=video.tracks(withMediaType:.video).first?.naturalSize
+        precondition(size?.width==96 && size?.height==64)
+        print("Landscape: four orientation modes, actual 96×64 MOV and 3 aligned pose rows passed")
     }
 
     static func sourceGap() throws {

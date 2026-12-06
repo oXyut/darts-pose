@@ -55,6 +55,7 @@ final class Take {
     private var closed = false
 
     init(root: URL, targetFPS: Int, captureFPS: Int, cameraPosition: String, plannedStart: Double? = nil,
+         coordinateSpace: String = "normalized_unmirrored_portrait", orientation: String? = nil,
          writerQueue: DispatchQueue = DispatchQueue(label:"posetrack.writer",qos:.userInitiated)) throws {
         io = writerQueue
         let fm = FileManager.default
@@ -77,6 +78,8 @@ final class Take {
         destination = final
         captureTiming = CaptureTiming(requested_start_host_s: plannedStart)
         info = RunInfo(camera_position: cameraPosition, start_utc: now, target_pose_fps: targetFPS, requested_capture_fps: captureFPS, width: 0, height: 0)
+        info.coordinate_space = coordinateSpace
+        info.capture_orientation = orientation
     }
 
     func prewarm(width: Int,height: Int) {
@@ -196,6 +199,8 @@ final class Take {
                                 video_frames:self.acceptedFrames,video_dropped:self.rejectedFrames + baseTiming.writer_queue_drops,
                                 pose_attempts:base.pose_attempts,pose_errors:base.pose_errors,pose_rows:self.poseRows,
                                 pose_detected:self.poseDetected,last_video_ms:self.lastVideoMS)
+            final.coordinate_space = base.coordinate_space
+            final.capture_orientation = base.capture_orientation
             var timing = baseTiming
             timing.first_saved_frame_host_s = self.writerTiming.first_saved_frame_host_s
             timing.writer_prepare_wall_ms = self.writerTiming.writer_prepare_wall_ms
