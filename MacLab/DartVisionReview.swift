@@ -291,7 +291,7 @@ enum JevBox {
         }
         let answers:[String:Item]
     }
-    static func decode(_ data:Data)->Answer {
+    static func decode(_ data:Data,minimumConfidence:Double=0.75)->Answer {
         guard data.count<=256_000,
               let item=(try? JSONDecoder().decode(Reply.self,from:data))?.answers["target"],
               item.type=="box",(0...1).contains(item.confidence),
@@ -299,7 +299,7 @@ enum JevBox {
               item.box.left<item.box.right,item.box.top<item.box.bottom else {
             return .failed("Jevの座標形式が不正です。")
         }
-        guard item.confidence>=0.75 else { return .failed("Jevの確信度が低いため保留。") }
+        guard item.confidence>=minimumConfidence else { return .failed("Jevの確信度が低いため保留。") }
         let b=item.box
         return .box(CGRect(x:b.left,y:b.top,width:b.right-b.left,height:b.bottom-b.top))
     }
@@ -334,7 +334,7 @@ enum JevBox {
         req.setValue("true",forHTTPHeaderField:"TypeSafe-Danger-Zone-Images")
         return req
     }
-    static func find(_ images:[CGImage],instruction:String) async -> Answer {
+    static func find(_ images:[CGImage],instruction:String,minimumConfidence:Double=0.75) async -> Answer {
         guard let key=credential.read(),let req=makeRequest(images,instruction:instruction,token:key) else {
             return .failed("キーか画像を確認できず、送信していません。")
         }
@@ -346,7 +346,7 @@ enum JevBox {
             let (bytes,response)=try await session.data(for:req)
             guard let code=(response as? HTTPURLResponse)?.statusCode else { return .failed("Jevに接続できません。") }
             guard code==200 else { return .failed("TypeSafe HTTP \(code)。") }
-            return decode(bytes)
+            return decode(bytes,minimumConfidence:minimumConfidence)
         } catch { return .failed("Jevに接続できないか、時間切れです。") }
     }
     static func syntheticCheck() async ->String {

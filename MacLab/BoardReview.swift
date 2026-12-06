@@ -72,6 +72,7 @@ import UniformTypeIdentifiers
     @Published private(set) var jevScoreSearch:CGRect?
     @Published private(set) var jevScoreCandidate:ScoreRegion?
     private var jevScoreImage:BoardVideoFrame?
+    private var jevScoreFrames=[BoardVideoFrame]()
     var reviewImage:BoardVideoFrame? { jevScoreImage ?? frame }
     private var jevScoreJob=UUID()
     private var visionImpact:(before:ImpactSlice,after:ImpactSlice,config:LiveImpactConfig,points:[BoardPoint],
@@ -152,12 +153,12 @@ import UniformTypeIdentifiers
         }
         let unit=area.intersection(CGRect(x:0,y:0,width:1,height:1))
         guard !unit.isNull,unit.width>0.03,unit.height>0.03 else { return }
-        jevScoreSearch=unit;jevScoreImage=frame
+        jevScoreSearch=unit;jevScoreImage=frame;jevScoreFrames=recentFrames
         visionHint="青い枠がTypeSafeへ送る範囲です。得点欄が内側にあり、人などが写っていないことを確認してください。"
     }
 
     func discardJevScore() {
-        jevScoreSearch=nil;jevScoreCandidate=nil;jevScoreImage=nil;jevScoreJob=UUID()
+        jevScoreSearch=nil;jevScoreCandidate=nil;jevScoreImage=nil;jevScoreFrames.removeAll();jevScoreJob=UUID()
     }
 
     func searchJevScore() {
@@ -166,26 +167,46 @@ import UniformTypeIdentifiers
         let crop=CGRect(x:area.minX*CGFloat(w),y:area.minY*CGFloat(h),width:area.width*CGFloat(w),height:area.height*CGFloat(h))
             .integral.intersection(CGRect(x:0,y:0,width:w,height:h))
         guard let image=frozen.image.cropping(to:crop),beginVision(jev:true) else { return }
-        let generation=scoreGeneration,job=jevScoreJob,ocr=scoreOCR
+        let generation=scoreGeneration,job=jevScoreJob,ocr=scoreOCR,previous=scoreboardTotal
+        let samples=jevScoreFrames.filter { $0.image.width==w && $0.image.height==h }
         Task {
-            let answer=await JevBox.find([image],instruction:"Find only the complete multi-digit current TOTAL score number on the electronic DARTSLIVE Home display in state.current. Exclude round counter, individual throw values, labels, and other graphics.")
+            let answer=await JevBox.find([image],instruction:"Box the large bright total-score digits near the center of the small tablet display in state.current. Only the large digits, not the tablet or the smaller numbers.",minimumConfidence:0.45)
             visionBusy=false
             guard live,generation==scoreGeneration,job==jevScoreJob else { return }
-            jevScoreSearch=nil;jevScoreImage=nil
+            jevScoreSearch=nil;jevScoreImage=nil;jevScoreFrames.removeAll()
             switch answer {
             case .failed(let reason):visionHint=reason+" 元の得点枠は変更していません。"
             case .box(let r):
                 guard let region=JevBox.scoreRegion(box:r,crop:crop,width:w,height:h) else {
                     visionHint="Jevの得点枠が広すぎるか狭すぎるため保留。";return
                 }
-                let values=await Task.detached(priority:.utility) {
-                    region.crop(frozen.image).flatMap { ocr.read($0) }
+                let agreed=await Task.detached(priority:.utility) { () -> (ScoreRegion,Int)? in
+                    let limit=CGRect(x:crop.minX/CGFloat(w),y:crop.minY/CGFloat(h),
+                                     width:crop.width/CGFloat(w),height:crop.height/CGFloat(h))
+                    let roi=region.rect
+                    let sizeOptions:[(CGFloat,CGFloat)]=[(0,0),(0.08,0.12),(0.16,0.23),(-0.08,-0.08)]
+                    let offsets:[(CGFloat,CGFloat)]=[(0,0),(0,-0.13),(0,0.13),(-0.11,0),(0.11,0)]
+                    var good=[(ScoreRegion,Int)]()
+                    for (dx,dy) in offsets {
+                        for (sx,sy) in sizeOptions {
+                            let adjusted=roi.insetBy(dx:-roi.width*sx,dy:-roi.height*sy)
+                                .offsetBy(dx:roi.width*dx,dy:roi.height*dy).intersection(limit)
+                            guard let candidate=ScoreRegion(adjusted),
+                                  let value=candidate.crop(frozen.image).flatMap({ocr.read($0)}),
+                                  previous==nil || previous==value else { continue }
+                            let reads=samples.compactMap { candidate.crop($0.image).flatMap({ocr.read($0)}) }
+                            if reads.count>=3,reads.allSatisfy({$0==value}) { good.append((candidate,value)) }
+                        }
+                    }
+                    return Set(good.map{$0.1}).count==1 ? good.first : nil
                 }.value
                 guard live,generation==scoreGeneration,job==jevScoreJob else { return }
-                jevScoreCandidate=region
-                visionHint=values.map { "緑の枠が候補です。Macでの試し読み：\($0)点。合っていれば適用してください。" }
-                    ?? "Jevの候補から得点を読み取れなかったため保留。元の枠は変更していません。"
-                if values==nil { jevScoreCandidate=nil }
+                jevScoreCandidate=agreed?.0
+                if let (_,value)=agreed {
+                    visionHint="緑の枠が候補です。Macで\(value)点を複数フレーム確認。合っていれば適用してください。"
+                } else {
+                    visionHint="Jevの候補から得点を安定して読めなかったため保留。元の枠は変更していません。"
+                }
             }
         }
     }
