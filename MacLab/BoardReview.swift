@@ -25,6 +25,8 @@ import UniformTypeIdentifiers
     @Published var source="未選択"
     @Published var poseSources=0
     @Published var baselineReady=false
+    @Published private(set) var autoSearching=false
+    @Published private(set) var autoAgreement:Double?
     @Published var liveFeedback: String?
     private var gen: AVAssetImageGenerator?
     private var task: Task<Void,Never>?
@@ -35,6 +37,7 @@ import UniformTypeIdentifiers
     private var lastTipFrame: Double?
     var lastLandingPoint: BoardPoint? { throwsLog.last?.imagePoint }
     private var processing=false
+    private var autoRequested=false
     private var revision=UUID()
     private let worker=DispatchQueue(label:"board.rectification",qos:.userInitiated)
     private let warp=BoardWarp()
@@ -112,7 +115,47 @@ import UniformTypeIdentifiers
     func incoming(_ image: BoardVideoFrame?) {
         guard live, let image else { return }
         frame=image
+        if autoRequested { autoRequested=false; detect(on:image) }
         process(image.image,seconds:image.seconds)
+    }
+
+    func requestAutoCalibration() {
+        guard live,!autoSearching else { return }
+        clearCalibration()
+        if let frame { detect(on:frame) }
+        else { autoRequested=true;status="盤面カメラの映像を待っています。" }
+    }
+
+    private func detect(on frame:BoardVideoFrame) {
+        guard !autoSearching else { return }
+        autoSearching=true
+        status="外周・ブル・盤面の目印を照合中…"
+        let tag=revision,warp=self.warp
+        worker.async {
+            let sample=Result {
+                let match=try BoardAutoCalibration.load(frame.image)
+                guard let preview=warp.corrected(frame.image,by:match.calibration.map) else {
+                    throw BoardError.calibration("正面補正を描画できませんでした。")
+                }
+                return (match,preview)
+            }
+            DispatchQueue.main.async {
+                guard self.revision==tag else { return }
+                self.autoSearching=false
+                switch sample {
+                case .success(let pair):
+                    let (match,preview)=pair
+                    self.calibration=match.calibration
+                    self.points=match.calibration.landmarks
+                    self.diameter=match.calibration.diameterMM
+                    self.straight=preview
+                    self.autoAgreement=match.agreement
+                    self.status="盤面候補を検出。外周・ブル・リングが合っていれば［補正を確定］。"
+                case .failure:
+                    self.status="盤面を照合できません。全体が映り、照明と画角が基準に近いことを確認して［再検出］。"
+                }
+            }
+        }
     }
 
     func seek(_ seconds:Double) {
@@ -136,6 +179,7 @@ import UniformTypeIdentifiers
     func clearCalibration() {
         guard throwsLog.isEmpty else { status="この計測には既に投球があります。変更する場合は別の盤面ウインドウを使ってください。"; return }
         revision=UUID();points=[]; calibration=nil; current=nil; straight=nil; reference=nil
+        autoAgreement=nil;autoRequested=false;autoSearching=false
         lastCandidate=nil; candidate=nil; candidateTime=nil;candidateSince=nil;baselineReady=false; impact=nil; lastTipFrame=nil;liveFeedback=nil
     }
 
@@ -352,7 +396,11 @@ struct BoardReviewView: View {
                 }
             }
             HStack {
-                if model.calibration==nil {
+                if calibrationOnly {
+                    Button("再検出") { model.requestAutoCalibration() }.disabled(model.autoSearching)
+                    if model.autoSearching { ProgressView().controlSize(.small) }
+                    if model.autoAgreement != nil { Text("提案：外周・ブル・リングを確認").foregroundStyle(.green) }
+                } else if model.calibration==nil {
                     Text(BoardCalibration.labels[min(model.points.count,9)]).bold()
                     TextField("ダブル外径 mm",value:$model.diameter,format:.number).frame(width:78)
                     Text("外径 mm（実測値を優先）").font(.caption)
@@ -365,7 +413,9 @@ struct BoardReviewView: View {
                     }
                     if model.impact != nil { Text("着弾時刻あり").foregroundStyle(.green) }
                 }
-                Button("補正をやり直す") { model.clearCalibration() }.disabled(!model.throwsLog.isEmpty || recording)
+                if !calibrationOnly {
+                    Button("補正をやり直す") { model.clearCalibration() }.disabled(!model.throwsLog.isEmpty || recording)
+                }
             }
             if calibrationOnly {
                 Text("盤面に何も刺さっていない状態で、外周とブルが合うことを見て確認してください。")
@@ -452,6 +502,7 @@ struct BoardReviewView: View {
                             return
                         }
                         guard f.contains(v.location) else { return }
+                        if calibrationOnly { return }
                         model.pick(.init(x:(v.location.x-f.minX)/f.width,y:(v.location.y-f.minY)/f.height))
                     })
                 } else { Text("映像待ち").foregroundStyle(.white).position(x:geo.size.width/2,y:geo.size.height/2) }

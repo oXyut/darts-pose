@@ -367,6 +367,7 @@ struct ThreeLabView: View {
     private func openCalibration() {
         lab.invalidateBoardSetup()
         calibrationModel.setLive()
+        calibrationModel.requestAutoCalibration()
         showCalibration=true
     }
 
@@ -445,6 +446,9 @@ struct ThreeLabView: View {
             Spacer()
         }.padding(24)
         .onChange(of:selected) { _,_ in lab.invalidateBoardSetup() }
+        .onChange(of:lab.cameraReady) { _,ready in
+            if ready,!showBoard,!showCalibration,lab.canCalibrate(selected) { openCalibration() }
+        }
         .sheet(isPresented:$showCalibration,onDismiss:{ lab.recorder.boardFeed.setActive(false) }) {
             VStack {
                 HStack {
