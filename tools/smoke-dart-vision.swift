@@ -10,6 +10,14 @@ import CoreGraphics
             d=try check("choice","candidate","none"), e=try check("choice","candidate","bad"),
             f=try check("choice","candidate","crop_0",0.48), g=try check("choice","candidate","crop_0",true)
         precondition(a=="crop_0" && [b,c,d,e,f,g].allSatisfy{$0==nil})
+        func verdict(_ answer:[String:Any])->DartVisionReview.Verdict {
+            let data=try! JSONSerialization.data(withJSONObject:["answers":[answer]])
+            return DartVisionReview.decodeVerdict(data,ids:["crop_0"])
+        }
+        precondition(verdict(["name":"candidate","type":"refusal"]) == .refused)
+        precondition(verdict(["name":"candidate","type":"choice","choice":"none","confidence":0.99]) == .abstained)
+        precondition(verdict(["name":"candidate","type":"choice","choice":"crop_0","confidence":0.5]) == .lowConfidence)
+        precondition(verdict(["name":"candidate","type":"choice","choice":"unknown","confidence":0.99]) == .malformed)
         let base=ScoreRegion(CGRect(x:0.4,y:0.6,width:0.1,height:0.06))!
         let variants=DartVisionReview.scoreVariants(base)
         precondition(variants.count==4 && variants.allSatisfy{base.rect.insetBy(dx:-1e-9,dy:-1e-9).contains($0.rect)})

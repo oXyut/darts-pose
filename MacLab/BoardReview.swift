@@ -105,10 +105,10 @@ import UniformTypeIdentifiers
             description:"Image row labelled "+String(UnicodeScalar(65+$0)!)) }
         let recent=Array(recentFrames.suffix(5)),ocr=scoreOCR
         Task {
-            let choice=await DartVisionReview.choose(options,images:[sheet],instructions:
+            let verdict=await DartVisionReview.choose(options,images:[sheet],instructions:
                 "Rows are alternate crops of the same cumulative score. Choose all digits with margins and no other UI. Do not infer the score; choose none if the digits are not clear.")
             var confirmed:ScoreRegion?
-            if let index=options.firstIndex(where:{$0.id==choice}) {
+            if let index=options.firstIndex(where:{$0.id==verdict.candidate}) {
                 let proposal=regions[index]
                 let totals=await Task.detached(priority:.utility) {
                     recent.compactMap { proposal.crop($0.image).flatMap { ocr.read($0) } }
@@ -118,7 +118,9 @@ import UniformTypeIdentifiers
             visionBusy=false
             guard ticket==scoreGeneration,live else { visionHint=nil;return }
             if let confirmed { setScoreRegion(confirmed);visionHint="AIの得点枠候補をローカル読取で確認しました。"
-            } else { visionHint="AIの枠候補を得点読取で確認できなかったため、元の枠を維持。" }
+            } else if verdict.candidate != nil {
+                visionHint="AIは枠を選びましたが、Macの得点読取が安定せず元の枠を維持。"
+            } else { visionHint=verdict.status+" 元の枠を維持。" }
         }
     }
 
@@ -130,18 +132,18 @@ import UniformTypeIdentifiers
         let options=evidence.points.indices.map { DartVisionReview.Choice(id:"tip_"+String($0),
             description:"Board point labelled "+String(UnicodeScalar(65+$0)!)) }
         Task {
-            let choice=await DartVisionReview.choose(options,images:[before,after],instructions:
+            let verdict=await DartVisionReview.choose(options,images:[before,after],instructions:
                 "Find the NEW dart board contact point in the after image. Choose only a supplied marker on the visible point. Ignore the flight, shaft, previous darts and shadows. Choose none if uncertain.")
             visionBusy=false
             visionHint=nil
             let disposition=visionLifetime.disposition(evidence.ticket)
             guard live,disposition != .expired else { return }
             let message:String
-            if let index=options.firstIndex(where:{$0.id==choice}),
+            if let index=options.firstIndex(where:{$0.id==verdict.candidate}),
                let landing=try? snapshot.measure(evidence.points[index]) {
                 if disposition == .current { impactPreviewPoint=evidence.points[index] }
                 message=String(format:"AI補助候補：ブルから約 %.0f mm（未確認）",landing.distanceMM)
-            } else { message="AIでも着弾候補を確認できず保留。" }
+            } else { message=verdict.status+" 着弾は保留。" }
             visionResults.append(.init(id:evidence.ticket.event,text:"合計 \(evidence.total) 点の投球 · "+message))
             if visionResults.count>4 { visionResults.removeFirst(visionResults.count-4) }
         }

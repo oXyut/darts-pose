@@ -43,12 +43,50 @@ struct DartVisionReview {
     }
     private struct Reply: Decodable { let answers: [Answer] }
 
-    static func approvedChoice(_ response: Data, ids: [String]) -> String? {
+    enum Verdict: Equatable {
+        case selected(String), abstained, lowConfidence, refused, malformed, network, http(Int), localInput
+        var candidate:String? { if case .selected(let id)=self { return id };return nil }
+        var status:String {
+            switch self {
+            case .selected: return "AIが候補を選択。"
+            case .abstained: return "AIは候補を選びませんでした。"
+            case .lowConfidence: return "AI候補の確信度が基準未満でした。"
+            case .refused: return "AIは判定を返しませんでした。"
+            case .malformed: return "APIの回答形式を確認できませんでした。"
+            case .network: return "APIに接続できないか、時間切れです。"
+            case .http(let code): return "APIが HTTP \(code) を返しました。"
+            case .localInput: return "画像またはキーを確認できず、APIには送っていません。"
+            }
+        }
+    }
+
+    static func decodeVerdict(_ response: Data, ids: [String]) -> Verdict {
         guard let answers=try? JSONDecoder().decode(Reply.self,from:response).answers,
-              answers.count==1, let a=answers.first, a.name=="candidate", a.type=="choice",
-              let choice=a.choice, ids.contains(choice), let confidence=a.confidence,
-              confidence.isFinite, (0.85...1).contains(confidence) else { return nil }
-        return choice
+              answers.count==1, let a=answers.first, a.name=="candidate" else { return .malformed }
+        if a.type=="refusal" { return .refused }
+        guard a.type=="choice",let choice=a.choice else { return .malformed }
+        if choice=="none" { return .abstained }
+        guard ids.contains(choice),let confidence=a.confidence,confidence.isFinite,(0...1).contains(confidence) else { return .malformed }
+        return confidence>=0.85 ? .selected(choice) : .lowConfidence
+    }
+
+    static func approvedChoice(_ response:Data,ids:[String])->String? {
+        decodeVerdict(response,ids:ids).candidate
+    }
+
+    static func syntheticCheck() async -> String {
+        guard let ctx=context(w:340,h:155) else { return Verdict.localInput.status }
+        label("A      42",ctx:ctx,x:28,y:93,size:34)
+        label("B      R1",ctx:ctx,x:28,y:25,size:34)
+        guard let image=ctx.makeImage() else { return Verdict.localInput.status }
+        let answer=await choose([.init(id:"row_a",description:"Top row marked A."),
+                                 .init(id:"row_b",description:"Bottom row marked B.")],
+              images:[image],instructions:"Which row shows the number 42 to the right of the label? If unclear choose none.")
+        switch answer {
+        case .selected("row_a"): return "実APIの画像確認に成功：合成画像の42を正しく選びました。"
+        case .selected: return "実APIに接続済み。合成画像の選択が一致しませんでした。"
+        default: return answer.status
+        }
     }
 
     private final class FixedEndpoint: NSObject, URLSessionTaskDelegate, Sendable {
@@ -59,20 +97,20 @@ struct DartVisionReview {
         }
     }
 
-    static func choose(_ choices:[Choice], images:[CGImage], instructions:String) async -> String? {
+    static func choose(_ choices:[Choice], images:[CGImage], instructions:String) async -> Verdict {
         let token=key
         guard !token.isEmpty, (1...4).contains(choices.count), Set(choices.map(\.id)).count==choices.count,
-              (1...3).contains(images.count) else { return nil }
+              (1...3).contains(images.count) else { return .localInput }
         var content:[[String:String]]=[["type":"input_text","text":instructions]]
         for image in images {
-            guard let url=dataURL(image) else { return nil }
+            guard let url=dataURL(image) else { return .localInput }
             content.append(["type":"input_image","image_url":url])
         }
         let options=choices.map { ["value":$0.id,"description":$0.description] } +
             [["value":"none","description":"Unclear, ambiguous, or none of the supplied candidates."]]
         let body:[String:Any]=["model":"gpt-6-luna","input":[["role":"user","content":content]],
                               "questions":[["name":"candidate","type":"choice","instructions":instructions,"choices":options]]]
-        guard let data=try? JSONSerialization.data(withJSONObject:body),data.count<=3_000_000 else { return nil }
+        guard let data=try? JSONSerialization.data(withJSONObject:body),data.count<=3_000_000 else { return .localInput }
         var req=URLRequest(url:URL(string:"https://api.openai.com/v1/decisions")!)
         req.httpMethod="POST";req.httpBody=data
         req.setValue("Bearer "+token,forHTTPHeaderField:"Authorization")
@@ -81,9 +119,13 @@ struct DartVisionReview {
         config.timeoutIntervalForRequest=6;config.timeoutIntervalForResource=8
         let session=URLSession(configuration:config,delegate:FixedEndpoint(),delegateQueue:nil)
         defer { session.finishTasksAndInvalidate() }
-        guard let (bytes,response)=try? await session.data(for:req),
-              (response as? HTTPURLResponse)?.statusCode==200,bytes.count<=256_000 else { return nil }
-        return approvedChoice(bytes,ids:choices.map(\.id))
+        do {
+            let (bytes,response)=try await session.data(for:req)
+            guard let code=(response as? HTTPURLResponse)?.statusCode else { return .network }
+            guard code==200 else { return .http(code) }
+            guard bytes.count<=256_000 else { return .malformed }
+            return decodeVerdict(bytes,ids:choices.map(\.id))
+        } catch { return .network }
     }
 
     private static func dataURL(_ img:CGImage)->String? {
@@ -143,8 +185,8 @@ struct DartVisionReview {
         c.setFillColor(red:0,green:0,blue:0,alpha:1);c.fill(CGRect(x:0,y:0,width:w,height:h));return c
     }
 
-    private static func label(_ value:String,ctx:CGContext,x:Int,y:Int) {
-        let font=CTFontCreateWithName("Helvetica-Bold" as CFString,14,nil)
+    private static func label(_ value:String,ctx:CGContext,x:Int,y:Int,size:CGFloat=14) {
+        let font=CTFontCreateWithName("Helvetica-Bold" as CFString,size,nil)
         let s=NSAttributedString(string:value,attributes:[
             .init(kCTFontAttributeName as String):font,
             .init(kCTForegroundColorAttributeName as String):CGColor(gray:1,alpha:1)])

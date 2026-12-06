@@ -513,6 +513,15 @@ struct ThreeLabView: View {
                     .fixedSize(horizontal:false,vertical:true)
                 SecureField("OpenAI APIキー",text:$aiKeyInput).disabled(aiBusy)
                 if let aiStatus { Text(aiStatus).font(.caption) }
+                if aiEnabled {
+                    Button("合成画像で接続を確認") {
+                        aiBusy=true;aiStatus="OpenAIへ合成画像を送信中…"
+                        Task {
+                            aiStatus=await DartVisionReview.syntheticCheck()
+                            aiBusy=false
+                        }
+                    }.disabled(aiBusy)
+                }
                 if aiBusy { ProgressView().controlSize(.small) }
                 HStack {
                     if useSavedAIKey {
