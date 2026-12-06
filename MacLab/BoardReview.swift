@@ -283,7 +283,10 @@ import UniformTypeIdentifiers
         impactPreviewText=nil
         impactJob=UUID()
         impactStream=nil
-        guard live,impactClear != nil,let cfg=impactSetup else { return nil }
+        guard live,impactClear != nil,let cfg=impactSetup else {
+            impactPreviewText="着弾保留：空の盤面の基準を取得できませんでした。";return nil
+        }
+        impactPreviewText=scoreRegion==nil ? "着弾待機：得点枠が未設定です。" : "着弾待機：得点欄の初期値を確認中。"
         impactStream=cfg
         return cfg
     }
@@ -291,22 +294,27 @@ import UniformTypeIdentifiers
     func stopImpactPreview() {
         impactStream=nil
         impactFrames.removeAll()
+        if impactPending != nil { impactPreviewText="着弾保留：停止までに投球後のフレームが揃いませんでした。" }
         impactPending=nil
-        impactJob=UUID()
+        // Already-dispatched work has its own immutable frame snapshot; don't discard it
+        // solely because capture stopped. A new run or calibration still expires it.
     }
 
     private func scoreImpact(_ event:ScoreTransitions.Event) {
         guard impactStream != nil else { return }
         let previousRead=lastStableScoreAt
         lastStableScoreAt=event.observedAt
-        guard let previousRead else { return } // Initial total is not a throw.
+        guard let previousRead else {
+            impactPreviewText="着弾待機：合計 \(event.displayedTotal) 点を基準に、次の得点更新を待っています。"
+            return // Initial total is not a throw.
+        }
         visionImpact=nil;hasVisionImpact=false
         _ = visionLifetime.startEvent()
         impactTotal=event.displayedTotal
         impactPreviewPoint=nil
         impactPending=nil
         impactJob=UUID()
-        guard event.delta != nil else { impactPreviewText=nil; return }
+        guard event.delta != nil else { impactPreviewText="着弾待機：投球に対応しない得点更新。"; return }
         guard event.observedAt-previousRead>=2*LiveImpactEstimator.tolerance else {
             impactPreviewText="更新が近すぎるため、着弾候補を保留。"
             return
@@ -333,16 +341,23 @@ import UniformTypeIdentifiers
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.impactComputing=false
-                guard self.impactJob==generation,self.impactStream != nil else { return }
+                guard self.impactJob==generation,self.live else { return }
                 self.impactPreviewPoint=point
                 if let point,let landing=try? self.calibration?.measure(point) {
                     self.impactPreviewText=String(format:"着弾候補：ブルから約 %.0f mm（未確認）",landing.distanceMM)
                 } else {
-                    self.impactPreviewText="着弾候補を絞れなかったため保留。"
+                    if motion==nil {
+                        let head=history.first?.t ?? at,tail=history.last?.t ?? at
+                        let gap=zip(history,history.dropFirst()).map{$1.t-$0.t}.max() ?? 0
+                        let detail=String(format:"得点前 %.2f 秒／得点後 %.2f 秒・最大間隔 %.0f ms",at-head,tail-at,gap*1000)
+                        let why=head>at-1.25 || tail<at+1.60 ? "前後フレーム不足"
+                            : gap>0.14 ? "盤面フレームに欠落" : "単一の着弾変化を確認できず"
+                        self.impactPreviewText="着弾保留：\(why)（\(detail)）。Jev送信なし。"
+                    } else { self.impactPreviewText="着弾保留：盤面変化は確認、先端は未確定。" }
                     if let motion,let pts=evidence?.candidates,(!pts.isEmpty || self.hasJevKey),let ticket,let total,
                        let pre=history.last(where:{$0.t<=motion-0.35}),
                        let post=history.first(where:{$0.t>=motion+0.55}) {
-                        let window=history.filter { $0.t>=at-1.14 && $0.t<=at+0.92 }
+                        let window=history.filter { $0.t>=at-1.17 && $0.t<=at+0.94 }
                         self.visionImpact=(pre,post,cfg,pts,ticket,total,at,window,clear);self.hasVisionImpact=true
                     }
                 }
@@ -856,8 +871,7 @@ struct BoardReviewView: View {
                 }
             }
             if let hint=model.visionHint { Text(hint).font(.caption) }
-            if let candidateText=model.impactPreviewText, !calibrationOnly,!model.currentImpactHasVisionResult,
-               recording || model.hasVisionImpact || model.visionBusy {
+            if let candidateText=model.impactPreviewText, !calibrationOnly,!model.currentImpactHasVisionResult {
                 HStack {
                     Text(candidateText).font(.callout.bold()).foregroundStyle(.purple)
                     if model.canReviewImpact && model.hasVisionImpact {

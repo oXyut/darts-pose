@@ -68,6 +68,15 @@ import ImageIO
             precondition(padded.width==672 && padded.height==280)
         }
         print("Jev Box: endpoint, request schema, image dimensions, score mapping and rejection checks passed; no network")
+        let clean=(0..<40).map { ImpactSlice(t:Double($0)/24,pixels:[],gray:[]) }
+        let missing=clean.filter { abs($0.t-Double(8)/24)>0.001 }
+        for sequence in [clean,missing] {
+            let selected=LiveImpactEstimator.framesNear(sequence,start:0.25)!
+            precondition(Set(selected.map{$0.t}).count==5)
+        }
+        let longGap=clean.filter { !(0.25...0.47).contains($0.t) }
+        precondition(LiveImpactEstimator.framesNear(longGap,start:0.25)==nil)
+        print("Timing: nominal and one dropped frame accepted; large gap rejected")
         print("session key validation, enable and disable passed")
         print("review lifetime: capture stopped, later event and recalibration")
         print("choice validation, abstention, score rectangles and rendered contact sheet passed; no network")

@@ -126,21 +126,29 @@ enum LiveImpactEstimator {
         tipEvidence(input,clear:clear,scoreAt:scoreAt,config:config).stable
     }
 
+    /// Map a 24 Hz window to unique real frames. With sparse input, use nearby
+    /// distinct frames only when the resulting window still spans about 0.17 s.
+    static func framesNear(_ input:[ImpactSlice],start:Double)->[ImpactSlice]? {
+        let pool=input.filter { $0.t>=start-0.065 && $0.t<=start+4.0/24+0.065 }
+        guard pool.count>=5 else { return nil }
+        var best:[ImpactSlice]?,cost=Double.infinity
+        for first in 0...(pool.count-5) {
+            let set=Array(pool[first..<(first+5)])
+            let span=set[4].t-set[0].t
+            let errors=set.enumerated().map { abs($0.element.t-(start+Double($0.offset)/24)) }
+            guard (0.09...0.27).contains(span),errors.allSatisfy({$0<=0.065}),
+                  zip(set,set.dropFirst()).allSatisfy({ (0.0001...0.105).contains($1.t-$0.t) }) else { continue }
+            let score=errors.reduce(0,+)
+            if score<cost { best=set;cost=score }
+        }
+        return best
+    }
+
     static func tipEvidence(_ input:[ImpactSlice],clear:ImpactSlice,scoreAt:Double,config:LiveImpactConfig,searchBox:CGRect?=nil)
         -> (stable:BoardPoint?, candidates:[BoardPoint]) {
-        func five(_ start:Double)->[ImpactSlice]? {
-            var selected=[ImpactSlice]()
-            for j in 0..<5 {
-                let at=start+Double(j)/24
-                guard let frame=input.min(by:{ abs($0.t-at)<abs($1.t-at) }),
-                      abs(frame.t-at)<0.026,(selected.last?.t ?? -.infinity)<frame.t else { return nil }
-                selected.append(frame)
-            }
-            return selected
-        }
         var points=[(Int,Int)]()
         for (lead,lag) in [(0.75,0.55),(1.10,0.55),(0.75,0.70)] {
-            if let pre=five(scoreAt-lead),let post=five(scoreAt+lag),
+            if let pre=framesNear(input,start:scoreAt-lead),let post=framesNear(input,start:scoreAt+lag),
                let xy=tip(pre,post,clear,config:config,searchBox:searchBox) { points.append(xy) }
         }
         var distinct=[(Int,Int)]()
