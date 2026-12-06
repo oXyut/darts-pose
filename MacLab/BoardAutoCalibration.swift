@@ -113,6 +113,19 @@ enum BoardAutoCalibration {
                 consider(start.0+Double(x),start.1+Double(y),s)
             }}
         }
+        // A modest sideways shift of the webcam can put the bull just beyond the
+        // normal search, even with the full board visible. Search the surrounding
+        // motion-only band before paying for a rotated fit. All local landmark
+        // and independent bull/ring checks below remain unchanged.
+        if best.m<0.77 {
+            for s in [0.82,0.90,1.0,1.10,1.18] {
+                for y in stride(from:-66,through:66,by:6) {
+                    for x in stride(from:-108,through:108,by:6) where abs(x)>72 || abs(y)>54 {
+                        consider(start.0+Double(x),start.1+Double(y),s)
+                    }
+                }
+            }
+        }
         if best.m<0.77 {
             for a in [-0.21,-0.14,-0.07,0.07,0.14,0.21] {
                 for s in [0.78,0.85,0.92,1.0,1.09,1.18] {
