@@ -6,6 +6,7 @@ import UniformTypeIdentifiers
 
 final class ThreeControl: ObservableObject {
     @Published private(set) var remembered = Set<LabSlot>()
+    @Published private(set) var loadingRegistration = true
     @Published private(set) var codes: [LabSlot: String] = [:]
     @Published private(set) var connected = Set<LabSlot>()
     @Published private(set) var clocks: [LabSlot: Estimate] = [:]
@@ -24,6 +25,8 @@ final class ThreeControl: ObservableObject {
     private(set) var devices = [AVCaptureDevice]()
     let recorder = MacRecorder()
     private let peers = Dictionary(uniqueKeysWithValues: LabSlot.allCases.map { ($0, LabPeer()) })
+    private let trustReader=DispatchQueue(label:"three-lab.keychain")
+    private var rememberedKeys:[LabSlot:String] = [:]
     private var pings: [LabSlot: [UUID: Double]] = [:]
     private var preview = Set<LabSlot>()
     private var imageGeneration: [LabSlot: UUID] = [:]
@@ -60,8 +63,19 @@ final class ThreeControl: ObservableObject {
                 self.connected.remove(slot); self.clocks.removeValue(forKey: slot)
                 self.pings.removeValue(forKey: slot); self.preview.remove(slot); self.images.removeValue(forKey: slot)
                 if ready {
-                    if LabTrust.read(self.trustAccount(slot)) != nil { self.remembered.insert(slot) }
-                    peer?.send(.init(kind: "identify"))
+                    if self.rememberedKeys[slot] != nil {
+                        peer?.send(.init(kind:"identify"))
+                    } else {
+                        let account=self.trustAccount(slot)
+                        self.trustReader.async { [weak self,weak peer] in
+                            let key=LabTrust.read(account)
+                            DispatchQueue.main.async {
+                                guard let self,let peer,peer.isAuthenticated,let key else { return }
+                                self.rememberedKeys[slot]=key;self.remembered.insert(slot)
+                                peer.send(.init(kind:"identify"))
+                            }
+                        }
+                    }
                 } else {
                     self.codes.removeValue(forKey: slot)
                     if self.state != nil { self.stop() }
@@ -74,7 +88,17 @@ final class ThreeControl: ObservableObject {
             peer.onFile = { [weak self] in self?.file($0, at: $1, from: slot) }
             peer.onError = { [weak self] in self?.status = slot.title + "： " + $0 }
         }
-        for slot in LabSlot.allCases { waitForRemembered(slot) }
+        trustReader.async { [weak self] in
+            let cached=Dictionary(uniqueKeysWithValues:LabSlot.allCases.compactMap { slot -> (LabSlot,String)? in
+                LabTrust.read("mac."+slot.rawValue).map { (slot,$0) }
+            })
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.rememberedKeys=cached
+                self.loadingRegistration=false
+                for slot in LabSlot.allCases { self.waitForRemembered(slot) }
+            }
+        }
         recorder.onReady = { [weak self] ready in
             self?.cameraBusy = false; self?.cameraReady = ready
             if !ready {
@@ -116,7 +140,7 @@ final class ThreeControl: ObservableObject {
     private func trustAccount(_ slot:LabSlot) -> String { "mac." + slot.rawValue }
 
     private func waitForRemembered(_ slot:LabSlot) {
-        guard let key=LabTrust.read(trustAccount(slot)), let peer=peers[slot] else { return }
+        guard let key=rememberedKeys[slot],let peer=peers[slot] else { return }
         remembered.insert(slot)
         peer.host(code:key,scope:slot.rawValue,account:trustAccount(slot),remembered:true)
     }
@@ -124,14 +148,14 @@ final class ThreeControl: ObservableObject {
     func forget(_ slot:LabSlot) {
         guard state==nil, remembered.contains(slot), LabTrust.forget(trustAccount(slot)) else { return }
         peers[slot]?.reset()
-        remembered.remove(slot); codes.removeValue(forKey:slot)
+        rememberedKeys.removeValue(forKey:slot); remembered.remove(slot); codes.removeValue(forKey:slot)
         connected.remove(slot); clocks.removeValue(forKey:slot); pings.removeValue(forKey:slot)
         preview.remove(slot); images.removeValue(forKey:slot)
         status = slot.title + "の登録を解除しました。端末側でも保存したMacを解除できます。"
     }
 
     func pair(_ slot: LabSlot) {
-        guard state == nil, !remembered.contains(slot), let peer = peers[slot] else { return }
+        guard state == nil,!loadingRegistration,!remembered.contains(slot),let peer=peers[slot] else { return }
         connected.remove(slot); clocks.removeValue(forKey: slot); pings.removeValue(forKey: slot)
         preview.remove(slot); images.removeValue(forKey: slot)
         var code: String
@@ -384,13 +408,13 @@ struct ThreeLabView: View {
                             if lab.remembered.contains(slot) {
                                 Button("登録を解除", role:.destructive) { lab.forget(slot) }.disabled(lab.state != nil)
                             } else {
-                                Button(slot.title + "を登録") { lab.pair(slot) }.disabled(lab.state != nil)
+                                Button(slot.title + "を登録") { lab.pair(slot) }.disabled(lab.state != nil || lab.loadingRegistration)
                             }
                             if let code = lab.codes[slot] { Text(code).monospaced().textSelection(.enabled) }
                             else if let clock = lab.clocks[slot] {
                                 Text(String(format:"RTT %.1f ms",clock.best_rtt_s*1000)).monospacedDigit()
                             } else if lab.connected.contains(slot) { Text("時計差を計測中") }
-                            else { Text(lab.remembered.contains(slot) ? "登録済み · 接続待ち" : "未登録").foregroundStyle(.secondary) }
+                            else { Text(lab.loadingRegistration ? "登録情報を確認中" : (lab.remembered.contains(slot) ? "登録済み · 接続待ち" : "未登録")).foregroundStyle(.secondary) }
                         }
                     }.frame(maxWidth:.infinity)
                 }

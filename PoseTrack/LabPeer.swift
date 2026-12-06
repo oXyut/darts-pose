@@ -142,6 +142,7 @@ final class LabPeer: NSObject, MCSessionDelegate, MCNearbyServiceAdvertiserDeleg
     private var lookup: String {
         SHA256.hash(data:Data(("pose-sync|" + pairing).utf8)).prefix(8).map { String(format:"%02x",$0) }.joined()
     }
+    var isAuthenticated:Bool { peer != nil }
     var onReady: ((Bool) -> Void)?
     var onDiscovery: (() -> Void)?
     var onMessage: ((LabMessage) -> Void)?
