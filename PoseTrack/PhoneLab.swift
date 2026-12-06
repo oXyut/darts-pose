@@ -8,6 +8,7 @@ final class PhoneLab: ObservableObject {
     @Published var code = ""
     @Published var status = "未接続"
     @Published var connected = false
+    @Published private(set) var searching = false
     @Published private(set) var previewSharing = false
     let peer = LabPeer()
     private var subscription: AnyCancellable?
@@ -16,6 +17,7 @@ final class PhoneLab: ObservableObject {
     private var previewEpoch = 0
     private var lastPreview = 0.0
     private var connectionEpoch = UUID()
+    private var foundMac = false
     private var activeRun: UUID?
     private var lastTransfer: UUID?
     private var role: String { UIDevice.current.userInterfaceIdiom == .pad ? "ipad" : "iphone" }
@@ -62,28 +64,62 @@ final class PhoneLab: ObservableObject {
 
     init() {
         peer.onReady = { [weak self] ok in
-            self?.connectionEpoch = UUID()
-            if !ok { self?.handleDisconnection() }
-            self?.connected = ok
-            self?.status = ok ? "接続済み · カメラ準備状態を照会できます" : "切断 · 録画済みデータは端末に残ります"
+            guard let self else { return }
+            let wasSearching = self.searching
+            self.connectionEpoch = UUID()
+            if !ok { self.handleDisconnection() }
+            self.searching = false
+            self.connected = ok
+            if ok {
+                self.code = ""
+                self.status = "接続済み · カメラ準備状態を照会できます"
+            } else if wasSearching {
+                self.status = "Macは見つかりましたが、接続確認に失敗しました。コードはそのまま再試行できます。"
+            } else {
+                self.status = "切断 · 録画済みデータは端末に残ります"
+            }
         }
-        peer.onError = { [weak self] message in self?.status = message }
+        peer.onDiscovery = { [weak self] in
+            guard let self, self.searching else { return }
+            self.foundMac = true
+            self.status = "Macを発見 · 接続を確認中"
+        }
+        peer.onError = { [weak self] message in
+            guard let self else { return }
+            if self.searching {
+                self.connectionEpoch = UUID()
+                self.searching = false
+                self.peer.reset()
+            }
+            self.status = message
+        }
         peer.onMessage = { [weak self] m in self?.receive(m) }
     }
     func connect() {
+        guard !searching, !connected else { return }
         let cleaned = code.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
         guard cleaned.count == 12, cleaned.allSatisfy({ "0123456789ABCDEF".contains($0) }) else {
             status = "Macの12文字コードを入力してください"; return
         }
-        connected = false; status = "Macを検索中"
-        peer.join(code: cleaned); code = ""
+        let attempt = UUID()
+        connectionEpoch = attempt
+        code = cleaned; foundMac = false; searching = true
+        status = "Macを検索中。コード欄は成功するまで残ります。"
+        peer.join(code:cleaned)
+        DispatchQueue.main.asyncAfter(deadline:.now()+15) { [weak self] in
+            guard let self, self.searching, self.connectionEpoch==attempt else { return }
+            self.searching=false; self.connectionEpoch=UUID(); self.peer.reset()
+            self.status = self.foundMac
+                ? "Macは見つかりましたが、15秒で接続が成立しませんでした。"
+                : "該当するMacが見つかりません。対応する端末の接続コード・同じWi-Fi・ローカルネットワークの許可を確認してください。"
+        }
     }
     private func handleDisconnection() {
         if let id = activeRun, pipeline?.recording == false { pipeline?.labStop(id:id) }
         setPreview(false)
     }
     func disconnect() {
-        connectionEpoch = UUID(); handleDisconnection(); peer.reset(); connected = false; status = "切断 · 録画済みデータは端末に残ります"
+        connectionEpoch = UUID(); searching = false; handleDisconnection(); peer.reset(); connected = false; status = "切断 · 録画済みデータは端末に残ります"
     }
     private func receive(_ m: LabMessage) {
         guard connected else { return }
@@ -148,13 +184,13 @@ struct PhoneLabView: View {
                         Text(supported ? "iPadのマルチタスク撮影：対応。採点アプリとの実動作は要確認。" : "iPadのマルチタスク撮影：非対応。この端末はカメラ画面を前面に。")
                             .font(.footnote)
                     }
-                    TextField("Macの12文字コード", text: $lab.code).textInputAutocapitalization(.characters).autocorrectionDisabled()
-                    Button("このMacに接続") { lab.connect() }.disabled(!pipeline.ready || pipeline.recording || lab.connected)
+                    TextField("Macの12文字コード", text: $lab.code).textInputAutocapitalization(.characters).autocorrectionDisabled().disabled(lab.searching || lab.connected)
+                    Button(lab.searching ? "検索中…" : "このMacに接続") { lab.connect() }.disabled(!pipeline.ready || pipeline.recording || lab.connected || lab.searching)
                     Toggle("確認用映像をMacに共有",isOn:Binding(get:{ lab.previewSharing },set:{ lab.setPreview($0) }))
                         .disabled(!lab.connected || !pipeline.ready)
                     Text("低フレームレートの構図確認用です。録画・保存中は一時停止します。")
                         .font(.footnote).foregroundStyle(.secondary)
-                    Button("切断",role:.destructive) { lab.disconnect() }
+                    Button(lab.searching ? "検索を中止" : "切断",role:.destructive) { lab.disconnect() }.disabled(!lab.searching && !lab.connected)
                     Text(lab.status)
                 }
             }.navigationTitle("Mac連携（検証）")

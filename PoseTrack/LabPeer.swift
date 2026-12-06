@@ -47,6 +47,7 @@ final class LabPeer: NSObject, MCSessionDelegate, MCNearbyServiceAdvertiserDeleg
         SHA256.hash(data:Data(("pose-sync|" + pairing).utf8)).prefix(8).map { String(format:"%02x",$0) }.joined()
     }
     var onReady: ((Bool) -> Void)?
+    var onDiscovery: (() -> Void)?
     var onMessage: ((LabMessage) -> Void)?
     var onError: ((String) -> Void)?
     var onPreview: ((Data) -> Void)?
@@ -105,18 +106,25 @@ final class LabPeer: NSObject, MCSessionDelegate, MCNearbyServiceAdvertiserDeleg
         }
     }
     func advertiser(_ advertiser: MCNearbyServiceAdvertiser, didNotStartAdvertisingPeer error: Error) {
-        DispatchQueue.main.async { self.onError?("Macの接続待ちを開始できませんでした") }
+        DispatchQueue.main.async {
+            guard self.advertiser === advertiser else { return }
+            self.onError?("Macの接続待ちを開始できませんでした。Macのローカルネットワーク許可を確認してください。")
+        }
     }
     func browser(_ browser: MCNearbyServiceBrowser, foundPeer p: MCPeerID, withDiscoveryInfo info: [String : String]?) {
         DispatchQueue.main.async {
             guard self.browser === browser, info?["role"] == "mac", info?["lookup"] == self.lookup, self.attempt == nil else { return }
             self.attempt = p
+            self.onDiscovery?()
             browser.invitePeer(p, to: self.link, withContext: nil, timeout: 10)
         }
     }
     func browser(_ browser: MCNearbyServiceBrowser, lostPeer peerID: MCPeerID) {}
     func browser(_ browser: MCNearbyServiceBrowser, didNotStartBrowsingForPeers error: Error) {
-        DispatchQueue.main.async { self.onError?("Macを検索できません。ローカルネットワークの許可を確認してください。") }
+        DispatchQueue.main.async {
+            guard self.browser === browser else { return }
+            self.onError?("Macを検索できません。設定のローカルネットワークの許可を確認してください。")
+        }
     }
     func session(_ session: MCSession, peer p: MCPeerID, didChange state: MCSessionState) {
         DispatchQueue.main.async {
