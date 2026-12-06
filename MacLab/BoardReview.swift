@@ -96,30 +96,35 @@ import UniformTypeIdentifiers
 
     func refineScoreWithVision() {
         guard live,let region=scoreRegion,let frame,
-              let sheet=DartVisionReview.scoreContactSheet(DartVisionReview.scoreVariants(region).compactMap {
-                  $0.crop(frame.image)
-              }),beginVision() else { return }
-        let regions=DartVisionReview.scoreVariants(region).filter { $0.crop(frame.image) != nil }
+              let crop=region.crop(frame.image),
+              let evidence=DartVisionReview.scoreContactSheet([crop]),beginVision() else { return }
         let ticket=scoreGeneration
-        let options=regions.indices.map { DartVisionReview.Choice(id:"crop_"+String($0),
-            description:"Image row labelled "+String(UnicodeScalar(65+$0)!)) }
+        let localBefore=scoreboardTotal
+        let options=[
+            DartVisionReview.Choice(id:"complete",description:"The image to the right of the A label shows one complete, readable number, with no missing or cut-off digit and no unrelated nearby text."),
+            DartVisionReview.Choice(id:"inadequate",description:"A digit appears cut off, the number is not clearly readable, or unrelated UI text is included.")
+        ]
         let recent=Array(recentFrames.suffix(5)),ocr=scoreOCR
         Task {
-            let verdict=await DartVisionReview.choose(options,images:[sheet],instructions:
-                "Rows are alternate crops of the same cumulative score. Choose all digits with margins and no other UI. Do not infer the score; choose none if the digits are not clear.")
-            var confirmed:ScoreRegion?
-            if let index=options.firstIndex(where:{$0.id==verdict.candidate}) {
-                let proposal=regions[index]
-                let totals=await Task.detached(priority:.utility) {
-                    recent.compactMap { proposal.crop($0.image).flatMap { ocr.read($0) } }
+            let verdict=await DartVisionReview.choose(options,images:[evidence],instructions:
+                "Check a crop of a scoreboard. Ignore the A label in the left gutter. Determine whether the crop to its right contains a complete readable number with all digits visible. Do not provide a score or compare it with any other crop. Choose none only if the evidence is ambiguous.")
+            let totals:[Int]
+            if verdict.candidate=="complete" {
+                totals=await Task.detached(priority:.utility) {
+                    recent.compactMap { region.crop($0.image).flatMap { ocr.read($0) } }
                 }.value
-                if totals.count>=3,Set(totals).count==1 { confirmed=proposal }
-            }
+            } else { totals=[] }
             visionBusy=false
             guard ticket==scoreGeneration,live else { visionHint=nil;return }
-            if let confirmed { setScoreRegion(confirmed);visionHint="AIの得点枠候補をローカル読取で確認しました。"
-            } else if verdict.candidate != nil {
-                visionHint="AIは枠を選びましたが、Macの得点読取が安定せず元の枠を維持。"
+            if verdict.candidate=="complete" {
+                if totals.count>=3,Set(totals).count==1,let current=scoreboardTotal,
+                   current==totals.first,(localBefore==nil || localBefore==current) {
+                    visionHint="AIとMacが現在の得点枠を確認：\(current)点。枠はそのまま。"
+                } else {
+                    visionHint="AIは枠を確認しましたが、Macの得点読取が安定せず保留。枠はそのまま。"
+                }
+            } else if verdict.candidate=="inadequate" {
+                visionHint="AIは得点の一部が欠けているか、周囲の表示が混ざっていると判定。枠はそのまま。"
             } else { visionHint=verdict.status+" 元の枠を維持。" }
         }
     }

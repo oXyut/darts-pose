@@ -53,9 +53,10 @@ python3 tools/review-dart-vision.py --provider jev --mode impact \
   not work around access control. The settings sheet can remove the saved key.
   Keep the key out of chat, code, Git and command arguments. Developer-only
   launches can also supply `POSETRACK_DECISIONS_API_KEY` privately.
-- Before recording, the score-box helper compares alternate trims entirely inside
-  the user's rough selection. It accepts a box only after three recent local
-  reads agree. It does not replace DARTSLIVE scoring.
+- Before recording, the score-box helper asks if the existing crop contains all
+  score digits, without ranking nearly identical boxes. A positive answer is
+  accepted only if multiple local reads match the displayed local total. This
+  check never moves the crop or changes DARTSLIVE scoring.
 - After a local hold with candidate geometry, the impact helper can compare
   before/after stills and choose an existing point. Pixels outside the playing
   surface are masked. Reviewers should not invoke it if a hand or other person
