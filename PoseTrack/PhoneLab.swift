@@ -8,6 +8,7 @@ final class PhoneLab: ObservableObject {
     @Published var code = ""
     @Published var status = "未接続"
     @Published var connected = false
+    @Published private(set) var remembered = false
     @Published private(set) var searching = false
     @Published private(set) var previewSharing = false
     let peer = LabPeer()
@@ -18,6 +19,10 @@ final class PhoneLab: ObservableObject {
     private var lastPreview = 0.0
     private var connectionEpoch = UUID()
     private var foundMac = false
+    private var foreground = false
+    private var autoEnabled = true
+    private var retryTicket = UUID()
+    private let account = "mobile.mac"
     private var activeRun: UUID?
     private var lastTransfer: UUID?
     private var role: String { UIDevice.current.userInterfaceIdiom == .pad ? "ipad" : "iphone" }
@@ -63,6 +68,7 @@ final class PhoneLab: ObservableObject {
     }
 
     init() {
+        remembered = LabTrust.read(account) != nil
         peer.onReady = { [weak self] ok in
             guard let self else { return }
             let wasSearching = self.searching
@@ -72,7 +78,11 @@ final class PhoneLab: ObservableObject {
             self.connected = ok
             if ok {
                 self.code = ""
-                self.status = "接続済み · カメラ準備状態を照会できます"
+                self.remembered = LabTrust.read(self.account) != nil
+                self.status = self.remembered ? "登録済みのMacに接続しました" : "接続済み · カメラ準備状態を照会できます"
+            } else if self.remembered {
+                self.status = "登録済みのMacを待っています"
+                self.scheduleRetry()
             } else if wasSearching {
                 self.status = "Macは見つかりましたが、接続確認に失敗しました。コードはそのまま再試行できます。"
             } else {
@@ -92,26 +102,58 @@ final class PhoneLab: ObservableObject {
                 self.peer.reset()
             }
             self.status = message
+            self.scheduleRetry()
         }
         peer.onMessage = { [weak self] m in self?.receive(m) }
     }
-    func connect() {
-        guard !searching, !connected else { return }
-        let cleaned = code.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-        guard cleaned.count == 12, cleaned.allSatisfy({ "0123456789ABCDEF".contains($0) }) else {
-            status = "Macの12文字コードを入力してください"; return
+    func setForeground(_ active:Bool) {
+        foreground=active
+        retryTicket=UUID()
+        if active {
+            autoEnabled=true
+            if remembered { connect() }
+        } else if searching {
+            connectionEpoch=UUID();searching=false;peer.reset()
         }
-        let attempt = UUID()
-        connectionEpoch = attempt
-        code = cleaned; foundMac = false; searching = true
-        status = "Macを検索中。コード欄は成功するまで残ります。"
-        peer.join(code:cleaned)
+    }
+
+    private func scheduleRetry() {
+        guard foreground,autoEnabled,remembered,!connected else { return }
+        let ticket=UUID();retryTicket=ticket
+        DispatchQueue.main.asyncAfter(deadline:.now()+4) { [weak self] in
+            guard let self,self.retryTicket==ticket,self.foreground,self.autoEnabled else { return }
+            self.connect()
+        }
+    }
+
+    func forget() {
+        guard pipeline?.recording != true,pipeline?.saving != true else { return }
+        guard LabTrust.forget(account) else { status="接続の登録を解除できませんでした";return }
+        disconnect()
+        remembered=false; code="";status="Macの登録を解除しました"
+    }
+
+    func connect() {
+        guard !searching,!connected,activeRun==nil else { return }
+        let saved = LabTrust.read(account)
+        remembered = saved != nil
+        let cleaned = code.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        guard saved != nil || (cleaned.count == 12 && cleaned.allSatisfy({ "0123456789ABCDEF".contains($0) })) else {
+            status = "Macが表示した登録コードを入力してください";return
+        }
+        autoEnabled=true
+        let attempt=UUID()
+        connectionEpoch=attempt
+        if saved==nil { code=cleaned }
+        foundMac=false; searching=true
+        status = saved == nil ? "Macを検索中。コード欄は成功するまで残ります。" : "登録済みのMacを検索中"
+        peer.join(code:saved ?? cleaned,scope:role,account:account,remembered:saved != nil)
         DispatchQueue.main.asyncAfter(deadline:.now()+15) { [weak self] in
-            guard let self, self.searching, self.connectionEpoch==attempt else { return }
-            self.searching=false; self.connectionEpoch=UUID(); self.peer.reset()
-            self.status = self.foundMac
-                ? "Macは見つかりましたが、15秒で接続が成立しませんでした。"
-                : "該当するMacが見つかりません。対応する端末の接続コード・同じWi-Fi・ローカルネットワークの許可を確認してください。"
+            guard let self,self.searching,self.connectionEpoch==attempt else { return }
+            self.searching=false;self.connectionEpoch=UUID();self.peer.reset()
+            self.status = self.remembered ? "登録済みのMacが見つかりません。Macでアプリを開いてください。" :
+                (self.foundMac ? "15秒で接続が成立しませんでした。" : "該当するMacが見つかりません。登録コードと同じWi-Fiを確認してください。")
+            self.scheduleRetry()
         }
     }
     private func handleDisconnection() {
@@ -119,6 +161,7 @@ final class PhoneLab: ObservableObject {
         setPreview(false)
     }
     func disconnect() {
+        autoEnabled=false; retryTicket=UUID()
         connectionEpoch = UUID(); searching = false; handleDisconnection(); peer.reset(); connected = false; status = "切断 · 録画済みデータは端末に残ります"
     }
     private func receive(_ m: LabMessage) {
@@ -143,7 +186,7 @@ final class PhoneLab: ObservableObject {
             }, completed: { [weak self] folder in
                 guard let self else { return }
                 self.activeRun = nil
-                guard self.connectionEpoch == epoch else { return }
+                guard self.connectionEpoch == epoch else { self.scheduleRetry();return }
                 guard let folder else { self.status = "録画は保存できませんでした"; self.peer.send(.init(kind:"failed",id:id)); return }
                 guard self.connected else { self.status = "端末に保存済み · Mac未転送"; return }
                 self.status = "端末に保存済み · Macに転送中"
@@ -184,8 +227,14 @@ struct PhoneLabView: View {
                         Text(supported ? "iPadのマルチタスク撮影：対応。採点アプリとの実動作は要確認。" : "iPadのマルチタスク撮影：非対応。この端末はカメラ画面を前面に。")
                             .font(.footnote)
                     }
-                    TextField("Macの12文字コード", text: $lab.code).textInputAutocapitalization(.characters).autocorrectionDisabled().disabled(lab.searching || lab.connected)
-                    Button(lab.searching ? "検索中…" : "このMacに接続") { lab.connect() }.disabled(!pipeline.ready || pipeline.recording || lab.connected || lab.searching)
+                    if !lab.remembered {
+                        TextField("Macの12文字コード", text: $lab.code).textInputAutocapitalization(.characters).autocorrectionDisabled().disabled(lab.searching || lab.connected)
+                    }
+                    Button(lab.searching ? "検索中…" : (lab.remembered ? "登録済みのMacに接続" : "このMacを登録")) { lab.connect() }
+                        .disabled(pipeline.recording || pipeline.saving || lab.connected || lab.searching)
+                    if lab.remembered {
+                        Button("このMacの登録を解除",role:.destructive) { lab.forget() }.disabled(pipeline.recording || pipeline.saving)
+                    }
                     Toggle("確認用映像をMacに共有",isOn:Binding(get:{ lab.previewSharing },set:{ lab.setPreview($0) }))
                         .disabled(!lab.connected || !pipeline.ready)
                     Text("低フレームレートの構図確認用です。録画・保存中は一時停止します。")

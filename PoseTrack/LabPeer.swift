@@ -2,6 +2,7 @@ import AVFoundation
 import CryptoKit
 import Foundation
 import MultipeerConnectivity
+import Security
 
 struct LabMessage: Codable {
     var kind: String
@@ -10,6 +11,8 @@ struct LabMessage: Codable {
     var b: Double? = nil
     var c: Double? = nil
     var code: String? = nil
+    var scope: String? = nil
+    var publicKey: Data? = nil
 }
 
 enum LabClock {
@@ -27,9 +30,66 @@ enum LabClock {
     }
 }
 
+// One high-entropy credential per local app and remote role. Never put it in discovery or logs.
+enum LabTrust {
+    private static let service = "net.posetrack.threeview.remembered-peer"
+
+    private static func query(_ account: String) -> [String: Any] {
+        [kSecClass as String:kSecClassGenericPassword, kSecAttrService as String:service,
+         kSecAttrAccount as String:account, kSecAttrSynchronizable as String:kCFBooleanFalse as Any]
+    }
+    static func read(_ account: String) -> String? {
+        var q = query(account)
+        q[kSecReturnData as String] = true
+        var data: CFTypeRef?
+        guard SecItemCopyMatching(q as CFDictionary, &data) == errSecSuccess,
+              let data = data as? Data, let key = String(data:data,encoding:.utf8),
+              key.count == 64, key.allSatisfy({ "0123456789ABCDEF".contains($0) }) else { return nil }
+        return key
+    }
+    static func save(_ key: String, account: String) -> Bool {
+        let q = query(account)
+        let data = Data(key.utf8)
+        let updated = SecItemUpdate(q as CFDictionary,[kSecValueData as String:data] as CFDictionary)
+        if updated == errSecSuccess { return true }
+        guard updated == errSecItemNotFound else { return false }
+        var item = q
+        item[kSecValueData as String] = data
+        #if os(iOS)
+        item[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        #endif
+        return SecItemAdd(item as CFDictionary,nil) == errSecSuccess
+    }
+    static func forget(_ account: String) -> Bool {
+        let result = SecItemDelete(query(account) as CFDictionary)
+        return result == errSecSuccess || result == errSecItemNotFound
+    }
+
+    static func matches(_ supplied:String?, _ expected:String) -> Bool {
+        guard let supplied, supplied.utf8.count == expected.utf8.count else { return false }
+        return zip(supplied.utf8,expected.utf8).reduce(UInt8.zero) { $0 | ($1.0 ^ $1.1) } == 0
+    }
+
+    static func proof(secret:String, label:String, scope:String, nonce:UUID, names:[String],
+                      mobile:Data?, mac:Data?) -> String {
+        let fields = ["pose-remember-v1",label,scope,nonce.uuidString] + names
+        let keys = [mobile,mac].map { $0?.base64EncodedString() ?? "-" }
+        let material = Data((fields + keys).joined(separator:"|").utf8)
+        return HMAC<SHA256>.authenticationCode(for:material,using:SymmetricKey(data:Data(secret.utf8)))
+            .map { String(format:"%02x",$0) }.joined()
+    }
+    static func derive(_ local:Curve25519.KeyAgreement.PrivateKey, _ remote:Data, code:String,
+                       scope:String, nonce:UUID) throws -> String {
+        let shared = try local.sharedSecretFromKeyAgreement(with:Curve25519.KeyAgreement.PublicKey(rawRepresentation:remote))
+        let key = shared.hkdfDerivedSymmetricKey(using:SHA256.self,salt:Data(code.utf8),
+            sharedInfo:Data(("pose-remember-v1|" + scope + "|" + nonce.uuidString).utf8),outputByteCount:32)
+        return key.withUnsafeBytes { $0.map { String(format:"%02X",$0) }.joined() }
+    }
+}
+
 final class LabPeer: NSObject, MCSessionDelegate, MCNearbyServiceAdvertiserDelegate, MCNearbyServiceBrowserDelegate {
     private let service = "pose-sync-lab"
-    private let identity = MCPeerID(displayName: "PoseLab-" + String(UUID().uuidString.prefix(8)))
+    private var identity = MCPeerID(displayName: "PoseLab-" + UUID().uuidString)
     private lazy var link = MCSession(peer: identity, securityIdentity: nil, encryptionPreference: .required)
     private var advertiser: MCNearbyServiceAdvertiser?
     private var browser: MCNearbyServiceBrowser?
@@ -37,6 +97,27 @@ final class LabPeer: NSObject, MCSessionDelegate, MCNearbyServiceAdvertiserDeleg
     private var pairing = ""
     private var nonce: UUID?
     private var peer: MCPeerID?
+    private var scope: String?
+    private var account: String?
+    private var reconnecting = false
+    private var secureHandshake = false
+    private var exchange: Curve25519.KeyAgreement.PrivateKey?
+    private var newKey: String?
+    private var sessionDeadline = UUID()
+    private func trustProof(_ label:String, _ nonce:UUID, _ p:MCPeerID,
+                            mobile:Data? = nil, mac:Data? = nil, secret:String? = nil) -> String {
+        let names = isHost ? [identity.displayName,p.displayName] : [p.displayName,identity.displayName]
+        return LabTrust.proof(secret:secret ?? pairing,label:label,scope:scope ?? "",nonce:nonce,names:names,mobile:mobile,mac:mac)
+    }
+    private func authenticated(_ p:MCPeerID) {
+        advertiser?.stopAdvertisingPeer(); browser?.stopBrowsingForPeers()
+        peer = p; pairing = ""; exchange = nil; newKey = nil
+        onReady?(true)
+    }
+    private func reject() {
+        reset(); onReady?(false)
+        onError?("この端末の接続を確認できませんでした。必要なら登録を解除してやり直してください。")
+    }
     private func token(_ role: String, _ nonce: UUID, to p: MCPeerID) -> String {
         let names = isHost ? [identity.displayName,p.displayName] : [p.displayName,identity.displayName]
         let material = ([role,nonce.uuidString] + names).joined(separator:"|")
@@ -57,15 +138,19 @@ final class LabPeer: NSObject, MCSessionDelegate, MCNearbyServiceAdvertiserDeleg
     var onFile: ((String, URL) -> Void)?
     private var isHost = false
 
-    func host(code: String) {
+    func host(code:String, scope:String? = nil, account:String? = nil, remembered:Bool = false) {
         reset(); isHost = true; pairing = code
+        self.scope=scope; self.account=account; reconnecting=remembered; secureHandshake=scope != nil
         link.delegate = self
-        advertiser = MCNearbyServiceAdvertiser(peer: identity, discoveryInfo: ["role":"mac","lookup":lookup], serviceType: service)
+        var info = ["role":"mac","lookup":lookup]
+        if let scope { info["remember"]=scope; info["mode"]=remembered ? "resume" : "enroll" }
+        advertiser = MCNearbyServiceAdvertiser(peer: identity, discoveryInfo: info, serviceType: service)
         advertiser?.delegate = self
         advertiser?.startAdvertisingPeer()
     }
-    func join(code: String) {
+    func join(code:String, scope:String? = nil, account:String? = nil, remembered:Bool = false) {
         reset(); isHost = false; pairing = code.uppercased()
+        self.scope=scope; self.account=account; reconnecting=remembered
         link.delegate = self
         browser = MCNearbyServiceBrowser(peer: identity, serviceType: service)
         browser?.delegate = self
@@ -75,7 +160,11 @@ final class LabPeer: NSObject, MCSessionDelegate, MCNearbyServiceAdvertiserDeleg
         advertiser?.stopAdvertisingPeer(); advertiser = nil
         browser?.stopBrowsingForPeers(); browser = nil
         peer = nil; attempt = nil; pairing = ""; nonce = nil
-        link.disconnect(); link = MCSession(peer: identity, securityIdentity: nil, encryptionPreference: .required)
+        scope=nil; account=nil; reconnecting=false; secureHandshake=false
+        exchange=nil; newKey=nil; sessionDeadline=UUID()
+        link.disconnect()
+        identity = MCPeerID(displayName:"PoseLab-" + UUID().uuidString)
+        link = MCSession(peer: identity, securityIdentity: nil, encryptionPreference: .required)
     }
     @discardableResult
     func send(_ message: LabMessage) -> Bool {
@@ -102,7 +191,20 @@ final class LabPeer: NSObject, MCSessionDelegate, MCNearbyServiceAdvertiserDeleg
                     withContext context: Data?, invitationHandler: @escaping (Bool, MCSession?) -> Void) {
         DispatchQueue.main.async {
             guard self.advertiser === advertiser, self.attempt == nil, self.peer == nil else { invitationHandler(false,nil); return }
+            if self.secureHandshake {
+                // A new transport is still authenticated after the invitation.
+                guard let context, context.count <= 1024, let invitation = try? JSONDecoder().decode(LabMessage.self,from:context),
+                      let nonce=invitation.id, invitation.kind=="trust-invite",
+                      LabTrust.matches(invitation.code,self.trustProof("invite",nonce,p)) else { invitationHandler(false,nil);return }
+            }
             self.attempt = p; invitationHandler(true,self.link)
+            if self.secureHandshake {
+                let tag=self.sessionDeadline
+                DispatchQueue.main.asyncAfter(deadline:.now()+12) { [weak self] in
+                    guard let self, self.sessionDeadline==tag, self.peer==nil, self.attempt != nil else { return }
+                    self.reject()
+                }
+            }
         }
     }
     func advertiser(_ advertiser: MCNearbyServiceAdvertiser, didNotStartAdvertisingPeer error: Error) {
@@ -114,9 +216,19 @@ final class LabPeer: NSObject, MCSessionDelegate, MCNearbyServiceAdvertiserDeleg
     func browser(_ browser: MCNearbyServiceBrowser, foundPeer p: MCPeerID, withDiscoveryInfo info: [String : String]?) {
         DispatchQueue.main.async {
             guard self.browser === browser, info?["role"] == "mac", info?["lookup"] == self.lookup, self.attempt == nil else { return }
+            let advertised = info?["remember"]
+            if let advertised, advertised != self.scope { return }
+            if self.reconnecting, advertised == nil || info?["mode"] != "resume" { return }
+            if !self.reconnecting, info?["mode"] == "resume" { return }
+            self.secureHandshake=advertised != nil
             self.attempt = p
+            var context: Data?
+            if self.secureHandshake {
+                let i = UUID()
+                context = try? JSONEncoder().encode(LabMessage(kind:"trust-invite",id:i,code:self.trustProof("invite",i,p)))
+            }
             self.onDiscovery?()
-            browser.invitePeer(p, to: self.link, withContext: nil, timeout: 10)
+            browser.invitePeer(p, to: self.link, withContext: context, timeout: 10)
         }
     }
     func browser(_ browser: MCNearbyServiceBrowser, lostPeer peerID: MCPeerID) {}
@@ -132,7 +244,14 @@ final class LabPeer: NSObject, MCSessionDelegate, MCNearbyServiceAdvertiserDeleg
             if state == .connected && !self.isHost {
                 let nonce = UUID()
                 self.nonce = nonce
-                _ = self.send(.init(kind:"hello",id:nonce,code:self.token("phone",nonce,to:p)),to:p)
+                if self.secureHandshake {
+                    if !self.reconnecting { self.exchange=Curve25519.KeyAgreement.PrivateKey() }
+                    let pub=self.exchange?.publicKey.rawRepresentation
+                    _ = self.send(.init(kind:"trust-hello",id:nonce,code:self.trustProof("mobile",nonce,p,mobile:pub),
+                                        scope:self.scope,publicKey:pub),to:p)
+                } else {
+                    _ = self.send(.init(kind:"hello",id:nonce,code:self.token("phone",nonce,to:p)),to:p)
+                }
             } else if state == .notConnected {
                 self.reset(); self.onReady?(false)
             }
@@ -151,6 +270,7 @@ final class LabPeer: NSObject, MCSessionDelegate, MCNearbyServiceAdvertiserDeleg
         DispatchQueue.main.async {
             guard session === self.link, self.attempt == p else { return }
             if self.peer == nil {
+                if self.secureHandshake { self.authenticateTrusted(m,from:p);return }
                 if self.isHost {
                     guard m.kind == "hello", let nonce = m.id, !self.pairing.isEmpty, m.code == self.token("phone",nonce,to:p) else {
                         self.reset(); self.onError?("接続コードが違います。新しいコードでやり直してください。"); return
@@ -169,6 +289,47 @@ final class LabPeer: NSObject, MCSessionDelegate, MCNearbyServiceAdvertiserDeleg
             self.onMessage?(m)
         }
     }
+    private func authenticateTrusted(_ m:LabMessage, from p:MCPeerID) {
+        guard let n=m.id, let scope, m.scope==scope, let account, !pairing.isEmpty else { reject();return }
+        if isHost {
+            if m.kind=="trust-commit", !reconnecting, nonce==n, let key=newKey,
+               LabTrust.matches(m.code,trustProof("commit",n,p,secret:key)) {
+                guard LabTrust.save(key,account:account) else { reject();return }
+                guard send(.init(kind:"trust-ready",id:n,code:trustProof("ready",n,p,secret:key),scope:scope),to:p) else { reject();return }
+                authenticated(p);return
+            }
+            guard m.kind=="trust-hello", nonce==nil,
+                  reconnecting == (m.publicKey == nil),
+                  LabTrust.matches(m.code,trustProof("mobile",n,p,mobile:m.publicKey)) else { reject();return }
+            nonce=n
+            if reconnecting {
+                guard send(.init(kind:"trust-accepted",id:n,code:trustProof("mac",n,p),scope:scope),to:p) else { reject();return }
+                authenticated(p)
+            } else if let mobile=m.publicKey {
+                let local=Curve25519.KeyAgreement.PrivateKey()
+                let mac=local.publicKey.rawRepresentation
+                guard let key=try? LabTrust.derive(local,mobile,code:pairing,scope:scope,nonce:n) else { reject();return }
+                newKey=key
+                guard send(.init(kind:"trust-accepted",id:n,code:trustProof("mac",n,p,mobile:mobile,mac:mac),
+                                 scope:scope,publicKey:mac),to:p) else { reject();return }
+            }
+        } else {
+            if m.kind=="trust-ready", let key=newKey, nonce==n, LabTrust.matches(m.code,trustProof("ready",n,p,secret:key)) {
+                guard LabTrust.save(key,account:account) else { reject();return }
+                authenticated(p);return
+            }
+            let mobile=exchange?.publicKey.rawRepresentation
+            guard m.kind=="trust-accepted", nonce==n, newKey==nil, reconnecting == (m.publicKey == nil),
+                  LabTrust.matches(m.code,trustProof("mac",n,p,mobile:mobile,mac:m.publicKey)) else { reject();return }
+            if reconnecting { authenticated(p) }
+            else if let exchange, let mac=m.publicKey,
+                    let key=try? LabTrust.derive(exchange,mac,code:pairing,scope:scope,nonce:n) {
+                newKey=key
+                guard send(.init(kind:"trust-commit",id:n,code:trustProof("commit",n,p,secret:key),scope:scope),to:p) else { reject();return }
+            } else { reject() }
+        }
+    }
+
     func session(_ session: MCSession, didReceive stream: InputStream, withName n: String, fromPeer p: MCPeerID) { stream.close() }
     func session(_ session: MCSession, didStartReceivingResourceWithName n: String, fromPeer p: MCPeerID, with progress: Progress) {
         DispatchQueue.main.async {

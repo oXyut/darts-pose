@@ -40,3 +40,7 @@ Macは2台それぞれの時計差を推定する。2台から準備応答と開
 試験前に `./tools/smoke-three-lab.sh` で、偽のセッションID、片端末のみの準備、期限切れ、重複ファイルと独立した時計差を確認できる。
 
 **実機確認は別扱い。** iPad AirではDARTSLIVE Homeを可視ウインドウにし、検証アプリも表示したままにする。Mac連携画面のマルチタスク撮影表示を確認し、採点画面を操作してもiPadからのフレームと加点が進むかを確認する。完全バックグラウンド撮影は非対応。動画・骨格は収録後に転送する方式で、配信は録画前の構図確認のみ。ライブ姿勢解析・盤面座標・採点画面OCR・同期精度は今後の検証。採点アプリを全画面にする必要がある場合、まずMac盤面＋iPhoneフォームで試し、iPadを採点専用にする。
+
+### Remembered devices in the three-camera lab
+
+Register each slot once using the temporary code shown on the Mac. The role is checked before either side accepts recording commands. The enrollment derives a separate random-strength key per slot; subsequent connections prove possession of that key. Keys remain local in Keychain, are never written to run data, and are not sent to discoverable peers. A registered device reconnects while the app is visible; it does not enable the camera, start recording or share its preview automatically. Remove an old registration explicitly before enrolling a replacement. Two-device legacy discovery remains available with the legacy code flow.
