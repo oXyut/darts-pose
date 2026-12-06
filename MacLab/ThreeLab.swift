@@ -284,6 +284,8 @@ final class ThreeControl: ObservableObject {
 struct ThreeLabView: View {
     @StateObject private var lab = ThreeControl()
     @State private var selected = ""
+    @State private var showBoard = false
+    @StateObject private var boardReview = BoardReviewModel()
 
     var body: some View {
         VStack(alignment:.leading,spacing:14) {
@@ -339,6 +341,7 @@ struct ThreeLabView: View {
                     .buttonStyle(.borderedProminent).disabled(!lab.canStart)
                 Button("停止して回収") { lab.stop() }.disabled(!lab.canStop)
                 Button("時計差を再計測") { lab.sync() }.disabled(lab.state != nil || lab.connected.isEmpty)
+                Button("盤面計測…") { showBoard = true }
                 if let directory = lab.directory {
                     Button("収録フォルダ") { NSWorkspace.shared.open(directory) }
                     Text("\(lab.received.count) / 6")
@@ -348,5 +351,20 @@ struct ThreeLabView: View {
             Text("iPadの完全バックグラウンド撮影・3台のライブ解析は未対応。").font(.footnote).foregroundStyle(.secondary)
             Spacer()
         }.padding(24)
+        .sheet(isPresented:$showBoard,onDismiss:{ lab.recorder.boardFeed.setActive(false) }) {
+            VStack {
+                HStack {
+                    Spacer()
+                    Button("3台の録画を開始") { lab.begin(cameraID:selected) }.disabled(!lab.canStart)
+                    Button("停止して回収") { lab.stop() }.disabled(!lab.canStop)
+                    Text(lab.status).lineLimit(1)
+                    Button("閉じる") { showBoard=false }.padding(.trailing,12)
+                }.padding(.top,10)
+                BoardReviewView(model:boardReview,afterSourceChange:{ lab.recorder.boardFeed.setActive($0) },
+                    synchronizedFolder: lab.directory)
+            }.frame(minWidth:1000,minHeight:690)
+             .onReceive(lab.recorder.boardFeed.$latest) { boardReview.incoming($0) }
+             .onAppear { if boardReview.live { lab.recorder.boardFeed.setActive(true) } }
+        }
     }
 }
