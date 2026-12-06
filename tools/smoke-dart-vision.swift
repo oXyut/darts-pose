@@ -18,6 +18,10 @@ import CoreGraphics
         precondition(verdict(["name":"candidate","type":"choice","choice":"none","confidence":0.99]) == .abstained)
         precondition(verdict(["name":"candidate","type":"choice","choice":"crop_0","confidence":0.5]) == .lowConfidence)
         precondition(verdict(["name":"candidate","type":"choice","choice":"unknown","confidence":0.99]) == .malformed)
+        let entered=ScoreRegion.percentCorners("41","82","47","87")
+        precondition(entered != nil && ScoreRegion.percentCorners("41","82","40","87")==nil)
+        precondition(ScoreRegion.percentCorners("nan","82","47","87")==nil)
+        precondition(ScoreRegion.percentCorners("41","82","47","101")==nil)
         let base=ScoreRegion(CGRect(x:0.4,y:0.6,width:0.1,height:0.06))!
         let variants=DartVisionReview.scoreVariants(base)
         precondition(variants.count==4 && variants.allSatisfy{base.rect.insetBy(dx:-1e-9,dy:-1e-9).contains($0.rect)})

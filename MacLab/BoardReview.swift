@@ -606,6 +606,15 @@ struct BoardReviewView: View {
     var calibrationOnly=false
     var livePoseAt: ((Double)->[BoardPoseLink])? = nil
     var recording=false
+    @State private var editScoreCorners=false
+    @State private var scoreLeft=""
+    @State private var scoreTop=""
+    @State private var scoreRight=""
+    @State private var scoreBottom=""
+    private var enteredScoreRegion: ScoreRegion? {
+        ScoreRegion.percentCorners(scoreLeft,scoreTop,scoreRight,scoreBottom)
+    }
+
     @State private var zoom=1.0
     @State private var pan=CGSize.zero
     @State private var pickingScore=false
@@ -675,6 +684,16 @@ struct BoardReviewView: View {
                         pickingScore.toggle(); firstScoreCorner=nil
                         if pickingScore { zoom=1; pan = .zero }
                     }.disabled(model.frame==nil)
+                    if !recording {
+                        Button("得点枠を数値指定…") {
+                            editScoreCorners.toggle()
+                            pickingScore=false;firstScoreCorner=nil
+                            if let r=model.scoreRegion?.rect {
+                                scoreLeft=String(format:"%.2f",r.minX*100);scoreTop=String(format:"%.2f",r.minY*100)
+                                scoreRight=String(format:"%.2f",r.maxX*100);scoreBottom=String(format:"%.2f",r.maxY*100)
+                            }
+                        }.disabled(model.frame==nil)
+                    }
                     if model.hasVisionKey && !recording && model.scoreRegion != nil {
                         Button("AIで得点枠を確認") { model.refineScoreWithVision() }.disabled(model.visionBusy || pickingScore).help("選択済みの得点部分だけを OpenAI Decisions に送ります。")
                     }
@@ -684,6 +703,19 @@ struct BoardReviewView: View {
                     Text(pickingScore
                          ? (firstScoreCorner==nil ? "数字の左上をクリック" : "数字の右下をクリック")
                          : model.scoreboardText).font(.caption)
+                }
+            }
+            if model.live && editScoreCorners && !recording {
+                HStack {
+                    Text("映像の左上からの位置（%）").font(.caption)
+                    TextField("左%",text:$scoreLeft).frame(width:72).accessibilityLabel("得点枠 左パーセント")
+                    TextField("上%",text:$scoreTop).frame(width:72).accessibilityLabel("得点枠 上パーセント")
+                    TextField("右%",text:$scoreRight).frame(width:72).accessibilityLabel("得点枠 右パーセント")
+                    TextField("下%",text:$scoreBottom).frame(width:72).accessibilityLabel("得点枠 下パーセント")
+                    Button("数値の得点枠を適用") {
+                        guard let region=enteredScoreRegion else { return }
+                        model.setScoreRegion(region);editScoreCorners=false
+                    }.disabled(enteredScoreRegion==nil)
                 }
             }
             if let hint=model.visionHint { Text(hint).font(.caption) }

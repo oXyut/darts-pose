@@ -10,6 +10,14 @@ struct ScoreRegion: Equatable {
               rect.width <= 0.4, rect.height <= 0.35 else { return nil }
         self.rect=rect
     }
+    static func percentCorners(_ left:String,_ top:String,_ right:String,_ bottom:String)->ScoreRegion? {
+        let values=[left,top,right,bottom].compactMap { Double($0.trimmingCharacters(in:.whitespaces)) }
+        guard values.count==4,values.allSatisfy({$0.isFinite && (0...100).contains($0)}),
+              values[2]>values[0],values[3]>values[1] else { return nil }
+        return ScoreRegion(CGRect(x:values[0]/100,y:values[1]/100,
+                           width:(values[2]-values[0])/100,height:(values[3]-values[1])/100))
+    }
+
     func crop(_ image:CGImage) -> CGImage? {
         let w=CGFloat(image.width), h=CGFloat(image.height)
         let box=CGRect(x:rect.minX*w,y:rect.minY*h,width:rect.width*w,height:rect.height*h).integral
