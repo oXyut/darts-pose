@@ -130,6 +130,22 @@ struct BoardCalibration: Codable {
     }
 }
 
+struct BoardSetupSnapshot: Codable {
+    let calibration: BoardCalibration
+    let frameWidth: Int
+    let frameHeight: Int
+
+    init?(calibration:BoardCalibration, frameWidth:Int, frameHeight:Int) {
+        guard frameWidth>0,frameHeight>0 else { return nil }
+        self.calibration=calibration
+        self.frameWidth=frameWidth
+        self.frameHeight=frameHeight
+    }
+    func matchesFrame(width:Int,height:Int) -> Bool {
+        frameWidth == width && frameHeight == height
+    }
+}
+
 struct BoardLanding: Codable {
     let locationMM: BoardPoint
     let distanceMM: Double

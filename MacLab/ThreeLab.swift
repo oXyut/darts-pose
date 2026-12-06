@@ -14,6 +14,8 @@ final class ThreeControl: ObservableObject {
     @Published private(set) var directory: URL?
     @Published private(set) var cameraReady = false
     @Published private(set) var cameraBusy = false
+    @Published private(set) var boardSetup:BoardSetupSnapshot?
+    private var boardSetupCameraID:String?
     @Published private(set) var status = "盤面カメラと2台の端末を準備してください"
     @Published private(set) var received = Set<String>()
     private(set) var devices = [AVCaptureDevice]()
@@ -36,14 +38,15 @@ final class ThreeControl: ObservableObject {
         let probe_host_s: Double
     }
     struct Manifest: Encodable {
-        let schema_version = 1
+        let schema_version = 2
         let session_id: UUID
         let mac_requested_start_host_s: Double
         let clocks: [String: Estimate]
         let board_camera: String
+        let board_calibration: BoardSetupSnapshot
     }
 
-    var canStart: Bool { state == nil && cameraReady && awaitingMac == nil && clocks.count == 2 && connected.count == 2 }
+    var canStart: Bool { state == nil && cameraReady && awaitingMac == nil && clocks.count == 2 && connected.count == 2 && boardSetup != nil && boardSetupCameraID == selectedCameraID }
     var canStop: Bool { state != nil && !stopping }
 
     init() {
@@ -71,7 +74,10 @@ final class ThreeControl: ObservableObject {
         for slot in LabSlot.allCases { waitForRemembered(slot) }
         recorder.onReady = { [weak self] ready in
             self?.cameraBusy = false; self?.cameraReady = ready
-            if !ready { self?.status = "選択したカメラを開始できません。接続・権限を確認してください。" }
+            if !ready {
+                self?.invalidateBoardSetup()
+                self?.status = "選択したカメラを開始できません。接続・権限を確認してください。"
+            }
         }
         recorder.onFileFinish = { [weak self] url, ok in
             guard let self, self.awaitingMac == url else { return }
@@ -86,8 +92,22 @@ final class ThreeControl: ObservableObject {
     func refreshDevices() { devices = MacRecorder.availableDevices() }
     func prepareCamera(_ id: String) {
         guard state == nil, !cameraBusy, awaitingMac == nil, !id.isEmpty else { return }
+        invalidateBoardSetup()
         selectedCameraID = id; cameraReady = false; cameraBusy = true
         recorder.prepare(deviceID: id)
+    }
+
+    func canCalibrate(_ cameraID:String) -> Bool {
+        state == nil && cameraReady && !cameraBusy && selectedCameraID == cameraID
+    }
+    func acceptBoardSetup(_ setup:BoardSetupSnapshot, cameraID:String) {
+        guard canCalibrate(cameraID) else { return }
+        boardSetup=setup; boardSetupCameraID=cameraID
+        status="盤面補正を確認しました。3台の録画を開始できます。"
+    }
+    func invalidateBoardSetup() {
+        guard state==nil else { return }
+        boardSetup=nil;boardSetupCameraID=nil
     }
 
     private func trustAccount(_ slot:LabSlot) -> String { "mac." + slot.rawValue }
@@ -180,14 +200,15 @@ final class ThreeControl: ObservableObject {
     }
 
     func begin(cameraID: String) {
-        guard canStart, cameraID == selectedCameraID else {
-            status = "選び直した盤面カメラを準備してください"; return
+        guard canStart,cameraID == selectedCameraID,let boardSetup else {
+            status = "盤面カメラを準備して補正を確認し、両端末を接続してください。";return
         }
         let id = UUID(), due = LabClock.now + 4.3
         let folder = URL.documentsDirectory.appendingPathComponent("PoseTrack-Lab-3").appendingPathComponent(id.uuidString)
         let manifest = Manifest(session_id:id,mac_requested_start_host_s:due,
             clocks: Dictionary(uniqueKeysWithValues:clocks.map { ($0.key.rawValue,$0.value) }),
-            board_camera: devices.first(where: { $0.uniqueID == cameraID })?.localizedName ?? "selected")
+            board_camera: devices.first(where: { $0.uniqueID == cameraID })?.localizedName ?? "selected",
+            board_calibration:boardSetup)
         do {
             try FileManager.default.createDirectory(at:folder,withIntermediateDirectories:true,attributes:[.posixPermissions:0o700])
             let encoder = JSONEncoder(); encoder.outputFormatting = [.prettyPrinted,.sortedKeys]
@@ -285,7 +306,15 @@ struct ThreeLabView: View {
     @StateObject private var lab = ThreeControl()
     @State private var selected = ""
     @State private var showBoard = false
+    @State private var showCalibration = false
     @StateObject private var boardReview = BoardReviewModel()
+    @StateObject private var calibrationModel = BoardReviewModel()
+
+    private func openCalibration() {
+        lab.invalidateBoardSetup()
+        calibrationModel.setLive()
+        showCalibration=true
+    }
 
     var body: some View {
         VStack(alignment:.leading,spacing:14) {
@@ -341,16 +370,43 @@ struct ThreeLabView: View {
                     .buttonStyle(.borderedProminent).disabled(!lab.canStart)
                 Button("停止して回収") { lab.stop() }.disabled(!lab.canStop)
                 Button("時計差を再計測") { lab.sync() }.disabled(lab.state != nil || lab.connected.isEmpty)
+                Button(lab.boardSetup == nil ? "盤面を補正…" : "盤面を補正し直す…") { openCalibration() }
+                    .disabled(!lab.canCalibrate(selected))
                 Button("盤面計測…") { showBoard = true }
                 if let directory = lab.directory {
                     Button("収録フォルダ") { NSWorkspace.shared.open(directory) }
                     Text("\(lab.received.count) / 6")
                 }
             }
+            Text(lab.boardSetup == nil ? "録画前：盤面カメラを準備し、［盤面を補正…］で確認してください。" : "盤面補正済み。カメラやボードを動かしたら補正し直してください。")
+                .font(.callout)
             Text(lab.status)
             Text("iPadの完全バックグラウンド撮影・3台のライブ解析は未対応。").font(.footnote).foregroundStyle(.secondary)
             Spacer()
         }.padding(24)
+        .onChange(of:selected) { _,_ in lab.invalidateBoardSetup() }
+        .sheet(isPresented:$showCalibration,onDismiss:{ lab.recorder.boardFeed.setActive(false) }) {
+            VStack {
+                HStack {
+                    Spacer()
+                    Button("キャンセル") { showCalibration=false }
+                    Button("補正を確定") {
+                        guard let setup=calibrationModel.reviewedSetup else { return }
+                        calibrationModel.saveReference()
+                        lab.acceptBoardSetup(setup,cameraID:selected)
+                        if boardReview.canChangeSource {
+                            boardReview.setLive()
+                            boardReview.useSetup(setup,referenceFrom:calibrationModel)
+                        }
+                        showCalibration=false
+                    }.buttonStyle(.borderedProminent)
+                     .disabled(calibrationModel.reviewedSetup==nil || !lab.canCalibrate(selected))
+                }.padding([.top,.trailing],12)
+                BoardReviewView(model:calibrationModel,calibrationOnly:true)
+            }.frame(minWidth:940,minHeight:565)
+             .onAppear { lab.recorder.boardFeed.setActive(true) }
+             .onReceive(lab.recorder.boardFeed.$latest) { calibrationModel.incoming($0) }
+        }
         .sheet(isPresented:$showBoard,onDismiss:{ lab.recorder.boardFeed.setActive(false) }) {
             VStack {
                 HStack {

@@ -12,6 +12,11 @@ import Foundation
         let landmarks=[project(0,-1),project(1,0),project(0,1),project(-1,0),project(0,0)] + radii.map { project($0,0) }
         let c=try BoardCalibration(points:landmarks,diameterMM:400)
         precondition(c.centerResidualMM<0.001)
+        precondition(BoardSetupSnapshot(calibration:c,frameWidth:0,frameHeight:1080)==nil)
+        let saved=BoardSetupSnapshot(calibration:c,frameWidth:1920,frameHeight:1080)!
+        let copy=try JSONDecoder().decode(BoardSetupSnapshot.self,from:JSONEncoder().encode(saved))
+        precondition(copy.matchesFrame(width:1920,height:1080) && !copy.matchesFrame(width:1080,height:1920))
+        precondition(copy.calibration.landmarks==landmarks)
         let t=try c.measure(project(0,-0.58))
         precondition(t.sector=="T20" && t.estimatedPoints==60 && abs(t.distanceMM-116)<1e-7)
         let d6=try c.measure(project(0.96,0))

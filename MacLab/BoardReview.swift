@@ -39,6 +39,21 @@ import UniformTypeIdentifiers
     private let warp=BoardWarp()
     var landing: BoardLanding? { current.flatMap { p in calibration.flatMap { try? $0.measure(p) } } }
     var canChangeSource: Bool { throwsLog.isEmpty }
+    var reviewedSetup: BoardSetupSnapshot? {
+        guard live,let calibration,let frame,straight != nil else { return nil }
+        return .init(calibration:calibration,frameWidth:frame.image.width,frameHeight:frame.image.height)
+    }
+
+    func useSetup(_ setup:BoardSetupSnapshot, referenceFrom model:BoardReviewModel) {
+        guard live,canChangeSource else { return }
+        clearCalibration()
+        points=setup.calibration.landmarks
+        diameter=setup.calibration.diameterMM
+        calibration=setup.calibration
+        reference=model.reference
+        baselineReady=reference != nil
+        status="収録前に確認した補正を適用しました。"
+    }
 
     struct Export: Encodable {
         let schemaVersion=1
@@ -286,18 +301,21 @@ struct BoardReviewView: View {
     @ObservedObject var model:BoardReviewModel
     var afterSourceChange: ((Bool)->Void)? = nil
     var synchronizedFolder: URL? = nil
+    var calibrationOnly=false
     @State private var zoom=1.0
     @State private var pan=CGSize.zero
 
     var body:some View {
         VStack(alignment:.leading,spacing:10) {
             HStack {
-                Text("盤面・投球の計測").font(.title.bold())
-                if let afterSourceChange {
-                    Button("盤面カメラのライブ映像") { model.setLive();afterSourceChange(model.live) }
+                Text(calibrationOnly ? "録画前の盤面補正" : "盤面・投球の計測").font(.title.bold())
+                if !calibrationOnly {
+                    if let afterSourceChange {
+                        Button("盤面カメラのライブ映像") { model.setLive();afterSourceChange(model.live) }
+                    }
+                    Button("盤面動画を開く…") { model.choose(session:false);afterSourceChange?(model.live) }
+                    Button("3台の収録を開く…") { model.choose(session:true);afterSourceChange?(model.live) }
                 }
-                Button("盤面動画を開く…") { model.choose(session:false);afterSourceChange?(model.live) }
-                Button("3台の収録を開く…") { model.choose(session:true);afterSourceChange?(model.live) }
                 Text(model.source).foregroundStyle(.secondary)
             }
             HStack(alignment:.top,spacing:12) {
@@ -328,7 +346,7 @@ struct BoardReviewView: View {
                     Text(BoardCalibration.labels[min(model.points.count,9)]).bold()
                     TextField("ダブル外径 mm",value:$model.diameter,format:.number).frame(width:78)
                     Text("外径 mm（実測値を優先）").font(.caption)
-                } else {
+                } else if !calibrationOnly {
                     Button("変化の比較元を保存") { model.saveReference() }
                     if model.baselineReady { Text("黄：映像差分候補（先端ではない）").font(.caption).foregroundStyle(.yellow) }
                     Button("現在の時刻を使う") { model.keyImpact() }
@@ -339,38 +357,43 @@ struct BoardReviewView: View {
                 }
                 Button("補正をやり直す") { model.clearCalibration() }.disabled(!model.throwsLog.isEmpty)
             }
-            if let hit=model.landing {
-                Text("\(hit.sector)  ·  \(hit.estimatedPoints.map { "\($0)点（推定）" } ?? "推定点は保留")  ·  ブルから \(hit.distanceMM,format:.number.precision(.fractionLength(1))) mm")
-                    .font(.title3.bold()).monospacedDigit()
-            }
-            HStack {
-                Stepper("R\(model.round)",value:$model.round,in:1...8).fixedSize()
-                Stepper("第\(model.slot)投",value:$model.slot,in:1...3).fixedSize()
-                TextField("実得点（任意）",text:$model.observed).frame(width:100)
-                Button("着弾を登録") { model.add(.hit) }.disabled(model.landing==nil)
-                Button("盤外・弾かれ") { model.add(.miss) }.disabled(model.frame==nil)
-                Button("不明として記録") { model.add(.unknown) }.disabled(model.frame==nil)
-                Button("1投取り消す") { model.undo() }.disabled(model.throwsLog.isEmpty)
-                Button("JSONを書き出す…") { model.export() }.disabled(model.throwsLog.isEmpty)
-                if let synchronizedFolder,model.live {
-                    Button("回収した姿勢を照合") { model.linkCompletedRecording(synchronizedFolder) }
+            if calibrationOnly {
+                Text("盤面に何も刺さっていない状態で、外周とブルが合うことを見て確認してください。")
+                Text(model.status).font(.callout)
+            } else {
+                if let hit=model.landing {
+                    Text("\(hit.sector)  ·  \(hit.estimatedPoints.map { "\($0)点（推定）" } ?? "推定点は保留")  ·  ブルから \(hit.distanceMM,format:.number.precision(.fractionLength(1))) mm")
+                        .font(.title3.bold()).monospacedDigit()
                 }
+                HStack {
+                    Stepper("R\(model.round)",value:$model.round,in:1...8).fixedSize()
+                    Stepper("第\(model.slot)投",value:$model.slot,in:1...3).fixedSize()
+                    TextField("実得点（任意）",text:$model.observed).frame(width:100)
+                    Button("着弾を登録") { model.add(.hit) }.disabled(model.landing==nil)
+                    Button("盤外・弾かれ") { model.add(.miss) }.disabled(model.frame==nil)
+                    Button("不明として記録") { model.add(.unknown) }.disabled(model.frame==nil)
+                    Button("1投取り消す") { model.undo() }.disabled(model.throwsLog.isEmpty)
+                    Button("JSONを書き出す…") { model.export() }.disabled(model.throwsLog.isEmpty)
+                    if let synchronizedFolder,model.live {
+                        Button("回収した姿勢を照合") { model.linkCompletedRecording(synchronizedFolder) }
+                    }
+                }
+                ScrollView {
+                    VStack(alignment:.leading,spacing:4) {
+                        ForEach(BoardRound.summarize(model.throwsLog),id:\.round) { r in
+                            Text("R\(r.round)  \(r.recordedThrows)/3投  推定計 \(r.estimatedTotal.map(String.init) ?? "未確定")  実得点計 \(r.observedTotal.map(String.init) ?? "未入力")")
+                                .font(.callout.bold())
+                        }
+                        ForEach(model.throwsLog) { item in
+                            let distance=item.landing.map { String(format:"%.1f mm",$0.distanceMM) } ?? "距離なし"
+                            Text("R\(item.round)-\(item.slot)  \(item.landing?.sector ?? (item.kind == .miss ? "盤外" : "不明"))  ·  \(item.estimatedPoints.map(String.init) ?? "—") 点  ·  \(distance)  ·  姿勢 \(item.poses.count) フレーム")
+                                .font(.caption.monospacedDigit())
+                        }
+                    }.frame(maxWidth:.infinity,alignment:.leading)
+                }.frame(minHeight:35)
+                Text(model.status).font(.callout)
+                Text("実得点は手入力。姿勢の照合は着弾前の候補で、リリース時刻や測定精度を保証しません。").font(.caption).foregroundStyle(.secondary)
             }
-            ScrollView {
-                VStack(alignment:.leading,spacing:4) {
-                    ForEach(BoardRound.summarize(model.throwsLog),id:\.round) { r in
-                        Text("R\(r.round)  \(r.recordedThrows)/3投  推定計 \(r.estimatedTotal.map(String.init) ?? "未確定")  実得点計 \(r.observedTotal.map(String.init) ?? "未入力")")
-                            .font(.callout.bold())
-                    }
-                    ForEach(model.throwsLog) { item in
-                        let distance=item.landing.map { String(format:"%.1f mm",$0.distanceMM) } ?? "距離なし"
-                        Text("R\(item.round)-\(item.slot)  \(item.landing?.sector ?? (item.kind == .miss ? "盤外" : "不明"))  ·  \(item.estimatedPoints.map(String.init) ?? "—") 点  ·  \(distance)  ·  姿勢 \(item.poses.count) フレーム")
-                            .font(.caption.monospacedDigit())
-                    }
-                }.frame(maxWidth:.infinity,alignment:.leading)
-            }.frame(minHeight:35)
-            Text(model.status).font(.callout)
-            Text("実得点は手入力。姿勢の照合は着弾前の候補で、リリース時刻や測定精度を保証しません。").font(.caption).foregroundStyle(.secondary)
         }.padding(18)
     }
 
