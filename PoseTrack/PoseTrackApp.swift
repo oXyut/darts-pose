@@ -118,7 +118,12 @@ struct Studio: View {
         .padding()
         .background(CaptureWindowOrientationReader(changed:tracker.updateInterfaceOrientation).allowsHitTesting(false))
         .preferredColorScheme(.dark)
+        .onAppear {
+            lab.pipeline = tracker
+            lab.setForeground(phase == .active)
+        }
         .onChange(of: phase) { _, next in
+            lab.setForeground(next == .active)
             if next == .background { tracker.suspend() }
         }
         .sheet(isPresented: $showLab) { PhoneLabView(lab: lab, pipeline: tracker) }

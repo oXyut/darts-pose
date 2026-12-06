@@ -5,6 +5,7 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 final class ThreeControl: ObservableObject {
+    @Published private(set) var remembered = Set<LabSlot>()
     @Published private(set) var codes: [LabSlot: String] = [:]
     @Published private(set) var connected = Set<LabSlot>()
     @Published private(set) var clocks: [LabSlot: Estimate] = [:]
@@ -53,11 +54,13 @@ final class ThreeControl: ObservableObject {
                 self.connected.remove(slot); self.clocks.removeValue(forKey: slot)
                 self.pings.removeValue(forKey: slot); self.preview.remove(slot); self.images.removeValue(forKey: slot)
                 if ready {
+                    if LabTrust.read(self.trustAccount(slot)) != nil { self.remembered.insert(slot) }
                     peer?.send(.init(kind: "identify"))
                 } else {
                     self.codes.removeValue(forKey: slot)
                     if self.state != nil { self.stop() }
                     self.status = slot.title + "との接続が切れました。端末の保存は独立しています。"
+                    if self.remembered.contains(slot) { self.waitForRemembered(slot) }
                 }
             }
             peer.onMessage = { [weak self] in self?.message($0, from: slot) }
@@ -65,6 +68,7 @@ final class ThreeControl: ObservableObject {
             peer.onFile = { [weak self] in self?.file($0, at: $1, from: slot) }
             peer.onError = { [weak self] in self?.status = slot.title + "： " + $0 }
         }
+        for slot in LabSlot.allCases { waitForRemembered(slot) }
         recorder.onReady = { [weak self] ready in
             self?.cameraBusy = false; self?.cameraReady = ready
             if !ready { self?.status = "選択したカメラを開始できません。接続・権限を確認してください。" }
@@ -86,15 +90,38 @@ final class ThreeControl: ObservableObject {
         recorder.prepare(deviceID: id)
     }
 
+    private func trustAccount(_ slot:LabSlot) -> String { "mac." + slot.rawValue }
+
+    private func waitForRemembered(_ slot:LabSlot) {
+        guard let key=LabTrust.read(trustAccount(slot)), let peer=peers[slot] else { return }
+        remembered.insert(slot)
+        peer.host(code:key,scope:slot.rawValue,account:trustAccount(slot),remembered:true)
+    }
+
+    func forget(_ slot:LabSlot) {
+        guard state==nil, remembered.contains(slot), LabTrust.forget(trustAccount(slot)) else { return }
+        peers[slot]?.reset()
+        remembered.remove(slot); codes.removeValue(forKey:slot)
+        connected.remove(slot); clocks.removeValue(forKey:slot); pings.removeValue(forKey:slot)
+        preview.remove(slot); images.removeValue(forKey:slot)
+        status = slot.title + "の登録を解除しました。端末側でも保存したMacを解除できます。"
+    }
+
     func pair(_ slot: LabSlot) {
-        guard state == nil, let peer = peers[slot] else { return }
+        guard state == nil, !remembered.contains(slot), let peer = peers[slot] else { return }
         connected.remove(slot); clocks.removeValue(forKey: slot); pings.removeValue(forKey: slot)
         preview.remove(slot); images.removeValue(forKey: slot)
         var code: String
         repeat { code = (0..<6).map { _ in String(format: "%02X", UInt8.random(in: 0...255)) }.joined() }
         while codes.values.contains(code)
         codes[slot] = code
-        peer.host(code: code)
+        peer.host(code:code,scope:slot.rawValue,account:trustAccount(slot))
+        let issued=code
+        DispatchQueue.main.asyncAfter(deadline:.now()+90) { [weak self,weak peer] in
+            guard let self,self.codes[slot]==issued,!self.connected.contains(slot),!self.remembered.contains(slot) else { return }
+            self.codes.removeValue(forKey:slot); peer?.reset()
+            self.status = slot.title + "の登録コードが期限切れです。"
+        }
     }
 
     func sync() { for slot in connected { sync(slot) } }
@@ -122,7 +149,7 @@ final class ThreeControl: ObservableObject {
 
     private func message(_ m: LabMessage, from slot: LabSlot) {
         if m.kind == "identity" {
-            guard !connected.contains(slot), codes[slot] != nil else { return }
+            guard !connected.contains(slot), remembered.contains(slot) else { return }
             codes.removeValue(forKey: slot)
             guard m.code == slot.rawValue else {
                 peers[slot]?.reset()
@@ -293,12 +320,16 @@ struct ThreeLabView: View {
                             }
                         }.frame(height:175).clipShape(RoundedRectangle(cornerRadius:8))
                         HStack {
-                            Button(slot.title + "用の接続コード") { lab.pair(slot) }.disabled(lab.state != nil)
+                            if lab.remembered.contains(slot) {
+                                Button("登録を解除", role:.destructive) { lab.forget(slot) }.disabled(lab.state != nil)
+                            } else {
+                                Button(slot.title + "を登録") { lab.pair(slot) }.disabled(lab.state != nil)
+                            }
                             if let code = lab.codes[slot] { Text(code).monospaced().textSelection(.enabled) }
                             else if let clock = lab.clocks[slot] {
                                 Text(String(format:"RTT %.1f ms",clock.best_rtt_s*1000)).monospacedDigit()
                             } else if lab.connected.contains(slot) { Text("時計差を計測中") }
-                            else { Text("未接続").foregroundStyle(.secondary) }
+                            else { Text(lab.remembered.contains(slot) ? "登録済み · 接続待ち" : "未登録").foregroundStyle(.secondary) }
                         }
                     }.frame(maxWidth:.infinity)
                 }
