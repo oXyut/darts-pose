@@ -44,3 +44,20 @@ Macは2台それぞれの時計差を推定する。2台から準備応答と開
 ### Remembered devices in the three-camera lab
 
 Register each slot once using the temporary code shown on the Mac. The role is checked before either side accepts recording commands. The enrollment derives a separate random-strength key per slot; subsequent connections prove possession of that key. Keys remain local in Keychain, are never written to run data, and are not sent to discoverable peers. A registered device reconnects while the app is visible; it does not enable the camera, start recording or share its preview automatically. Remove an old registration explicitly before enrolling a replacement. Two-device legacy discovery remains available with the legacy code flow.
+### 盤面計測・投球とラウンド（Issue #14）
+
+Macで盤面カメラを準備し **盤面計測… → 盤面カメラのライブ映像**。撮影位置を固定し、採点エリアのダブル外周を上（20）→右（6）→下（3）→左（11）の順で、それぞれ区画の真ん中をクリックする。中央のブルを別の検算点として指定し、次いでブルから6に向かう右方向の5境界（インブル外周、アウターブル外周、トリプル内外、ダブル内側）を指定する。左画面は推定外周・中心、右画面はホモグラフィで正面に直した映像とリング。拡大中はドラッグで移動できる。既定の採点面外径393.7 mmは15.5インチの公称値（DARTSLIVE Home）。採点面の同じ外径を実測して入力するとスケールの仮定を減らせる。カメラやボードが動いたら同じ補正を使わない。
+
+**変化の比較元を保存**で、盤面の差分を黄で表示する。黄はダーツの刺さった先端ではなく映像の変化の候補。盤面に刺さる先端を左画面上でクリックすると、ピンクのマーカー・Count-Up推定点・ブルから何mmかがその場に出る。境界に近い場合の点は保留。盤外・不明は別ボタンで投順を残す。画面に出た実得点は任意の手入力で、補正映像の推定点と独立して保存する。候補を自動採点として確定することはない。
+
+動画の場合は実フレームを前後して着弾時刻と先端が見えたフレームを別々に指定できる。ライブの時刻はMacの映像時刻。3台収録の回収後に **回収した姿勢を照合**を押すと、各端末の開始フレームと時計差を使い、着弾前450msの姿勢候補を添える。不明な時刻や補正できない端末は推測しない。リリースの瞬間や三次元復元ではない。スコアOCRと自動先端確定はまだない。盤面動画単体を開いても距離と推定点・投順の記録は可能。
+
+**JSONを書き出す…** で1投ごとの位置・距離・得点・時刻・姿勢候補とラウンド集計をMac内に保存する。未確定投があるラウンドは推定合計を空にし、点が取れた投だけの小計を別に保持する。合成テストは `./tools/smoke-board-measurement.sh [ローカル盤面動画]`。実機の先端誤差、採点との一致率、ライブ遅延は、今後の検証で別々に測る。
+
+### 録画前補正
+
+盤面カメラを準備すると補正画面が開く。Mac内の登録済み盤面だけを、画像の特徴から照合する。ダーツを抜いた状態で、撮影映像の外周とブル、補正画像のリングを見て「補正を確定」。合わないときは位置を戻して「再検出」。カメラを選び直す／準備し直すと解除される。補正は収録ごとの three-sync-request.json（schema_version 2）に保存する。別の盤面・大きな画角変更では、安全のため提案できないことがある。基準画像（盤面だけを切り抜いたPNG）と補正用のJSONはApp SupportのPoseTrack/BoardReferenceに置き、Gitには含めない。録画フォルダや写真ライブラリはスキャンしない。
+
+### 録画中の解析（試作）
+
+補正済みで録画すると盤面計測画面に移る。録画中だけ、両端末から肩・肘・手首6点を最大およそ8 HzでMacに送る。映像のライブ転送は行わず、録画ファイルは従来どおり停止後に回収する。変化候補の時刻または手動で選んだ時刻を使い、投球の先端をクリックして「着弾を登録」。その場で区画・ブルからの概算距離・手首の見切れ等を確認できる。投球フォーム自体の優劣、リリース時刻、自動先端確定と得点OCRは別途検証が必要。受信した姿勢が不足した場合、補間で助言を作らない。

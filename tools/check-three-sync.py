@@ -59,7 +59,7 @@ def main():
         return json.loads((args.folder / name).read_text())
     try:
         request = read("three-sync-request.json")
-        if request["schema_version"] != 1:
+        if request["schema_version"] not in (1, 2):
             raise ValueError("unsupported manifest version")
         out = align(read("mac-timing.json"), request["clocks"],
                     {device: read(f"{device}-run.json") for device in ("iphone", "ipad")})

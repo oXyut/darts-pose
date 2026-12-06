@@ -13,6 +13,21 @@ struct LabMessage: Codable {
     var code: String? = nil
     var scope: String? = nil
     var publicKey: Data? = nil
+    var pose: [LabLiveJoint]? = nil
+}
+
+struct LabLiveJoint: Codable {
+    let i: Int
+    let x,y: Float
+    let v: Float?
+    let p: Float?
+    static let allowed: Set<Int> = [11,12,13,14,15,16]
+    var valid:Bool {
+        Self.allowed.contains(i) && x.isFinite && y.isFinite &&
+        (-2...3).contains(x) && (-2...3).contains(y) &&
+        (v.map{ $0.isFinite && (0...1).contains($0) } ?? true) &&
+        (p.map{ $0.isFinite && (0...1).contains($0) } ?? true)
+    }
 }
 
 enum LabClock {
@@ -127,6 +142,7 @@ final class LabPeer: NSObject, MCSessionDelegate, MCNearbyServiceAdvertiserDeleg
     private var lookup: String {
         SHA256.hash(data:Data(("pose-sync|" + pairing).utf8)).prefix(8).map { String(format:"%02x",$0) }.joined()
     }
+    var isAuthenticated:Bool { peer != nil }
     var onReady: ((Bool) -> Void)?
     var onDiscovery: (() -> Void)?
     var onMessage: ((LabMessage) -> Void)?
@@ -170,6 +186,10 @@ final class LabPeer: NSObject, MCSessionDelegate, MCNearbyServiceAdvertiserDeleg
     func send(_ message: LabMessage) -> Bool {
         guard let peer else { return false }
         return send(message, to: peer)
+    }
+    func sendLivePose(_ packet:LabMessage) {
+        guard !isHost,let peer,let bytes=try? JSONEncoder().encode(packet),bytes.count<=2048 else { return }
+        try? link.send(bytes,toPeers:[peer],with:.unreliable)
     }
     private func send(_ message: LabMessage, to: MCPeerID) -> Bool {
         do { try link.send(JSONEncoder().encode(message), toPeers: [to], with: .reliable); return true }

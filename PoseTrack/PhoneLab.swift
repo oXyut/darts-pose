@@ -17,6 +17,7 @@ final class PhoneLab: ObservableObject {
     private var previewInFlight = false
     private var previewEpoch = 0
     private var lastPreview = 0.0
+    private var lastLivePose = 0.0
     private var connectionEpoch = UUID()
     private var foundMac = false
     private var foreground = false
@@ -28,7 +29,7 @@ final class PhoneLab: ObservableObject {
     private var role: String { UIDevice.current.userInterfaceIdiom == .pad ? "ipad" : "iphone" }
     weak var pipeline: Pipeline? {
         didSet { subscription = pipeline?.$preview.sink { [weak self] frame in
-            if let frame { self?.sendFrame(frame.image) }
+            if let frame { self?.sendFrame(frame.image); self?.sendLivePose(frame) }
         } }
     }
 
@@ -38,6 +39,16 @@ final class PhoneLab: ObservableObject {
         previewSharing = enabled
         previewEpoch += 1
         peer.send(.init(kind:enabled ? "preview-on" : "preview-off"))
+    }
+
+    private func sendLivePose(_ frame:AlignedPreview) {
+        guard connected, pipeline?.recording == true, let id=activeRun,
+              let t=frame.captureHostS,t.isFinite,t-lastLivePose>=0.124 else { return }
+        lastLivePose=t
+        let points=frame.joints.filter{ LabLiveJoint.allowed.contains($0.i) }.map {
+            LabLiveJoint(i:$0.i,x:$0.x,y:$0.y,v:$0.visibility,p:$0.presence)
+        }.filter(\.valid)
+        peer.sendLivePose(.init(kind:"live-pose",id:id,a:t,pose:points))
     }
 
     private func sendFrame(_ image: CGImage) {

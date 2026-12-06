@@ -6,19 +6,27 @@ import UniformTypeIdentifiers
 
 final class ThreeControl: ObservableObject {
     @Published private(set) var remembered = Set<LabSlot>()
+    @Published private(set) var loadingRegistration = true
     @Published private(set) var codes: [LabSlot: String] = [:]
     @Published private(set) var connected = Set<LabSlot>()
     @Published private(set) var clocks: [LabSlot: Estimate] = [:]
     @Published private(set) var images: [LabSlot: CGImage] = [:]
     @Published private(set) var state: ThreeRun?
     @Published private(set) var directory: URL?
+    @Published private(set) var livePoseReceipts = 0
+    private var liveOrigin:Double?
+    private var liveSamples: [LabSlot:[BoardLiveSample]] = [:]
     @Published private(set) var cameraReady = false
     @Published private(set) var cameraBusy = false
+    @Published private(set) var boardSetup:BoardSetupSnapshot?
+    private var boardSetupCameraID:String?
     @Published private(set) var status = "盤面カメラと2台の端末を準備してください"
     @Published private(set) var received = Set<String>()
     private(set) var devices = [AVCaptureDevice]()
     let recorder = MacRecorder()
     private let peers = Dictionary(uniqueKeysWithValues: LabSlot.allCases.map { ($0, LabPeer()) })
+    private let trustReader=DispatchQueue(label:"three-lab.keychain")
+    private var rememberedKeys:[LabSlot:String] = [:]
     private var pings: [LabSlot: [UUID: Double]] = [:]
     private var preview = Set<LabSlot>()
     private var imageGeneration: [LabSlot: UUID] = [:]
@@ -36,14 +44,15 @@ final class ThreeControl: ObservableObject {
         let probe_host_s: Double
     }
     struct Manifest: Encodable {
-        let schema_version = 1
+        let schema_version = 2
         let session_id: UUID
         let mac_requested_start_host_s: Double
         let clocks: [String: Estimate]
         let board_camera: String
+        let board_calibration: BoardSetupSnapshot
     }
 
-    var canStart: Bool { state == nil && cameraReady && awaitingMac == nil && clocks.count == 2 && connected.count == 2 }
+    var canStart: Bool { state == nil && cameraReady && awaitingMac == nil && clocks.count == 2 && connected.count == 2 && boardSetup != nil && boardSetupCameraID == selectedCameraID }
     var canStop: Bool { state != nil && !stopping }
 
     init() {
@@ -54,8 +63,19 @@ final class ThreeControl: ObservableObject {
                 self.connected.remove(slot); self.clocks.removeValue(forKey: slot)
                 self.pings.removeValue(forKey: slot); self.preview.remove(slot); self.images.removeValue(forKey: slot)
                 if ready {
-                    if LabTrust.read(self.trustAccount(slot)) != nil { self.remembered.insert(slot) }
-                    peer?.send(.init(kind: "identify"))
+                    if self.rememberedKeys[slot] != nil {
+                        peer?.send(.init(kind:"identify"))
+                    } else {
+                        let account=self.trustAccount(slot)
+                        self.trustReader.async { [weak self,weak peer] in
+                            let key=LabTrust.read(account)
+                            DispatchQueue.main.async {
+                                guard let self,let peer,peer.isAuthenticated,let key else { return }
+                                self.rememberedKeys[slot]=key;self.remembered.insert(slot)
+                                peer.send(.init(kind:"identify"))
+                            }
+                        }
+                    }
                 } else {
                     self.codes.removeValue(forKey: slot)
                     if self.state != nil { self.stop() }
@@ -68,10 +88,23 @@ final class ThreeControl: ObservableObject {
             peer.onFile = { [weak self] in self?.file($0, at: $1, from: slot) }
             peer.onError = { [weak self] in self?.status = slot.title + "： " + $0 }
         }
-        for slot in LabSlot.allCases { waitForRemembered(slot) }
+        trustReader.async { [weak self] in
+            let cached=Dictionary(uniqueKeysWithValues:LabSlot.allCases.compactMap { slot -> (LabSlot,String)? in
+                LabTrust.read("mac."+slot.rawValue).map { (slot,$0) }
+            })
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.rememberedKeys=cached
+                self.loadingRegistration=false
+                for slot in LabSlot.allCases { self.waitForRemembered(slot) }
+            }
+        }
         recorder.onReady = { [weak self] ready in
             self?.cameraBusy = false; self?.cameraReady = ready
-            if !ready { self?.status = "選択したカメラを開始できません。接続・権限を確認してください。" }
+            if !ready {
+                self?.invalidateBoardSetup()
+                self?.status = "選択したカメラを開始できません。接続・権限を確認してください。"
+            }
         }
         recorder.onFileFinish = { [weak self] url, ok in
             guard let self, self.awaitingMac == url else { return }
@@ -85,15 +118,30 @@ final class ThreeControl: ObservableObject {
 
     func refreshDevices() { devices = MacRecorder.availableDevices() }
     func prepareCamera(_ id: String) {
-        guard state == nil, !cameraBusy, awaitingMac == nil, !id.isEmpty else { return }
+        guard state == nil, !cameraBusy, awaitingMac == nil, !id.isEmpty,
+              !(cameraReady && selectedCameraID == id) else { return }
+        invalidateBoardSetup()
         selectedCameraID = id; cameraReady = false; cameraBusy = true
         recorder.prepare(deviceID: id)
+    }
+
+    func canCalibrate(_ cameraID:String) -> Bool {
+        state == nil && cameraReady && !cameraBusy && selectedCameraID == cameraID
+    }
+    func acceptBoardSetup(_ setup:BoardSetupSnapshot, cameraID:String) {
+        guard canCalibrate(cameraID) else { return }
+        boardSetup=setup; boardSetupCameraID=cameraID
+        status="盤面補正を確認しました。3台の録画を開始できます。"
+    }
+    func invalidateBoardSetup() {
+        guard state==nil else { return }
+        boardSetup=nil;boardSetupCameraID=nil
     }
 
     private func trustAccount(_ slot:LabSlot) -> String { "mac." + slot.rawValue }
 
     private func waitForRemembered(_ slot:LabSlot) {
-        guard let key=LabTrust.read(trustAccount(slot)), let peer=peers[slot] else { return }
+        guard let key=rememberedKeys[slot],let peer=peers[slot] else { return }
         remembered.insert(slot)
         peer.host(code:key,scope:slot.rawValue,account:trustAccount(slot),remembered:true)
     }
@@ -101,14 +149,14 @@ final class ThreeControl: ObservableObject {
     func forget(_ slot:LabSlot) {
         guard state==nil, remembered.contains(slot), LabTrust.forget(trustAccount(slot)) else { return }
         peers[slot]?.reset()
-        remembered.remove(slot); codes.removeValue(forKey:slot)
+        rememberedKeys.removeValue(forKey:slot); remembered.remove(slot); codes.removeValue(forKey:slot)
         connected.remove(slot); clocks.removeValue(forKey:slot); pings.removeValue(forKey:slot)
         preview.remove(slot); images.removeValue(forKey:slot)
         status = slot.title + "の登録を解除しました。端末側でも保存したMacを解除できます。"
     }
 
     func pair(_ slot: LabSlot) {
-        guard state == nil, !remembered.contains(slot), let peer = peers[slot] else { return }
+        guard state == nil,!loadingRegistration,!remembered.contains(slot),let peer=peers[slot] else { return }
         connected.remove(slot); clocks.removeValue(forKey: slot); pings.removeValue(forKey: slot)
         preview.remove(slot); images.removeValue(forKey: slot)
         var code: String
@@ -162,6 +210,21 @@ final class ThreeControl: ObservableObject {
         if m.kind == "preview-on" { preview.insert(slot); return }
         if m.kind == "preview-off" { preview.remove(slot); images.removeValue(forKey:slot); return }
         guard let id = m.id else { return }
+        if m.kind == "live-pose" {
+            guard let run=state,run.id==id,run.fullyConfirmed,recording,!stopping,
+                  let remote=m.a,let clock=clocks[slot],let packet=m.pose,
+                  packet.count<=6,Set(packet.map(\.i)).count==packet.count,packet.allSatisfy(\.valid) else { return }
+            let at=remote-clock.remote_minus_mac_s
+            let now=LabClock.now
+            guard at.isFinite,at >= run.due-0.2, at <= now+0.25, at >= now-1,
+                  at > (liveSamples[slot]?.last?.macS ?? -.infinity) else { return }
+            let joints=packet.map { BoardPoseJoint(i:$0.i,x:Double($0.x),y:Double($0.y),z:0,
+                visibility:$0.v.map(Double.init),presence:$0.p.map(Double.init)) }
+            liveSamples[slot,default:[]].append(.init(macS:at,joints:joints))
+            if liveSamples[slot,default:[]].count>300 { liveSamples[slot]?.removeFirst() }
+            livePoseReceipts += 1
+            return
+        }
         if m.kind == "pong", let t0 = pings[slot]?.removeValue(forKey:id), let b = m.b, let c = m.c,
            state == nil {
             let now = LabClock.now
@@ -179,20 +242,33 @@ final class ThreeControl: ObservableObject {
         }
     }
 
+    func livePose(near impactS:Double) -> [BoardPoseLink] {
+        guard impactS.isFinite,let origin=liveOrigin else { return [] }
+        return LabSlot.allCases.flatMap { slot in
+            (liveSamples[slot] ?? []).filter { impactS-$0.macS >= 0 && impactS-$0.macS <= 0.85 }.map {
+                .init(device:slot.rawValue,estimatedMacTimeS:$0.macS,
+                      millisecondsBeforeImpact:(impactS-$0.macS)*1000,frame:.init(
+                        t_ms:Int((($0.macS-origin)*1000).rounded()),joints:$0.joints))
+            }
+        }
+    }
+
     func begin(cameraID: String) {
-        guard canStart, cameraID == selectedCameraID else {
-            status = "選び直した盤面カメラを準備してください"; return
+        guard canStart,cameraID == selectedCameraID,let boardSetup else {
+            status = "盤面カメラを準備して補正を確認し、両端末を接続してください。";return
         }
         let id = UUID(), due = LabClock.now + 4.3
         let folder = URL.documentsDirectory.appendingPathComponent("PoseTrack-Lab-3").appendingPathComponent(id.uuidString)
         let manifest = Manifest(session_id:id,mac_requested_start_host_s:due,
             clocks: Dictionary(uniqueKeysWithValues:clocks.map { ($0.key.rawValue,$0.value) }),
-            board_camera: devices.first(where: { $0.uniqueID == cameraID })?.localizedName ?? "selected")
+            board_camera: devices.first(where: { $0.uniqueID == cameraID })?.localizedName ?? "selected",
+            board_calibration:boardSetup)
         do {
             try FileManager.default.createDirectory(at:folder,withIntermediateDirectories:true,attributes:[.posixPermissions:0o700])
             let encoder = JSONEncoder(); encoder.outputFormatting = [.prettyPrinted,.sortedKeys]
             try encoder.encode(manifest).write(to:folder.appendingPathComponent("three-sync-request.json"),options:.atomic)
         } catch { status = "収録フォルダを作成できませんでした"; return }
+        liveSamples=[:];livePoseReceipts=0;liveOrigin=due
         state = .init(id:id,due:due); directory = folder; images = [:]; received = []; offered = []
         sequence = id; stopping = false; recording = false
         for slot in LabSlot.allCases {
@@ -284,10 +360,111 @@ final class ThreeControl: ObservableObject {
 struct ThreeLabView: View {
     @StateObject private var lab = ThreeControl()
     @State private var selected = ""
+    @State private var showBoard = false
+    @State private var showCalibration = false
+    @State private var showAISettings = false
+    @State private var aiKeyInput = ""
+    @State private var jevInput = ""
+    @State private var jevEnabled = JevBox.configured
+    @State private var jevBusy = false
+    @State private var jevStatus: String?
+    @AppStorage("PoseTrackAIUseSavedTypeSafeKey") private var useSavedJevKey = false
+    @State private var aiEnabled = DartVisionReview.configured
+    @State private var aiBusy = false
+    @State private var aiStatus: String?
+    @State private var showRemoveAIKey = false
+    @AppStorage("PoseTrackAIUseSavedKey") private var useSavedAIKey = false
+    @StateObject private var boardReview = BoardReviewModel()
+    @StateObject private var calibrationModel = BoardReviewModel()
+
+    private func loadSavedAIKey() async {
+        guard useSavedAIKey,!aiEnabled,!aiBusy else { return }
+        aiBusy=true
+        defer { aiBusy=false }
+        do {
+            if let key=try await Task.detached(priority:.userInitiated,operation:{
+                try DartVisionKeychain().read()
+            }).value {
+                aiEnabled=DartVisionReview.setSessionKey(key);aiStatus=nil
+            } else { aiStatus="保存済みのキーが見つかりません。" }
+        } catch { aiStatus="キーチェーンから読み込めません。macOSの許可を確認してください。" }
+    }
+
+    private func saveAIKey() {
+        guard !aiBusy,DartVisionReview.acceptsKey(aiKeyInput) else { return }
+        let key=aiKeyInput;aiKeyInput="";aiBusy=true;aiStatus=nil
+        Task {
+            defer { aiBusy=false }
+            do {
+                try await Task.detached(priority:.userInitiated,operation:{ try DartVisionKeychain().save(key) }).value
+                useSavedAIKey=true;aiEnabled=DartVisionReview.setSessionKey(key);showAISettings=false
+            } catch { aiStatus="キーチェーンに保存できませんでした。キーは有効化していません。" }
+        }
+    }
+
+    private func removeSavedAIKey() {
+        aiBusy=true
+        Task {
+            defer { aiBusy=false }
+            do {
+                try await Task.detached(priority:.userInitiated,operation:{ try DartVisionKeychain().remove() }).value
+                useSavedAIKey=false;DartVisionReview.disableForSession();aiEnabled=false
+                aiStatus="保存済みのキーを削除しました。"
+            } catch { aiStatus="保存済みのキーを削除できませんでした。" }
+        }
+    }
+
+    private func loadJevKey() async {
+        guard useSavedJevKey,!jevEnabled,!jevBusy else { return }
+        jevBusy=true
+        defer { jevBusy=false }
+        do {
+            let key=try await Task.detached { try DartVisionKeychain(typeSafe:true).read() }.value
+            JevBox.setKey(key);jevEnabled=JevBox.configured
+            if !jevEnabled { jevStatus="保存済みのTypeSafeキーが見つかりません。" }
+        } catch { jevStatus="キーチェーンからTypeSafeキーを読み込めません。" }
+    }
+
+    private func saveJevKey() {
+        guard JevBox.acceptsKey(jevInput),!jevBusy else { return }
+        let key=jevInput;jevInput="";jevBusy=true
+        Task {
+            defer { jevBusy=false }
+            do {
+                try await Task.detached { try DartVisionKeychain(typeSafe:true).save(key) }.value
+                useSavedJevKey=true;JevBox.setKey(key);jevEnabled=JevBox.configured
+                jevStatus="TypeSafeキーを保存しました。次回の入力は不要です。"
+            } catch { jevStatus="TypeSafeキーをキーチェーンに保存できませんでした。" }
+        }
+    }
+
+    private func removeJevKey() {
+        guard !jevBusy else { return }
+        jevBusy=true
+        Task {
+            defer { jevBusy=false }
+            do {
+                try await Task.detached { try DartVisionKeychain(typeSafe:true).remove() }.value
+                useSavedJevKey=false;JevBox.setKey(nil);jevEnabled=false;jevStatus="保存済みのTypeSafeキーを削除しました。"
+            } catch { jevStatus="TypeSafeキーを削除できませんでした。" }
+        }
+    }
+
+    private func openCalibration() {
+        lab.invalidateBoardSetup()
+        calibrationModel.setLive()
+        calibrationModel.requestAutoCalibration()
+        showCalibration=true
+    }
 
     var body: some View {
         VStack(alignment:.leading,spacing:14) {
-            Text("Mac × iPhone × iPad").font(.largeTitle.bold())
+            HStack {
+                Text("Mac × iPhone × iPad").font(.largeTitle.bold())
+                Spacer()
+                Button(jevEnabled ? "AI設定…（Jev Box有効）" : aiEnabled ? "AI設定…（有効）" : "AI設定…") { showAISettings=true }
+                    .disabled(lab.state != nil)
+            }
             Text("盤面1台＋フォーム2台。動画・骨格は停止後に回収。").foregroundStyle(.secondary)
             HStack {
                 Picker("盤面カメラ",selection:$selected) {
@@ -296,16 +473,22 @@ struct ThreeLabView: View {
                 }
                 .disabled(lab.state != nil || lab.cameraBusy)
                 Button("一覧更新") { lab.refreshDevices() }.disabled(lab.state != nil)
-                Button("選択したカメラを準備") { lab.prepareCamera(selected) }
-                    .disabled(selected.isEmpty || lab.state != nil || lab.cameraBusy)
+                Button(lab.canCalibrate(selected) ? "カメラ準備済み" : "選択したカメラを準備") {
+                    lab.prepareCamera(selected)
+                }
+                    .disabled(selected.isEmpty || lab.state != nil || lab.cameraBusy || lab.canCalibrate(selected))
             }
             HStack(spacing:10) {
                 VStack(alignment:.leading) {
                     Text("Mac / 盤面").bold()
                     ZStack {
                         Color.black
-                        if lab.cameraReady { MacCameraView(session:lab.recorder.camera) }
-                        else { Text("カメラ未準備").foregroundStyle(.white) }
+                        // Keep the preview layer attached throughout capture reconfiguration.
+                        // Detaching it on the main thread can deadlock with stopRunning on the capture queue.
+                        MacCameraView(session:lab.recorder.camera).opacity(lab.cameraReady ? 1 : 0)
+                        if !lab.cameraReady {
+                            Text(lab.cameraBusy ? "カメラ準備中…" : "カメラ未準備").foregroundStyle(.white)
+                        }
                     }.frame(height:175).clipShape(RoundedRectangle(cornerRadius:8))
                 }.frame(maxWidth:.infinity)
                 ForEach(LabSlot.allCases,id:\.self) { slot in
@@ -323,30 +506,152 @@ struct ThreeLabView: View {
                             if lab.remembered.contains(slot) {
                                 Button("登録を解除", role:.destructive) { lab.forget(slot) }.disabled(lab.state != nil)
                             } else {
-                                Button(slot.title + "を登録") { lab.pair(slot) }.disabled(lab.state != nil)
+                                Button(slot.title + "を登録") { lab.pair(slot) }.disabled(lab.state != nil || lab.loadingRegistration)
                             }
                             if let code = lab.codes[slot] { Text(code).monospaced().textSelection(.enabled) }
                             else if let clock = lab.clocks[slot] {
                                 Text(String(format:"RTT %.1f ms",clock.best_rtt_s*1000)).monospacedDigit()
                             } else if lab.connected.contains(slot) { Text("時計差を計測中") }
-                            else { Text(lab.remembered.contains(slot) ? "登録済み · 接続待ち" : "未登録").foregroundStyle(.secondary) }
+                            else { Text(lab.loadingRegistration ? "登録情報を確認中" : (lab.remembered.contains(slot) ? "登録済み · 接続待ち" : "未登録")).foregroundStyle(.secondary) }
                         }
                     }.frame(maxWidth:.infinity)
                 }
             }
             HStack {
-                Button("3台の録画を開始") { lab.begin(cameraID:selected) }
-                    .buttonStyle(.borderedProminent).disabled(!lab.canStart)
+                Button("録画の準備を開く…") {
+                    if boardReview.canChangeSource && !boardReview.live {
+                        boardReview.setLive()
+                        if let setup=lab.boardSetup { boardReview.useSetup(setup,referenceFrom:calibrationModel) }
+                    }
+                    showBoard=true
+                }.buttonStyle(.borderedProminent).disabled(lab.boardSetup==nil || (!boardReview.live && !boardReview.canChangeSource))
                 Button("停止して回収") { lab.stop() }.disabled(!lab.canStop)
                 Button("時計差を再計測") { lab.sync() }.disabled(lab.state != nil || lab.connected.isEmpty)
+                Button(lab.boardSetup == nil ? "盤面を補正…" : "盤面を補正し直す…") { openCalibration() }
+                    .disabled(!lab.canCalibrate(selected))
+                Button("盤面計測…") { showBoard = true }
                 if let directory = lab.directory {
                     Button("収録フォルダ") { NSWorkspace.shared.open(directory) }
                     Text("\(lab.received.count) / 6")
                 }
             }
+            Text(lab.boardSetup == nil ? "録画前：盤面カメラを準備し、［盤面を補正…］で確認してください。" : "盤面補正済み。カメラやボードを動かしたら補正し直してください。")
+                .font(.callout)
             Text(lab.status)
-            Text("iPadの完全バックグラウンド撮影・3台のライブ解析は未対応。").font(.footnote).foregroundStyle(.secondary)
+            Text("着弾の自動候補は試験版。投球への記録・骨格照合は手動。iPadの完全なバックグラウンド撮影には非対応。").font(.footnote).foregroundStyle(.secondary)
             Spacer()
         }.padding(24)
+        .onChange(of:selected) { _,_ in lab.invalidateBoardSetup() }
+        .onChange(of:lab.cameraReady) { _,ready in
+            if ready,!showBoard,!showCalibration,lab.canCalibrate(selected) { openCalibration() }
+        }
+        .task { await loadSavedAIKey();await loadJevKey() }
+        .sheet(isPresented:$showAISettings,onDismiss:{ aiKeyInput="";jevInput="" }) {
+            VStack(alignment:.leading,spacing:12) {
+                Text("TypeSafe Jev Box（試験版）").font(.title2.bold())
+                Text("得点欄と新しい矢の範囲を探します。OpenAIとは別のキーです。画像の送信は検索・確認ボタンを押したときだけです。")
+                    .fixedSize(horizontal:false,vertical:true)
+                SecureField("TypeSafe APIキー",text:$jevInput).disabled(jevBusy)
+                HStack {
+                    Button("TypeSafeキーをキーチェーンに保存") { saveJevKey() }
+                        .disabled(jevBusy || !JevBox.acceptsKey(jevInput))
+                    if useSavedJevKey { Button("TypeSafeキーを削除") { removeJevKey() }.disabled(jevBusy) }
+                }
+                if jevEnabled {
+                    Button("Jevを合成画像で確認") {
+                        jevBusy=true;jevStatus="TypeSafeへ合成画像を送信中…"
+                        Task { jevStatus=await JevBox.syntheticCheck();jevBusy=false }
+                    }.disabled(jevBusy)
+                }
+                if let jevStatus { Text(jevStatus).font(.caption) }
+                Divider()
+                Text("OpenAI Decisions（既存の候補確認）").font(.headline)
+                Text("キーはMacのキーチェーンに保存し、次回起動時も使います。画像を送るのはAI確認ボタンを押したときだけです。")
+                    .fixedSize(horizontal:false,vertical:true)
+                SecureField("OpenAI APIキー",text:$aiKeyInput).disabled(aiBusy)
+                if let aiStatus { Text(aiStatus).font(.caption) }
+                if aiEnabled {
+                    Button("合成画像で接続を確認") {
+                        aiBusy=true;aiStatus="OpenAIへ合成画像を送信中…"
+                        Task {
+                            aiStatus=await DartVisionReview.syntheticCheck()
+                            aiBusy=false
+                        }
+                    }.disabled(aiBusy)
+                }
+                if aiBusy { ProgressView().controlSize(.small) }
+                HStack {
+                    if useSavedAIKey {
+                        Button("保存を解除…") { showRemoveAIKey=true }.disabled(aiBusy)
+                    }
+                    Spacer()
+                    Button("閉じる") { showAISettings=false }.keyboardShortcut(.cancelAction).disabled(aiBusy || jevBusy)
+                    Button("キーチェーンに保存して有効にする") { saveAIKey() }
+                        .keyboardShortcut(.defaultAction).disabled(aiBusy || !DartVisionReview.acceptsKey(aiKeyInput))
+                }
+            }.padding(22).frame(width:510)
+             .confirmationDialog("このMacに保存したAPIキーを削除しますか？",isPresented:$showRemoveAIKey,titleVisibility:.visible) {
+                 Button("削除",role:.destructive) { removeSavedAIKey() }
+                 Button("キャンセル",role:.cancel) { }
+             }
+        }
+        .sheet(isPresented:$showCalibration,onDismiss:{ lab.recorder.boardFeed.setActive(false) }) {
+            VStack {
+                HStack {
+                    Spacer()
+                    Button("キャンセル") { showCalibration=false }
+                        .keyboardShortcut(.cancelAction)
+                    Button(calibrationModel.jevScoreCandidate != nil ? "得点枠と補正をまとめて確定" : "補正を確定") {
+                        guard let setup=calibrationModel.reviewedSetup,
+                              calibrationModel.jevScoreCandidate != nil || calibrationModel.scoreRegion != nil else { return }
+                        if calibrationModel.jevScoreCandidate != nil { calibrationModel.applyJevScore() }
+                        calibrationModel.saveReference(prepareLiveImpact:true)
+                        guard calibrationModel.hasImpactReference else { return }
+                        lab.acceptBoardSetup(setup,cameraID:selected)
+                        if boardReview.canChangeSource {
+                            boardReview.setLive()
+                            boardReview.useSetup(setup,referenceFrom:calibrationModel)
+                        }
+                        showCalibration=false
+                    }.buttonStyle(.borderedProminent)
+                     .disabled(calibrationModel.reviewedSetup==nil || !lab.canCalibrate(selected) ||
+                               (calibrationModel.jevScoreCandidate==nil && calibrationModel.scoreRegion==nil))
+                }.padding([.top,.trailing],12)
+                BoardReviewView(model:calibrationModel,calibrationOnly:true)
+            }.frame(minWidth:940,minHeight:565)
+             .onAppear { lab.recorder.boardFeed.setActive(true) }
+             .onReceive(lab.recorder.boardFeed.$latest) { calibrationModel.incoming($0) }
+        }
+        .sheet(isPresented:$showBoard,onDismiss:{ boardReview.stopImpactPreview(); lab.recorder.boardFeed.setImpactConfig(nil); lab.recorder.boardFeed.setActive(false) }) {
+            VStack {
+                HStack {
+                    Spacer()
+                    Button("3台の録画を開始") {
+                        guard boardReview.impactStartIssue==nil else { return }
+                        lab.begin(cameraID:selected)
+                    }.disabled(!lab.canStart || boardReview.impactStartIssue != nil)
+                    Button("停止して回収") { lab.stop() }.disabled(!lab.canStop)
+                    Text(lab.status).lineLimit(1)
+                    if lab.state != nil { Text("ライブ骨格 (lab.livePoseReceipts) 件").monospacedDigit() }
+                    Button("閉じる") { showBoard=false }.padding(.trailing,12)
+                }.padding(.top,10)
+                if lab.state==nil,let issue=boardReview.impactStartIssue {
+                    Text("録画前："+issue).font(.callout).foregroundStyle(.orange)
+                }
+                BoardReviewView(model:boardReview,afterSourceChange:{ lab.recorder.boardFeed.setActive($0) },
+                    synchronizedFolder:lab.directory, livePoseAt:{ lab.livePose(near:$0) },
+                    recording:lab.state != nil)
+            }.frame(minWidth:1000,minHeight:690)
+             .onReceive(lab.recorder.boardFeed.$latest) { boardReview.incoming($0) }
+             .onReceive(lab.recorder.boardFeed.impactSamples) { boardReview.addImpactSample($0) }
+             .onChange(of:lab.state != nil) { _,active in
+                if active { lab.recorder.boardFeed.setImpactConfig(boardReview.armImpactPreview()) }
+                else { boardReview.stopImpactPreview();lab.recorder.boardFeed.setImpactConfig(nil) }
+             }
+             .onAppear {
+                if boardReview.live { lab.recorder.boardFeed.setActive(true) }
+                if lab.state != nil { lab.recorder.boardFeed.setImpactConfig(boardReview.armImpactPreview()) }
+             }
+        }
     }
 }
