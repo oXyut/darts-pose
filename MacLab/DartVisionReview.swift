@@ -398,7 +398,11 @@ enum JevBox {
         let w=CGFloat(width),h=CGFloat(height)
         let raw=CGRect(x:(crop.minX+box.minX*crop.width)/w,y:(crop.minY+box.minY*crop.height)/h,
                        width:box.width*crop.width/w,height:box.height*crop.height/h)
-        let padded=raw.insetBy(dx:-max(0.003,raw.width*0.13),dy:-max(0.003,raw.height*0.14))
+        // The scoreboard keeps its total centered while the number grows. Preserve
+        // width for four digits, using the actual pixel height of this digit row.
+        let halfWidth=max(raw.width*0.63,raw.height*h*1.55/w+0.003)
+        let expanded=CGRect(x:raw.midX-halfWidth,y:raw.minY,width:halfWidth*2,height:raw.height)
+        let padded=expanded.insetBy(dx:0,dy:-max(0.003,raw.height*0.14))
         return ScoreRegion(padded.intersection(CGRect(x:crop.minX/w,y:crop.minY/h,width:crop.width/w,height:crop.height/h)))
     }
 }

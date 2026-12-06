@@ -183,7 +183,7 @@ import UniformTypeIdentifiers
         let crop=CGRect(x:area.minX*CGFloat(w),y:area.minY*CGFloat(h),width:area.width*CGFloat(w),height:area.height*CGFloat(h))
             .integral.intersection(CGRect(x:0,y:0,width:w,height:h))
         guard let image=frozen.image.cropping(to:crop),beginVision(jev:true) else { return }
-        let generation=scoreGeneration,job=jevScoreJob,ocr=scoreOCR,previous=scoreboardTotal
+        let generation=scoreGeneration,job=jevScoreJob,ocr=scoreOCR,previous=scoreReadable ? scoreboardTotal : nil
         let samples=jevScoreFrames.filter { $0.image.width==w && $0.image.height==h }
         Task {
             let answer=await JevBox.find([image],instruction:"Box the large bright total-score digits near the center of the small tablet display in state.current. Only the large digits, not the tablet or the smaller numbers.",minimumConfidence:0.45)
@@ -200,7 +200,7 @@ import UniformTypeIdentifiers
                     let limit=CGRect(x:crop.minX/CGFloat(w),y:crop.minY/CGFloat(h),
                                      width:crop.width/CGFloat(w),height:crop.height/CGFloat(h))
                     let roi=region.rect
-                    let sizeOptions:[(CGFloat,CGFloat)]=[(0,0),(0.08,0.12),(0.16,0.23),(-0.08,-0.08)]
+                    let sizeOptions:[(CGFloat,CGFloat)]=[(0,0),(0.08,0.12),(0.16,0.23),(0,-0.08)]
                     let offsets:[(CGFloat,CGFloat)]=[(0,0),(0,-0.13),(0,0.13),(-0.11,0),(0.11,0)]
                     var good=[(ScoreRegion,Int)]()
                     for (dx,dy) in offsets {
@@ -895,7 +895,8 @@ struct BoardReviewView: View {
                     Text("外径 mm（実測値を優先）").font(.caption)
                 } else if !calibrationOnly {
                     Button("変化の比較元を保存") { model.saveReference() }
-                    if model.baselineReady { Text("黄：映像差分候補（先端ではない）").font(.caption).foregroundStyle(.yellow) }
+                    if model.live { Text("紫：着弾の先端候補").font(.caption).foregroundStyle(.purple) }
+                    else if model.baselineReady { Text("黄：映像差分候補（先端ではない）").font(.caption).foregroundStyle(.yellow) }
                     Button("現在の時刻を使う") { model.keyImpact() }
                     if let hint=model.candidateTime {
                         Button("変化候補の時刻を使う") { model.impact=hint }
@@ -1089,7 +1090,7 @@ struct BoardReviewView: View {
                         }
                         if let first=firstScoreCorner { dot(c,viewPoint(first,f),.orange,4) }
                         if let point=model.impactPreviewPoint { dot(c,viewPoint(point,f),.purple,7) }
-                        if let p=model.candidate { dot(c,viewPoint(p,f),.yellow,7) }
+                        if !model.live,let p=model.candidate { dot(c,viewPoint(p,f),.yellow,7) }
                         if let p=model.current ?? model.lastLandingPoint { dot(c,viewPoint(p,f),.pink,5) }
                     }.allowsHitTesting(false)
                     Color.clear.frame(width:geo.size.width,height:geo.size.height)
@@ -1152,7 +1153,7 @@ struct BoardReviewView: View {
                         if let p=(model.current ?? model.lastLandingPoint).flatMap({c.map.transform($0)}) {
                             dot(ctx,.init(x:center.x+p.x*radius,y:center.y+p.y*radius),.pink,5)
                         }
-                        if let p=model.candidate.flatMap({c.map.transform($0)}) {
+                        if !model.live,let p=model.candidate.flatMap({c.map.transform($0)}) {
                             dot(ctx,.init(x:center.x+p.x*radius,y:center.y+p.y*radius),.yellow,7)
                         }
                     }

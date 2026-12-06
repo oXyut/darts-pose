@@ -52,8 +52,13 @@ import ImageIO
                         fixture.replacingOccurrences(of:"target",with:"other")] {
             guard case .failed=JevBox.decode(Data(invalid.utf8)) else { preconditionFailure("Invalid Box was accepted") }
         }
-        let mapped=JevBox.scoreRegion(box:box,crop:CGRect(x:300,y:400,width:200,height:100),width:1000,height:800)!
-        precondition(abs(mapped.rect.midX-0.36)<1e-8 && abs(mapped.rect.midY-0.55)<1e-8)
+        let mapped=JevBox.scoreRegion(box:box.offsetBy(dx:0.06,dy:0),crop:CGRect(x:300,y:400,width:200,height:100),width:1000,height:800)!
+        precondition(abs(mapped.rect.midX-0.372)<1e-8 && abs(mapped.rect.midY-0.55)<1e-8)
+        let singleDigit=JevBox.scoreRegion(box:CGRect(x:0.43,y:0.38,width:0.105,height:0.25),
+            crop:CGRect(x:740,y:840,width:220,height:144),width:1920,height:1080)!
+        precondition(singleDigit.rect.width*1920>=120)
+        precondition(abs(singleDigit.rect.midX*1920-(740+0.4825*220))<1e-7)
+        print("One-digit score detection reserves horizontal room for later digits")
         let req=JevBox.makeRequest([pic,pic],instruction:"Synthetic only",token:"fake_typesafe_test_key_12345")!
         precondition(req.url?.absoluteString=="https://api.typesafe.ai/v1/systemone")
         precondition(req.value(forHTTPHeaderField:"TypeSafe-Danger-Zone-Images")=="true")
