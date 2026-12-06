@@ -9,7 +9,7 @@
 ## Candidate-choice adapter for score regions and uncertain impacts
 
 `tools/review-dart-vision.py` uses the public Jev and OpenAI Decisions choice schemas.
-This is an evaluation adapter, not yet called by the Mac app.
+This is a standalone evaluation adapter. The separate native Mac trial uses OpenAI Decisions, not the Python process.
 
 - Score-box: pass one reviewed, display-only annotated crop and up to four locally
   generated boxes `[left,top,right,bottom]` normalized to that crop. Ask which box
@@ -43,3 +43,22 @@ python3 tools/review-dart-vision.py --provider openai --mode score-box \
 python3 tools/review-dart-vision.py --provider jev --mode impact \
   --candidates tips.json before.png after-annotated.png
 ```
+
+### Native Mac trial
+
+- No key means no remote buttons and no requests. Opt in with a project credential
+  passed privately as the app process environment variable
+  `POSETRACK_DECISIONS_API_KEY`. Do not enter it into chat, a command argument,
+  project files, or Git. No need to set up both providers.
+- Before recording, the score-box helper compares alternate trims entirely inside
+  the user's rough selection. It accepts a box only after three recent local
+  reads agree. It does not replace DARTSLIVE scoring.
+- After a local hold with candidate geometry, the impact helper can compare
+  before/after stills and choose an existing point. Pixels outside the playing
+  surface are masked. Reviewers should not invoke it if a hand or other person
+  is visible inside the surface. With no viable local candidate, it stays on hold.
+- The native trial sends only after clicking the relevant AI button, with at most
+  one review of the same impact, no automatic retry, and a guard of 100 attempts
+  per app launch. The existing local mode is independent.
+- Authenticating, observing live provider quality and latency, and adapting to
+  movement of the board are separate from the software-only tests.

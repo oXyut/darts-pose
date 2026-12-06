@@ -66,7 +66,71 @@ import UniformTypeIdentifiers
     private var impactComputing=false
     private let impactWorker=DispatchQueue(label:"board.impact.detect",qos:.utility)
 
+    @Published private(set) var visionBusy=false
+    @Published private(set) var visionHint:String?
+    @Published private(set) var hasVisionImpact=false
+    private var visionImpact:(before:ImpactSlice,after:ImpactSlice,config:LiveImpactConfig,points:[BoardPoint])?
+    private static var visionRequests=0
+    var hasVisionKey:Bool { DartVisionReview.configured }
+
+    private func beginVision() -> Bool {
+        guard hasVisionKey,!visionBusy,Self.visionRequests<100 else { return false }
+        Self.visionRequests+=1;visionBusy=true;visionHint="AIが候補を比較中…"
+        return true
+    }
+
+    func refineScoreWithVision() {
+        guard live,let region=scoreRegion,let frame,
+              let sheet=DartVisionReview.scoreContactSheet(DartVisionReview.scoreVariants(region).compactMap {
+                  $0.crop(frame.image)
+              }),beginVision() else { return }
+        let regions=DartVisionReview.scoreVariants(region).filter { $0.crop(frame.image) != nil }
+        let ticket=scoreGeneration
+        let options=regions.indices.map { DartVisionReview.Choice(id:"crop_"+String($0),
+            description:"Image row labelled "+String(UnicodeScalar(65+$0)!)) }
+        let recent=Array(recentFrames.suffix(5)),ocr=scoreOCR
+        Task {
+            let choice=await DartVisionReview.choose(options,images:[sheet],instructions:
+                "Rows are alternate crops of the same cumulative score. Choose all digits with margins and no other UI. Do not infer the score; choose none if the digits are not clear.")
+            var confirmed:ScoreRegion?
+            if let index=options.firstIndex(where:{$0.id==choice}) {
+                let proposal=regions[index]
+                let totals=await Task.detached(priority:.utility) {
+                    recent.compactMap { proposal.crop($0.image).flatMap { ocr.read($0) } }
+                }.value
+                if totals.count>=3,Set(totals).count==1 { confirmed=proposal }
+            }
+            visionBusy=false
+            guard ticket==scoreGeneration,live else { visionHint=nil;return }
+            if let confirmed { setScoreRegion(confirmed);visionHint="AIの得点枠候補をローカル読取で確認しました。"
+            } else { visionHint="AIの枠候補を得点読取で確認できなかったため、元の枠を維持。" }
+        }
+    }
+
+    func reviewImpactWithVision() {
+        guard let evidence=visionImpact,let before=DartVisionReview.boardImage(evidence.before,cfg:evidence.config),
+              let after=DartVisionReview.boardImage(evidence.after,cfg:evidence.config,points:evidence.points),
+              beginVision() else { return }
+        let ticket=impactJob
+        visionImpact=nil;hasVisionImpact=false  // At most once for the same event.
+        let options=evidence.points.indices.map { DartVisionReview.Choice(id:"tip_"+String($0),
+            description:"Board point labelled "+String(UnicodeScalar(65+$0)!)) }
+        Task {
+            let choice=await DartVisionReview.choose(options,images:[before,after],instructions:
+                "Find the NEW dart board contact point in the after image. Choose only a supplied marker on the visible point. Ignore the flight, shaft, previous darts and shadows. Choose none if uncertain.")
+            visionBusy=false
+            guard ticket==impactJob,live else { visionHint=nil;return }
+            visionHint=nil
+            if let index=options.firstIndex(where:{$0.id==choice}),
+               let landing=try? calibration?.measure(evidence.points[index]) {
+                impactPreviewPoint=evidence.points[index]
+                impactPreviewText=String(format:"AI補助候補：ブルから約 %.0f mm（未確認）",landing.distanceMM)
+            } else { impactPreviewText="AIでも着弾候補を確認できず保留。" }
+        }
+    }
+
     func armImpactPreview() -> LiveImpactConfig? {
+        visionImpact=nil;hasVisionImpact=false;visionHint=nil
         impactPending=nil
         lastStableScoreAt=nil
         impactFrames.removeAll()
@@ -91,6 +155,7 @@ import UniformTypeIdentifiers
         let previousRead=lastStableScoreAt
         lastStableScoreAt=event.observedAt
         guard let previousRead else { return } // Initial total is not a throw.
+        visionImpact=nil;hasVisionImpact=false
         impactPreviewPoint=nil
         impactPending=nil
         impactJob=UUID()
@@ -116,7 +181,8 @@ import UniformTypeIdentifiers
         impactWorker.async { [weak self] in
             // Numeric scores do not participate in tip localization.
             let motion=LiveImpactEstimator.motion(history,scoreAt:at,config:cfg)
-            let point=motion==nil ? nil : LiveImpactEstimator.stableTip(history,clear:clear,scoreAt:at,config:cfg)
+            let evidence=motion.map { _ in LiveImpactEstimator.tipEvidence(history,clear:clear,scoreAt:at,config:cfg) }
+            let point=evidence?.stable
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.impactComputing=false
@@ -124,13 +190,21 @@ import UniformTypeIdentifiers
                 self.impactPreviewPoint=point
                 if let point,let landing=try? self.calibration?.measure(point) {
                     self.impactPreviewText=String(format:"着弾候補：ブルから約 %.0f mm（未確認）",landing.distanceMM)
-                } else { self.impactPreviewText="着弾候補を絞れなかったため保留。" }
+                } else {
+                    self.impactPreviewText="着弾候補を絞れなかったため保留。"
+                    if let motion,let pts=evidence?.candidates,!pts.isEmpty,
+                       let pre=history.last(where:{$0.t<=motion-0.35}),
+                       let post=history.first(where:{$0.t>=motion+0.55}) {
+                        self.visionImpact=(pre,post,cfg,pts);self.hasVisionImpact=true
+                    }
+                }
             }
         }
     }
 
     func setScoreRegion(_ region:ScoreRegion?) {
         scoreRegion=region
+        visionImpact=nil;hasVisionImpact=false
         impactPending=nil; impactJob=UUID()
         impactPreviewPoint=nil; impactPreviewText=nil; lastStableScoreAt=nil
         resetScoreReading()
@@ -165,7 +239,9 @@ import UniformTypeIdentifiers
                     self.scoreImpact(event)
                 }
                 self.scoreMisses=value==nil ? self.scoreMisses+1 : 0
-                if self.scoreMisses>=5 { self.scoreboardText="得点欄を読めません。最後の読取値を表示しています。" }
+                if self.scoreMisses>=5 {
+                    self.scoreboardText=self.scoreboardTotal==nil ? "得点欄を読めません。" : "得点欄を読めません。最後の読取値を表示しています。"
+                }
                 else if self.scoreboardTotal != nil { self.scoreboardText="得点欄の読取。投球への得点割り当ては行いません。" }
             }
         }
@@ -577,6 +653,9 @@ struct BoardReviewView: View {
                         pickingScore.toggle(); firstScoreCorner=nil
                         if pickingScore { zoom=1; pan = .zero }
                     }.disabled(model.frame==nil)
+                    if model.hasVisionKey && !recording && model.scoreRegion != nil {
+                        Button("AIで得点枠を確認") { model.refineScoreWithVision() }.disabled(model.visionBusy || pickingScore).help("選択済みの得点部分だけを OpenAI Decisions に送ります。")
+                    }
                     if let total=model.scoreboardTotal {
                         Text("DARTSLIVE 合計 \(total) 点").bold().monospacedDigit()
                     }
@@ -585,8 +664,14 @@ struct BoardReviewView: View {
                          : model.scoreboardText).font(.caption)
                 }
             }
-            if let candidateText=model.impactPreviewText, recording, !calibrationOnly {
-                Text(candidateText).font(.callout.bold()).foregroundStyle(.purple)
+            if let hint=model.visionHint { Text(hint).font(.caption) }
+            if let candidateText=model.impactPreviewText, !calibrationOnly, recording || model.hasVisionImpact || model.visionBusy {
+                HStack {
+                    Text(candidateText).font(.callout.bold()).foregroundStyle(.purple)
+                    if model.hasVisionKey && model.hasVisionImpact {
+                        Button("AIで着弾候補を確認") { model.reviewImpactWithVision() }.disabled(model.visionBusy).help("盤面だけの投球前後の画像を OpenAI Decisions に送ります。")
+                    }
+                }
             }
             if calibrationOnly {
                 Text("盤面に何も刺さっていない状態で、外周とブルが合うことを見て確認してください。")

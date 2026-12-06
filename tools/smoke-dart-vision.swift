@@ -1,0 +1,22 @@
+import Foundation
+import CoreGraphics
+@main struct Smoke {
+    static func check(_ type:String="choice", _ name:String="candidate", _ choice:String="crop_0", _ confidence:Any=0.96) throws -> String? {
+        let json = try JSONSerialization.data(withJSONObject:["answers":[["type":type,"name":name,"choice":choice,"confidence":confidence]]])
+        return DartVisionReview.approvedChoice(json,ids:["crop_0","crop_1"])
+    }
+    static func main() throws {
+        let a=try check(), b=try check("refusal"), c=try check("choice","other"),
+            d=try check("choice","candidate","none"), e=try check("choice","candidate","bad"),
+            f=try check("choice","candidate","crop_0",0.48), g=try check("choice","candidate","crop_0",true)
+        precondition(a=="crop_0" && [b,c,d,e,f,g].allSatisfy{$0==nil})
+        let base=ScoreRegion(CGRect(x:0.4,y:0.6,width:0.1,height:0.06))!
+        let variants=DartVisionReview.scoreVariants(base)
+        precondition(variants.count==4 && variants.allSatisfy{base.rect.insetBy(dx:-1e-9,dy:-1e-9).contains($0.rect)})
+        let ctx=CGContext(data:nil,width:60,height:25,bitsPerComponent:8,bytesPerRow:240,
+             space:CGColorSpaceCreateDeviceRGB(),bitmapInfo:CGImageAlphaInfo.noneSkipLast.rawValue)!
+        let pic=ctx.makeImage()!
+        precondition(DartVisionReview.scoreContactSheet([pic,pic,pic,pic])?.height==328)
+        print("choice validation, abstention, score rectangles and rendered contact sheet passed; no network")
+    }
+}

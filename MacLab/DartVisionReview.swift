@@ -1,0 +1,133 @@
+import Foundation
+import CoreGraphics
+import CoreText
+import ImageIO
+import UniformTypeIdentifiers
+
+/// Optional second opinion. Never called without an explicitly configured key.
+struct DartVisionReview {
+    struct Choice {
+        let id: String
+        let description: String
+    }
+
+    static var configured: Bool { !key.isEmpty }
+    private static var key: String { ProcessInfo.processInfo.environment["POSETRACK_DECISIONS_API_KEY"] ?? "" }
+
+    private struct Answer: Decodable {
+        let name: String
+        let type: String
+        let choice: String?
+        let confidence: Double?
+    }
+    private struct Reply: Decodable { let answers: [Answer] }
+
+    static func approvedChoice(_ response: Data, ids: [String]) -> String? {
+        guard let answers=try? JSONDecoder().decode(Reply.self,from:response).answers,
+              answers.count==1, let a=answers.first, a.name=="candidate", a.type=="choice",
+              let choice=a.choice, ids.contains(choice), let confidence=a.confidence,
+              confidence.isFinite, (0.85...1).contains(confidence) else { return nil }
+        return choice
+    }
+
+    private final class FixedEndpoint: NSObject, URLSessionTaskDelegate, Sendable {
+        func urlSession(_ session:URLSession,task:URLSessionTask,
+                        willPerformHTTPRedirection response:HTTPURLResponse,
+                        newRequest request:URLRequest,completionHandler:@escaping @Sendable (URLRequest?) -> Void) {
+            completionHandler(nil)
+        }
+    }
+
+    static func choose(_ choices:[Choice], images:[CGImage], instructions:String) async -> String? {
+        let token=key
+        guard !token.isEmpty, (1...4).contains(choices.count), Set(choices.map(\.id)).count==choices.count,
+              (1...3).contains(images.count) else { return nil }
+        var content:[[String:String]]=[["type":"input_text","text":instructions]]
+        for image in images {
+            guard let url=dataURL(image) else { return nil }
+            content.append(["type":"input_image","image_url":url])
+        }
+        let options=choices.map { ["value":$0.id,"description":$0.description] } +
+            [["value":"none","description":"Unclear, ambiguous, or none of the supplied candidates."]]
+        let body:[String:Any]=["model":"gpt-6-luna","input":[["role":"user","content":content]],
+                              "questions":[["name":"candidate","type":"choice","instructions":instructions,"choices":options]]]
+        guard let data=try? JSONSerialization.data(withJSONObject:body),data.count<=3_000_000 else { return nil }
+        var req=URLRequest(url:URL(string:"https://api.openai.com/v1/decisions")!)
+        req.httpMethod="POST";req.httpBody=data
+        req.setValue("Bearer "+token,forHTTPHeaderField:"Authorization")
+        req.setValue("application/json",forHTTPHeaderField:"Content-Type")
+        let config=URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest=6;config.timeoutIntervalForResource=8
+        let session=URLSession(configuration:config,delegate:FixedEndpoint(),delegateQueue:nil)
+        defer { session.finishTasksAndInvalidate() }
+        guard let (bytes,response)=try? await session.data(for:req),
+              (response as? HTTPURLResponse)?.statusCode==200,bytes.count<=256_000 else { return nil }
+        return approvedChoice(bytes,ids:choices.map(\.id))
+    }
+
+    private static func dataURL(_ img:CGImage)->String? {
+        guard (1...900).contains(img.width),(1...900).contains(img.height) else { return nil }
+        let bytes=NSMutableData()
+        guard let target=CGImageDestinationCreateWithData(bytes,UTType.png.identifier as CFString,1,nil) else { return nil }
+        CGImageDestinationAddImage(target,img,nil)
+        guard CGImageDestinationFinalize(target),bytes.length<=1_200_000 else { return nil }
+        return "data:image/png;base64,"+bytes.base64EncodedString()
+    }
+
+    /// Resize only inside the already-approved score crop; no new outside pixels can enter.
+    static func scoreVariants(_ base: ScoreRegion) -> [ScoreRegion] {
+        let r=base.rect
+        return [base] + [CGRect(x:0,y:0.10,width:1,height:0.90),
+                CGRect(x:0,y:0,width:1,height:0.90),
+                CGRect(x:0.05,y:0.08,width:0.90,height:0.84)].compactMap { x in
+            ScoreRegion(CGRect(x:r.minX+x.minX*r.width,y:r.minY+x.minY*r.height,
+                width:x.width*r.width,height:x.height*r.height).intersection(r))
+        }
+    }
+
+    static func scoreContactSheet(_ images:[CGImage])->CGImage? {
+        guard (1...4).contains(images.count),
+              let ctx=context(w:360,h:images.count*82) else { return nil }
+        ctx.interpolationQuality = .high
+        for (i,img) in images.enumerated() {
+            let bottom=(images.count-i-1)*82
+            label(String(UnicodeScalar(65+i)!),ctx:ctx,x:9,y:bottom+29)
+            let scale=min(298.0/Double(img.width),70.0/Double(img.height))
+            let w=Double(img.width)*scale,h=Double(img.height)*scale
+            ctx.draw(img,in:CGRect(x:48,y:Double(bottom)+(82-h)/2,width:w,height:h))
+        }
+        return ctx.makeImage()
+    }
+
+    /// The crop from BoardFeed can contain room pixels: blank everything outside the board mask.
+    static func boardImage(_ sample:ImpactSlice, cfg:LiveImpactConfig, points:[BoardPoint]=[])->CGImage? {
+        guard cfg.board.count==cfg.w*cfg.h,sample.pixels.count==cfg.board.count*4,
+              let ctx=context(w:cfg.w,h:cfg.h),let dst=ctx.data?.assumingMemoryBound(to:UInt8.self) else { return nil }
+        for i in cfg.board.indices where cfg.board[i] {
+            for c in 0..<3 { dst[4*i+c]=sample.pixels[4*i+c] }
+        }
+        for (i,p) in points.enumerated() {
+            let x=(p.x*Double(cfg.width)-cfg.crop.minX)*Double(cfg.w)/cfg.crop.width
+            let y=Double(cfg.h)-(p.y*Double(cfg.height)-cfg.crop.minY)*Double(cfg.h)/cfg.crop.height
+            ctx.setStrokeColor(red:1,green:0.36,blue:0.06,alpha:1);ctx.setLineWidth(1.6)
+            ctx.strokeEllipse(in:CGRect(x:x-4,y:y-4,width:8,height:8))
+            label(String(UnicodeScalar(65+i)!),ctx:ctx,x:Int(x)+5,y:Int(y)+5)
+        }
+        return ctx.makeImage()
+    }
+
+    private static func context(w:Int,h:Int)->CGContext? {
+        guard let c=CGContext(data:nil,width:w,height:h,bitsPerComponent:8,bytesPerRow:4*w,
+                    space:CGColorSpaceCreateDeviceRGB(),bitmapInfo:CGImageAlphaInfo.noneSkipLast.rawValue) else { return nil }
+        c.setFillColor(red:0,green:0,blue:0,alpha:1);c.fill(CGRect(x:0,y:0,width:w,height:h));return c
+    }
+
+    private static func label(_ value:String,ctx:CGContext,x:Int,y:Int) {
+        let font=CTFontCreateWithName("Helvetica-Bold" as CFString,14,nil)
+        let s=NSAttributedString(string:value,attributes:[
+            .init(kCTFontAttributeName as String):font,
+            .init(kCTForegroundColorAttributeName as String):CGColor(gray:1,alpha:1)])
+        ctx.textMatrix = .identity;ctx.textPosition=CGPoint(x:x,y:y)
+        CTLineDraw(CTLineCreateWithAttributedString(s),ctx)
+    }
+}

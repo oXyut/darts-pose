@@ -123,6 +123,11 @@ enum LiveImpactEstimator {
         return .init(t:a.t,pixels:a.pixels.indices.map { i in median5(a.pixels[i],b.pixels[i],c.pixels[i],d.pixels[i],e.pixels[i]) },gray:[])
     }
     static func stableTip(_ input:[ImpactSlice],clear:ImpactSlice,scoreAt:Double,config:LiveImpactConfig)->BoardPoint? {
+        tipEvidence(input,clear:clear,scoreAt:scoreAt,config:config).stable
+    }
+
+    static func tipEvidence(_ input:[ImpactSlice],clear:ImpactSlice,scoreAt:Double,config:LiveImpactConfig)
+        -> (stable:BoardPoint?, candidates:[BoardPoint]) {
         func five(_ start:Double)->[ImpactSlice]? {
             var selected=[ImpactSlice]()
             for j in 0..<5 {
@@ -138,10 +143,16 @@ enum LiveImpactEstimator {
             if let pre=five(scoreAt-lead),let post=five(scoreAt+lag),
                let xy=tip(pre,post,clear,config:config) { points.append(xy) }
         }
+        var distinct=[(Int,Int)]()
+        for p in points where !distinct.contains(where: { hypot(Double($0.0-p.0),Double($0.1-p.1))<4 }) {
+            distinct.append(p)
+        }
+        let candidates=distinct.map { config.point($0.0,$0.1) }
         guard points.count>=2, points.allSatisfy({ a in
             points.allSatisfy { b in hypot(Double(a.0-b.0),Double(a.1-b.1))<=10 }
-        }) else { return nil }
-        return config.point(Int(median(points.map{Double($0.0)}).rounded()),Int(median(points.map{Double($0.1)}).rounded()))
+        }) else { return (nil,candidates) }
+        return (config.point(Int(median(points.map{Double($0.0)}).rounded()),
+                            Int(median(points.map{Double($0.1)}).rounded())),candidates)
     }
 
     private static func median5(_ a:UInt8,_ b:UInt8,_ c:UInt8,_ d:UInt8,_ e:UInt8)->UInt8 {
