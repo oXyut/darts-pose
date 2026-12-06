@@ -22,10 +22,11 @@ DEADLINE_S = 1.7
 HISTORY = 4*FPS
 
 
-def explain(times, candidates):
+def explain(times, candidates, available=None):
     links = [{k for k in candidates if abs(k-t)<=WINDOW_S} for t in times]
     return [next(iter(link)) if len(link)==1 and
-            sum(bool(link & other) for other in links)==1 else None for link in links]
+            sum(bool(link & other) for other in links)==1 and
+            (available is None or link <= available[i]) else None for i,link in enumerate(links)]
 
 
 def replay(folder, times):
@@ -64,14 +65,14 @@ def replay(folder, times):
             base=index-len(history)+1
             seen.update((base+k)/FPS for k in board.detect(np.stack(history),valid))
             while next_event<len(times) and index>=math.floor((times[next_event]+DEADLINE_S)*FPS):
-                completed.append((times[next_event],index/FPS))
+                completed.append((times[next_event],index/FPS,frozenset(seen)))
                 next_event+=1
         if proc.wait(timeout=5)!=0:
             raise RuntimeError("video decoding failed")
     # A shared cue is ambiguous rather than assigned to the earliest scoreboard update.
-    matches=explain(times,seen)
+    matches=explain(times,seen,[row[2] for row in completed]+[set()]*(len(times)-len(completed)))
     return [{"score_time_s":t,"motion_time_s":k,"analysis_through_s":deadline}
-            for (t,deadline),k in zip(completed,matches)]
+            for (t,deadline,_),k in zip(completed,matches)]
 
 
 if __name__=="__main__":
@@ -84,6 +85,7 @@ if __name__=="__main__":
         assert explain([1.1,1.5],[1.0])==[None,None]
         assert explain([1.1,3],[1.0,1.2,3.2])==[None,3.2]
         assert explain([1.1],[1.2])==[1.2]
+        assert explain([1.1],[1.2],[set()])==[None]
         print("ambiguous shared cues and unique matches passed")
     elif not arg.session or not arg.times or any(not math.isfinite(t) or t<0 for t in arg.times) or sorted(set(arg.times))!=arg.times:
         p.error("provide a session and distinct increasing times in seconds")
