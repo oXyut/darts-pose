@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import Combine
 import ImageIO
 import UniformTypeIdentifiers
@@ -14,6 +15,10 @@ final class PhoneLab: ObservableObject {
     private var previewInFlight = false
     private var previewEpoch = 0
     private var lastPreview = 0.0
+    private var connectionEpoch = UUID()
+    private var activeRun: UUID?
+    private var lastTransfer: UUID?
+    private var role: String { UIDevice.current.userInterfaceIdiom == .pad ? "ipad" : "iphone" }
     weak var pipeline: Pipeline? {
         didSet { subscription = pipeline?.$preview.sink { [weak self] frame in
             if let frame { self?.sendFrame(frame.image) }
@@ -57,7 +62,8 @@ final class PhoneLab: ObservableObject {
 
     init() {
         peer.onReady = { [weak self] ok in
-            if !ok { self?.setPreview(false) }
+            self?.connectionEpoch = UUID()
+            if !ok { self?.handleDisconnection() }
             self?.connected = ok
             self?.status = ok ? "接続済み · カメラ準備状態を照会できます" : "切断 · 録画済みデータは端末に残ります"
         }
@@ -72,33 +78,55 @@ final class PhoneLab: ObservableObject {
         connected = false; status = "Macを検索中"
         peer.join(code: cleaned); code = ""
     }
+    private func handleDisconnection() {
+        if let id = activeRun, pipeline?.recording == false { pipeline?.labStop(id:id) }
+        setPreview(false)
+    }
     func disconnect() {
-        setPreview(false); peer.reset(); connected = false; status = "切断 · 録画済みデータは端末に残ります"
+        connectionEpoch = UUID(); handleDisconnection(); peer.reset(); connected = false; status = "切断 · 録画済みデータは端末に残ります"
     }
     private func receive(_ m: LabMessage) {
-        guard connected, let pipeline, let id = m.id else { return }
+        guard connected else { return }
+        if m.kind == "identify" { peer.send(.init(kind:"identity",code:role)); return }
+        guard let pipeline, let id = m.id else { return }
         switch m.kind {
         case "ping":
             let receipt = LabClock.now
             guard let t0 = m.a else { return }
             peer.send(.init(kind: "pong", id: id, a: t0, b: receipt, c: LabClock.now))
-        case "start":
-            guard let due = m.a else { return }
-            pipeline.labStart(id: id, due: due, accepted: { [weak self] ok in
-                self?.status = ok ? "Macから録画を予約しました" : "録画を予約できません。カメラの準備状態を確認してください。"
-                self?.peer.send(.init(kind: ok ? "armed" : "rejected", id: id))
+        case "start", "start-prepare":
+            guard let due = m.a, activeRun == nil else { peer.send(.init(kind:"rejected",id:id)); return }
+            let epoch = connectionEpoch
+            activeRun = id
+            pipeline.labStart(id: id, due: due, requiresCommit: m.kind == "start-prepare", accepted: { [weak self] ok in
+                guard let self else { return }
+                if !ok { self.activeRun = nil }
+                guard self.connectionEpoch == epoch else { if ok { pipeline.labStop(id:id) }; return }
+                self.status = ok ? "Macから録画を予約しました" : "録画を予約できません。カメラの準備状態を確認してください。"
+                self.peer.send(.init(kind: ok ? "armed" : "rejected", id: id))
             }, completed: { [weak self] folder in
                 guard let self else { return }
+                self.activeRun = nil
+                guard self.connectionEpoch == epoch else { return }
                 guard let folder else { self.status = "録画は保存できませんでした"; self.peer.send(.init(kind:"failed",id:id)); return }
                 guard self.connected else { self.status = "端末に保存済み · Mac未転送"; return }
                 self.status = "端末に保存済み · Macに転送中"
+                self.lastTransfer = id
                 for file in ["landmarks.ndjson" , "run.json", "video.mov"] {
                     self.peer.share(folder.appendingPathComponent(file), name: id.uuidString + "-" + file)
                 }
             })
+        case "start-commit":
+            let epoch = connectionEpoch
+            pipeline.labCommit(id:id) { [weak self] ok in
+                guard let self, self.connectionEpoch == epoch, self.activeRun == id else { return }
+                self.peer.send(.init(kind:ok ? "committed" : "rejected",id:id))
+            }
         case "stop":
             pipeline.labStop(id: id)
         case "received":
+            guard id == lastTransfer else { return }
+            lastTransfer = nil
             status = "Macで3ファイルの受信を確認"
         default: break
         }
@@ -114,8 +142,12 @@ struct PhoneLabView: View {
             Form {
                 Section("近距離テスト") {
                     Text("同じWi-FiのMacに、録画の開始・停止を許可します。撮影を明示的に開始済みの場合だけ動作し、この接続で撮影した記録だけMacに送ります。")
-                    if pipeline.ready { Text("iPhoneカメラ準備済み") }
+                    if pipeline.ready { Text("この端末のカメラ準備済み") }
                     else { Button("カメラを開始") { pipeline.start() } }
+                    if let supported = pipeline.multitaskingCamera {
+                        Text(supported ? "iPadのマルチタスク撮影：対応。採点アプリとの実動作は要確認。" : "iPadのマルチタスク撮影：非対応。この端末はカメラ画面を前面に。")
+                            .font(.footnote)
+                    }
                     TextField("Macの12文字コード", text: $lab.code).textInputAutocapitalization(.characters).autocorrectionDisabled()
                     Button("このMacに接続") { lab.connect() }.disabled(!pipeline.ready || pipeline.recording || lab.connected)
                     Toggle("確認用映像をMacに共有",isOn:Binding(get:{ lab.previewSharing },set:{ lab.setPreview($0) }))

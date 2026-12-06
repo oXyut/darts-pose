@@ -10,12 +10,32 @@ final class MacRecorder: NSObject, AVCaptureFileOutputRecordingDelegate {
     private let output = AVCaptureMovieFileOutput()
     var onReady: ((Bool) -> Void)?
     var onFinish: ((Bool) -> Void)?
+    var onFileFinish: ((URL, Bool) -> Void)?
 
-    func prepare() {
+    static func availableDevices() -> [AVCaptureDevice] {
+        AVCaptureDevice.DiscoverySession(deviceTypes: [.builtInWideAngleCamera, .external, .continuityCamera], mediaType: .video, position: .unspecified).devices
+    }
+
+    func prepare(deviceID: String? = nil) {
         AVCaptureDevice.requestAccess(for: .video) { ok in
             self.queue.async {
                 guard ok else { self.ready(false); return }
-                if self.camera.inputs.isEmpty {
+                if let deviceID {
+                    guard let device = Self.availableDevices().first(where: { $0.uniqueID == deviceID }),
+                          let input = try? AVCaptureDeviceInput(device: device) else { self.ready(false); return }
+                    if self.camera.isRunning { self.camera.stopRunning() }
+                    self.camera.beginConfiguration()
+                    for old in self.camera.inputs { self.camera.removeInput(old) }
+                    guard self.camera.canAddInput(input) else { self.camera.commitConfiguration(); self.ready(false); return }
+                    self.camera.addInput(input)
+                    if self.camera.canSetSessionPreset(.hd1920x1080) { self.camera.sessionPreset = .hd1920x1080 }
+                    else if self.camera.canSetSessionPreset(.high) { self.camera.sessionPreset = .high }
+                    if self.camera.outputs.isEmpty {
+                        guard self.camera.canAddOutput(self.output) else { self.camera.commitConfiguration(); self.ready(false); return }
+                        self.camera.addOutput(self.output)
+                    }
+                    self.camera.commitConfiguration()
+                } else if self.camera.inputs.isEmpty {
                     guard let device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .unspecified)
                             ?? AVCaptureDevice.default(for: .video),
                           let input = try? AVCaptureDeviceInput(device: device),
@@ -32,14 +52,15 @@ final class MacRecorder: NSObject, AVCaptureFileOutputRecordingDelegate {
     }
     func start(at url: URL) {
         queue.async {
-            guard self.camera.isRunning, !self.output.isRecording else { self.finish(false); return }
+            guard self.camera.isRunning, !self.output.isRecording else { self.finish(false, url:url); return }
             self.output.maxRecordedDuration = CMTime(seconds: 30, preferredTimescale: 600)
             self.output.startRecording(to: url, recordingDelegate: self)
         }
     }
+    func releaseCamera() { queue.async { if !self.output.isRecording { self.camera.stopRunning() } } }
     func stop() { queue.async { if self.output.isRecording { self.output.stopRecording() } } }
     private func ready(_ ok: Bool) { DispatchQueue.main.async { self.onReady?(ok) } }
-    private func finish(_ ok: Bool) { DispatchQueue.main.async { self.onFinish?(ok) } }
+    private func finish(_ ok: Bool, url: URL) { DispatchQueue.main.async { self.onFinish?(ok); self.onFileFinish?(url,ok) } }
     @available(macOS 15.2, *)
     func fileOutput(_ output: AVCaptureFileOutput,didStartRecordingTo url: URL,startPTS: CMTime,from connections: [AVCaptureConnection]) {
         let callback = LabClock.now
@@ -53,7 +74,7 @@ final class MacRecorder: NSObject, AVCaptureFileOutputRecordingDelegate {
 
     func fileOutput(_ output: AVCaptureFileOutput, didFinishRecordingTo url: URL, from connections: [AVCaptureConnection], error: Error?) {
         let saved = error == nil || ((error as NSError?)?.userInfo[AVErrorRecordingSuccessfullyFinishedKey] as? Bool == true)
-        finish(saved && FileManager.default.fileExists(atPath:url.path))
+        finish(saved && FileManager.default.fileExists(atPath:url.path),url:url)
     }
 }
 
@@ -287,7 +308,10 @@ struct PoseMacLab: App {
     }
 
     var body: some Scene {
-        WindowGroup("PoseTrack · Mac検証") {
+        WindowGroup("PoseTrack · 3台収録", id:"three-lab") {
+            ThreeLabView().frame(minWidth:860,minHeight:500)
+        }
+        WindowGroup("PoseTrack · 2台収録（従来）", id:"two-lab") {
             VStack(alignment:.leading,spacing:14) {
                 Text("Mac × iPhone 収録ラボ").font(.largeTitle.bold())
                 Text("同一ネットワークで接続。カメラ映像は録画中に配信しません。").foregroundStyle(.secondary)

@@ -94,7 +94,7 @@ final class LabPeer: NSObject, MCSessionDelegate, MCNearbyServiceAdvertiserDeleg
     func share(_ url: URL, name: String) {
         guard let peer else { return }
         link.sendResource(at: url, withName: name, toPeer: peer) { [weak self] error in
-            if error != nil { DispatchQueue.main.async { self?.onError?("ファイル転送失敗。元データはiPhoneに保存されています。") } }
+            if error != nil { DispatchQueue.main.async { self?.onError?("ファイル転送失敗。元データは撮影端末に保存されています。") } }
         }
     }
     func advertiser(_ advertiser: MCNearbyServiceAdvertiser, didReceiveInvitationFromPeer p: MCPeerID,

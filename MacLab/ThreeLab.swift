@@ -1,0 +1,320 @@
+import AVFoundation
+import AppKit
+import ImageIO
+import SwiftUI
+import UniformTypeIdentifiers
+
+final class ThreeControl: ObservableObject {
+    @Published private(set) var codes: [LabSlot: String] = [:]
+    @Published private(set) var connected = Set<LabSlot>()
+    @Published private(set) var clocks: [LabSlot: Estimate] = [:]
+    @Published private(set) var images: [LabSlot: CGImage] = [:]
+    @Published private(set) var state: ThreeRun?
+    @Published private(set) var directory: URL?
+    @Published private(set) var cameraReady = false
+    @Published private(set) var cameraBusy = false
+    @Published private(set) var status = "盤面カメラと2台の端末を準備してください"
+    @Published private(set) var received = Set<String>()
+    private(set) var devices = [AVCaptureDevice]()
+    let recorder = MacRecorder()
+    private let peers = Dictionary(uniqueKeysWithValues: LabSlot.allCases.map { ($0, LabPeer()) })
+    private var pings: [LabSlot: [UUID: Double]] = [:]
+    private var preview = Set<LabSlot>()
+    private var imageGeneration: [LabSlot: UUID] = [:]
+    private var offered = Set<LabSlot>()
+    private var syncGeneration: [LabSlot: UUID] = [:]
+    private var selectedCameraID = ""
+    private var recording = false
+    private var stopping = false
+    private var awaitingMac: URL?
+    private var sequence = UUID()
+
+    struct Estimate: Encodable {
+        let remote_minus_mac_s: Double
+        let best_rtt_s: Double
+        let probe_host_s: Double
+    }
+    struct Manifest: Encodable {
+        let schema_version = 1
+        let session_id: UUID
+        let mac_requested_start_host_s: Double
+        let clocks: [String: Estimate]
+        let board_camera: String
+    }
+
+    var canStart: Bool { state == nil && cameraReady && awaitingMac == nil && clocks.count == 2 && connected.count == 2 }
+    var canStop: Bool { state != nil && !stopping }
+
+    init() {
+        refreshDevices()
+        for (slot, peer) in peers {
+            peer.onReady = { [weak self, weak peer] ready in
+                guard let self else { return }
+                self.connected.remove(slot); self.clocks.removeValue(forKey: slot)
+                self.pings.removeValue(forKey: slot); self.preview.remove(slot); self.images.removeValue(forKey: slot)
+                if ready {
+                    peer?.send(.init(kind: "identify"))
+                } else {
+                    self.codes.removeValue(forKey: slot)
+                    if self.state != nil { self.stop() }
+                    self.status = slot.title + "との接続が切れました。端末の保存は独立しています。"
+                }
+            }
+            peer.onMessage = { [weak self] in self?.message($0, from: slot) }
+            peer.onPreview = { [weak self] in self?.picture($0, from: slot) }
+            peer.onFile = { [weak self] in self?.file($0, at: $1, from: slot) }
+            peer.onError = { [weak self] in self?.status = slot.title + "： " + $0 }
+        }
+        recorder.onReady = { [weak self] ready in
+            self?.cameraBusy = false; self?.cameraReady = ready
+            if !ready { self?.status = "選択したカメラを開始できません。接続・権限を確認してください。" }
+        }
+        recorder.onFileFinish = { [weak self] url, ok in
+            guard let self, self.awaitingMac == url else { return }
+            self.awaitingMac = nil
+            guard self.state != nil else { return }
+            self.state?.macSaved = ok
+            if ok { self.completeIfReady() }
+            else { self.stop(); self.status = "Mac保存に失敗。モバイルの保存済みデータは残ります。" }
+        }
+    }
+
+    func refreshDevices() { devices = MacRecorder.availableDevices() }
+    func prepareCamera(_ id: String) {
+        guard state == nil, !cameraBusy, awaitingMac == nil, !id.isEmpty else { return }
+        selectedCameraID = id; cameraReady = false; cameraBusy = true
+        recorder.prepare(deviceID: id)
+    }
+
+    func pair(_ slot: LabSlot) {
+        guard state == nil, let peer = peers[slot] else { return }
+        connected.remove(slot); clocks.removeValue(forKey: slot); pings.removeValue(forKey: slot)
+        preview.remove(slot); images.removeValue(forKey: slot)
+        var code: String
+        repeat { code = (0..<6).map { _ in String(format: "%02X", UInt8.random(in: 0...255)) }.joined() }
+        while codes.values.contains(code)
+        codes[slot] = code
+        peer.host(code: code)
+    }
+
+    func sync() { for slot in connected { sync(slot) } }
+    private func sync(_ slot: LabSlot) {
+        guard state == nil, connected.contains(slot) else { return }
+        clocks.removeValue(forKey: slot)
+        let ids = (0..<5).map { _ in UUID() }
+        let generation = UUID()
+        syncGeneration[slot] = generation
+        pings[slot] = [:]
+        for (index,id) in ids.enumerated() {
+            DispatchQueue.main.asyncAfter(deadline: .now() + Double(index)*0.11) {
+                guard self.connected.contains(slot), self.syncGeneration[slot] == generation else { return }
+                let now = LabClock.now
+                self.pings[slot]?[id] = now
+                self.peers[slot]?.send(.init(kind:"ping",id:id,a:now))
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline:.now()+1.5) {
+            guard self.syncGeneration[slot] == generation else { return }
+            self.syncGeneration.removeValue(forKey:slot)
+            self.pings.removeValue(forKey:slot)
+        }
+    }
+
+    private func message(_ m: LabMessage, from slot: LabSlot) {
+        if m.kind == "identity" {
+            guard !connected.contains(slot), codes[slot] != nil else { return }
+            codes.removeValue(forKey: slot)
+            guard m.code == slot.rawValue else {
+                peers[slot]?.reset()
+                status = slot.title + "と異なる端末です。新しい接続コードでやり直してください。"
+                return
+            }
+            connected.insert(slot); sync(slot); return
+        }
+        guard connected.contains(slot) else { return }
+        if m.kind == "preview-on" { preview.insert(slot); return }
+        if m.kind == "preview-off" { preview.remove(slot); images.removeValue(forKey:slot); return }
+        guard let id = m.id else { return }
+        if m.kind == "pong", let t0 = pings[slot]?.removeValue(forKey:id), let b = m.b, let c = m.c,
+           state == nil {
+            let now = LabClock.now
+            if let e = LabClock.estimate(t0,b,c,now), e.rtt < (clocks[slot]?.best_rtt_s ?? .infinity) {
+                clocks[slot] = .init(remote_minus_mac_s:e.offset,best_rtt_s:e.rtt,probe_host_s:(t0+now)/2)
+            }
+            return
+        }
+        guard state?.id == id else { return }
+        if m.kind == "armed", offered.contains(slot) { state?.arm(slot, id:id) }
+        if m.kind == "committed" { state?.confirm(slot, id:id) }
+        if m.kind == "rejected" || m.kind == "failed" {
+            if !recording { abort("準備できない端末があるため開始しませんでした") }
+            else { stop(); status = slot.title + "が収録を完了できませんでした。保存できたファイルは残します。" }
+        }
+    }
+
+    func begin(cameraID: String) {
+        guard canStart, cameraID == selectedCameraID else {
+            status = "選び直した盤面カメラを準備してください"; return
+        }
+        let id = UUID(), due = LabClock.now + 4.3
+        let folder = URL.documentsDirectory.appendingPathComponent("PoseTrack-Lab-3").appendingPathComponent(id.uuidString)
+        let manifest = Manifest(session_id:id,mac_requested_start_host_s:due,
+            clocks: Dictionary(uniqueKeysWithValues:clocks.map { ($0.key.rawValue,$0.value) }),
+            board_camera: devices.first(where: { $0.uniqueID == cameraID })?.localizedName ?? "selected")
+        do {
+            try FileManager.default.createDirectory(at:folder,withIntermediateDirectories:true,attributes:[.posixPermissions:0o700])
+            let encoder = JSONEncoder(); encoder.outputFormatting = [.prettyPrinted,.sortedKeys]
+            try encoder.encode(manifest).write(to:folder.appendingPathComponent("three-sync-request.json"),options:.atomic)
+        } catch { status = "収録フォルダを作成できませんでした"; return }
+        state = .init(id:id,due:due); directory = folder; images = [:]; received = []; offered = []
+        sequence = id; stopping = false; recording = false
+        for slot in LabSlot.allCases {
+            guard let clock = clocks[slot],
+                  peers[slot]?.send(.init(kind:"start-prepare",id:id,a:due+clock.remote_minus_mac_s)) == true
+            else { abort("準備指示を送れなかったため中止"); return }
+            offered.insert(slot)
+        }
+        status = "iPhoneとiPadの収録準備を待っています"
+        DispatchQueue.main.asyncAfter(deadline:.now()+max(0,due-LabClock.now-0.8)) {
+            guard self.state?.id == id, !self.stopping else { return }
+            guard self.state?.commit(now:LabClock.now,connected:self.connected) == true else {
+                self.abort("両端末の準備が揃わなかったため収録しませんでした"); return
+            }
+            for slot in LabSlot.allCases {
+                guard self.peers[slot]?.send(.init(kind:"start-commit",id:id)) == true else {
+                    self.abort("開始指示を送れなかったため中止。保存済みの端末データは残ります。"); return
+                }
+            }
+            self.status = "開始指示を送りました。両端末の受領確認を待っています"
+        }
+        DispatchQueue.main.asyncAfter(deadline:.now()+max(0,due-LabClock.now)) {
+            guard self.state?.id == id, !self.stopping else { return }
+            guard self.state?.fullyConfirmed == true else { self.abort("開始確認が揃わずMacは録画しませんでした。端末の履歴は独立しています。"); return }
+            self.recording = true
+            let movie = folder.appendingPathComponent("mac.mov")
+            self.awaitingMac = movie
+            self.recorder.start(at:movie)
+            self.status = "3台を収録中 · 最長30秒"
+        }
+        DispatchQueue.main.asyncAfter(deadline:.now()+96) {
+            guard self.sequence == id, self.state?.id == id else { return }
+            self.stop(); self.state = nil
+            self.status = "回収時間切れ。受信済みファイルと、各端末上の元データを確認してください。"
+        }
+    }
+
+    func stop() {
+        guard let id = state?.id, !stopping else { return }
+        if !recording { abort("開始前に中止しました"); return }
+        stopping = true
+        recorder.stop()
+        for slot in offered { peers[slot]?.send(.init(kind:"stop",id:id)) }
+        status = "保存と転送を待っています"
+    }
+
+    private func abort(_ reason: String) {
+        guard let id = state?.id else { return }
+        for slot in offered { peers[slot]?.send(.init(kind:"stop",id:id)) }
+        state = nil; stopping = false; recording = false; status = reason
+    }
+
+    private func file(_ name: String, at source: URL, from slot: LabSlot) {
+        guard let job = state, let folder = directory, connected.contains(slot),
+              let file = job.destination(for:name,from:slot),
+              let bytes = try? source.resourceValues(forKeys:[.fileSizeKey]).fileSize,
+              bytes > 0, bytes <= (file.hasSuffix(".mov") ? 512_000_000 : 12_000_000)
+        else { return }
+        do {
+            try FileManager.default.copyItem(at:source,to:folder.appendingPathComponent(file))
+            state?.saved(file,from:slot); received.insert(file)
+            if slot.files.isSubset(of:received) { peers[slot]?.send(.init(kind:"received",id:job.id)) }
+            completeIfReady()
+        } catch { status = slot.title + "のファイルをMacに保存できませんでした" }
+    }
+
+    private func completeIfReady() {
+        guard state?.complete == true else { return }
+        state = nil; stopping = false; recording = false
+        status = "3台のファイルを保存済み。映像の同期精度は未判定です。"
+    }
+
+    private func picture(_ jpeg: Data, from slot: LabSlot) {
+        guard state == nil, connected.contains(slot), preview.contains(slot),
+              let src = CGImageSourceCreateWithData(jpeg as CFData,nil),
+              CGImageSourceGetType(src) as String? == UTType.jpeg.identifier,
+              let p = CGImageSourceCopyPropertiesAtIndex(src,0,nil) as? [CFString:Any],
+              let w = p[kCGImagePropertyPixelWidth] as? Int, let h = p[kCGImagePropertyPixelHeight] as? Int,
+              (1...256).contains(w), (1...448).contains(h),
+              let image = CGImageSourceCreateImageAtIndex(src,0,nil) else { return }
+        let gen = UUID()
+        images[slot] = image; imageGeneration[slot] = gen
+        DispatchQueue.main.asyncAfter(deadline:.now()+2) {
+            if self.imageGeneration[slot] == gen { self.images.removeValue(forKey:slot) }
+        }
+    }
+}
+
+struct ThreeLabView: View {
+    @StateObject private var lab = ThreeControl()
+    @State private var selected = ""
+
+    var body: some View {
+        VStack(alignment:.leading,spacing:14) {
+            Text("Mac × iPhone × iPad").font(.largeTitle.bold())
+            Text("盤面1台＋フォーム2台。動画・骨格は停止後に回収。").foregroundStyle(.secondary)
+            HStack {
+                Picker("盤面カメラ",selection:$selected) {
+                    Text("選んでください").tag("")
+                    ForEach(lab.devices,id:\.uniqueID) { device in Text(device.localizedName).tag(device.uniqueID) }
+                }
+                .disabled(lab.state != nil || lab.cameraBusy)
+                Button("一覧更新") { lab.refreshDevices() }.disabled(lab.state != nil)
+                Button("選択したカメラを準備") { lab.prepareCamera(selected) }
+                    .disabled(selected.isEmpty || lab.state != nil || lab.cameraBusy)
+            }
+            HStack(spacing:10) {
+                VStack(alignment:.leading) {
+                    Text("Mac / 盤面").bold()
+                    ZStack {
+                        Color.black
+                        if lab.cameraReady { MacCameraView(session:lab.recorder.camera) }
+                        else { Text("カメラ未準備").foregroundStyle(.white) }
+                    }.frame(height:175).clipShape(RoundedRectangle(cornerRadius:8))
+                }.frame(maxWidth:.infinity)
+                ForEach(LabSlot.allCases,id:\.self) { slot in
+                    VStack(alignment:.leading) {
+                        Text(slot.title + " / フォーム").bold()
+                        ZStack {
+                            Color.black
+                            if let image = lab.images[slot] {
+                                Image(decorative:image,scale:1,orientation:.up).resizable().scaledToFit()
+                            } else {
+                                Text(lab.state != nil ? "収録中は共有停止" : "構図プレビューなし").foregroundStyle(.white)
+                            }
+                        }.frame(height:175).clipShape(RoundedRectangle(cornerRadius:8))
+                        HStack {
+                            Button("接続コード") { lab.pair(slot) }.disabled(lab.state != nil)
+                            if let code = lab.codes[slot] { Text(code).monospaced().textSelection(.enabled) }
+                            else if let clock = lab.clocks[slot] {
+                                Text(String(format:"RTT %.1f ms",clock.best_rtt_s*1000)).monospacedDigit()
+                            } else if lab.connected.contains(slot) { Text("時計差を計測中") }
+                        }
+                    }.frame(maxWidth:.infinity)
+                }
+            }
+            HStack {
+                Button("3台の録画を開始") { lab.begin(cameraID:selected) }
+                    .buttonStyle(.borderedProminent).disabled(!lab.canStart)
+                Button("停止して回収") { lab.stop() }.disabled(!lab.canStop)
+                Button("時計差を再計測") { lab.sync() }.disabled(lab.state != nil || lab.connected.isEmpty)
+                if let directory = lab.directory {
+                    Button("収録フォルダ") { NSWorkspace.shared.open(directory) }
+                    Text("\(lab.received.count) / 6")
+                }
+            }
+            Text(lab.status)
+            Text("iPadの完全バックグラウンド撮影・3台のライブ解析は未対応。").font(.footnote).foregroundStyle(.secondary)
+            Spacer()
+        }.padding(24)
+    }
+}

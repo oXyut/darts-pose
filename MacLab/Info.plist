@@ -1,10 +1,10 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
-<key>CFBundleExecutable</key><string>PoseMacLab</string><key>CFBundleIdentifier</key><string>net.posetrack.mac.lab</string>
-<key>CFBundleName</key><string>PoseMacLab</string><key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleExecutable</key><string>PoseMacLab</string><key>CFBundleIdentifier</key><string>net.posetrack.mac.threeview</string>
+<key>CFBundleName</key><string>PoseTrack 3台 Lab</string><key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleVersion</key><string>1</string>
-<key>NSCameraUsageDescription</key><string>MacとiPhoneの同時録画を検証します。</string>
-<key>NSLocalNetworkUsageDescription</key><string>iPhoneと同じネットワークで接続します。</string>
+<key>NSCameraUsageDescription</key><string>Mac・iPhone・iPadの同時録画を検証します。</string>
+<key>NSLocalNetworkUsageDescription</key><string>iPhoneとiPadに同じネットワークで接続します。</string>
 <key>NSBonjourServices</key><array><string>_pose-sync-lab._tcp</string><string>_pose-sync-lab._udp</string></array>
 </dict></plist>
