@@ -477,9 +477,13 @@ struct BoardReviewView: View {
                     let pivot=zoom>1 && model.points.count>=5 ? model.points[4] : .init(x:0.5,y:0.5)
                     let w=original.width*zoom,h=original.height*zoom
                     let f=CGRect(x:geo.size.width/2-w*pivot.x+pan.width,y:geo.size.height/2-h*pivot.y+pan.height,width:w,height:h)
-                    Image(decorative:frame.image,scale:1,orientation:.up).resizable()
-                        .frame(width:f.width,height:f.height).position(x:f.midX,y:f.midY)
-                    Canvas { c,_ in
+                    // Render into the preview viewport. Never create an oversized SwiftUI view:
+                    // clipping its drawing alone does not constrain pointer hit testing.
+                    Canvas { context,size in
+                        var c=context
+                        c.clip(to:Path(CGRect(origin:.zero,size:size)))
+                        let image=c.resolve(Image(decorative:frame.image,scale:1,orientation:.up))
+                        c.draw(image,in:f)
                         let outlinePoints:[CGPoint]
                         if let cal=model.calibration {
                             outlinePoints=(0..<72).compactMap { i in
@@ -506,17 +510,23 @@ struct BoardReviewView: View {
                         if let p=model.candidate { dot(c,viewPoint(p,f),.yellow,7) }
                         if let p=model.current ?? model.lastLandingPoint { dot(c,viewPoint(p,f),.pink,5) }
                     }.allowsHitTesting(false)
-                    Color.clear.contentShape(Rectangle()).gesture(DragGesture(minimumDistance:0).onEnded { v in
+                    Color.clear.frame(width:geo.size.width,height:geo.size.height)
+                        .contentShape(.interaction,Rectangle()).gesture(DragGesture(minimumDistance:0).onEnded { v in
                         if abs(v.translation.width)>=6 || abs(v.translation.height)>=6 {
-                            if zoom>1 { pan.width += v.translation.width;pan.height += v.translation.height }
+                            if zoom>1 {
+                                pan.width=min(w*pivot.x,max(-w*(1-pivot.x),pan.width+v.translation.width))
+                                pan.height=min(h*pivot.y,max(-h*(1-pivot.y),pan.height+v.translation.height))
+                            }
                             return
                         }
-                        guard f.contains(v.location) else { return }
-                        if calibrationOnly { return }
+                        guard CGRect(origin:.zero,size:geo.size).contains(v.location),
+                              f.contains(v.location),!calibrationOnly else { return }
                         model.pick(.init(x:(v.location.x-f.minX)/f.width,y:(v.location.y-f.minY)/f.height))
                     })
                 } else { Text("映像待ち").foregroundStyle(.white).position(x:geo.size.width/2,y:geo.size.height/2) }
-            }.clipped()
+            }.frame(width:geo.size.width,height:geo.size.height)
+             .clipped()
+             .contentShape(.interaction,Rectangle())
         }
     }
 

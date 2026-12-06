@@ -454,6 +454,7 @@ struct ThreeLabView: View {
                 HStack {
                     Spacer()
                     Button("キャンセル") { showCalibration=false }
+                        .keyboardShortcut(.cancelAction)
                     Button("補正を確定") {
                         guard let setup=calibrationModel.reviewedSetup else { return }
                         calibrationModel.saveReference()
