@@ -148,7 +148,7 @@ enum LiveImpactEstimator {
     /// lime flight must be absent before the score update and persist in two late
     /// windows. The cue does not estimate the time or the location of the tip.
     static func persistentLime(_ input:[ImpactSlice],scoreAt:Double,config:LiveImpactConfig)
-        -> (before:ImpactSlice,after:ImpactSlice)? {
+        -> (before:ImpactSlice,after:ImpactSlice,flight:CGRect)? {
         guard let early=framesNear(input,start:scoreAt-1.15),
               let late1=framesNear(input,start:scoreAt+0.61),
               let late2=framesNear(input,start:scoreAt+1.36),
@@ -177,13 +177,16 @@ enum LiveImpactEstimator {
         let xs=hits.map{$0%w},ys=hits.map{$0/w}
         let limitSide=max(12,Int(Double(min(w,h))*0.15))
         guard xs.max()!-xs.min()!<=limitSide,ys.max()!-ys.min()!<=limitSide else { return nil }
-        return (before,after)
+        let flight=CGRect(x:xs.min()!,y:ys.min()!,width:xs.max()!-xs.min()!+1,height:ys.max()!-ys.min()!+1)
+        return (before,after,flight)
     }
 
     static func tipEvidence(_ input:[ImpactSlice],clear:ImpactSlice,scoreAt:Double,config:LiveImpactConfig,searchBox:CGRect?=nil)
         -> (stable:BoardPoint?, candidates:[BoardPoint]) {
         var points=[(Int,Int)]()
-        for (lead,lag) in [(0.75,0.55),(1.10,0.55),(0.75,0.70)] {
+        let windows=searchBox==nil ? [(0.75,0.55),(1.10,0.55),(0.75,0.70)]
+                                   : [(0.75,0.70),(1.10,1.02),(1.10,1.36)]
+        for (lead,lag) in windows {
             if let pre=framesNear(input,start:scoreAt-lead),let post=framesNear(input,start:scoreAt+lag),
                let xy=tip(pre,post,clear,config:config,searchBox:searchBox) { points.append(xy) }
         }

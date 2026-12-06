@@ -270,6 +270,35 @@ struct DartVisionKeychain: @unchecked Sendable {
 
 /// TypeSafe System One Box. Coordinates are a search hint, never a measurement.
 enum JevBox {
+    struct BoardCrop {
+        let pixels:CGRect
+        let size:CGSize
+        init?(width:Int,height:Int,flight:CGRect?) {
+            guard width>0,height>0 else { return nil }
+            size=CGSize(width:width,height:height)
+            let limit=CGRect(origin:.zero,size:size)
+            if let flight {
+                guard limit.contains(flight),flight.width>0,flight.height>0 else { return nil }
+                let pad=0.32*CGFloat(min(width,height))
+                let roi=flight.insetBy(dx:-pad,dy:-pad).integral.intersection(limit)
+                // Keep the flight and its immediate surroundings without letterboxing.
+                guard min(roi.width,roi.height)>0 else { return nil }
+                pixels=roi
+            } else { pixels=limit }
+        }
+        func boardBox(_ box:CGRect)->CGRect {
+            CGRect(x:(pixels.minX+box.minX*pixels.width)/size.width,
+                   y:(pixels.minY+box.minY*pixels.height)/size.height,
+                   width:box.width*pixels.width/size.width,height:box.height*pixels.height/size.height)
+        }
+        func containsFlight(_ flight:CGRect,in boardBox:CGRect)->Bool {
+            let candidate=CGRect(x:boardBox.minX*size.width,y:boardBox.minY*size.height,
+                                 width:boardBox.width*size.width,height:boardBox.height*size.height)
+            let pad=max(4,min(size.width,size.height)*0.04)
+            return candidate.insetBy(dx:-pad,dy:-pad).contains(CGPoint(x:flight.midX,y:flight.midY))
+        }
+    }
+
     private static let credential=DartVisionReview.SessionCredential()
     static var configured:Bool { credential.read() != nil }
     static func acceptsKey(_ input:String)->Bool {

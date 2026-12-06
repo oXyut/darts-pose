@@ -107,6 +107,14 @@ import ImageIO
             precondition(LiveImpactEstimator.persistentLime(rejected,scoreAt:0,config:cfg)==nil)
         }
         print("Lime cue: persistent new flight accepted; empty, existing, transient and two distant cues rejected")
+        let flight=CGRect(x:110,y:25,width:7,height:6)
+        let zoom=JevBox.BoardCrop(width:160,height:140,flight:flight)!
+        precondition(zoom.pixels.width<160 && zoom.pixels.height<140 && zoom.pixels.contains(flight))
+        let full=zoom.boardBox(CGRect(x:0,y:0,width:1,height:1))
+        precondition(abs(full.minX*160-zoom.pixels.minX)<1e-8 && abs(full.height*140-zoom.pixels.height)<1e-8)
+        precondition(zoom.containsFlight(flight,in:full))
+        precondition(!zoom.containsFlight(flight,in:CGRect(x:0,y:0,width:0.1,height:0.1)))
+        print("Jev crop: no out-of-bounds pixels; normalized back-mapping and flight anchor tested")
         print("session key validation, enable and disable passed")
         print("review lifetime: capture stopped, later event and recalibration")
         print("choice validation, abstention, score rectangles and rendered contact sheet passed; no network")

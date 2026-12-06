@@ -80,6 +80,7 @@ import UniformTypeIdentifiers
     @Published private(set) var visionBusy=false
     @Published private(set) var visionHint:String?
     @Published private(set) var hasVisionImpact=false
+    @Published private(set) var jevImpactImages:[CGImage]=[]
     @Published private(set) var jevScoreSearch:CGRect?
     @Published private(set) var jevScoreCandidate:ScoreRegion?
     private var jevScoreImage:BoardVideoFrame?
@@ -87,7 +88,7 @@ import UniformTypeIdentifiers
     var reviewImage:BoardVideoFrame? { jevScoreImage ?? frame }
     private var jevScoreJob=UUID()
     private var visionImpact:(before:ImpactSlice,after:ImpactSlice,config:LiveImpactConfig,points:[BoardPoint],
-                              ticket:ImpactReviewLifetime.Ticket,total:Int,time:Double,history:[ImpactSlice],clear:ImpactSlice)?
+                              ticket:ImpactReviewLifetime.Ticket,total:Int,time:Double,history:[ImpactSlice],clear:ImpactSlice,flight:CGRect?)?
     struct VisionResult:Identifiable {
         let id:UUID
         let text:String
@@ -100,7 +101,7 @@ import UniformTypeIdentifiers
     }
     private func resetImpactReview() {
         visionLifetime.invalidate();visionResults=[]
-        visionImpact=nil;hasVisionImpact=false;impactTotal=nil
+        visionImpact=nil;hasVisionImpact=false;impactTotal=nil;jevImpactImages=[]
     }
     private static var visionRequests=0
     var hasVisionKey:Bool { DartVisionReview.configured }
@@ -228,22 +229,35 @@ import UniformTypeIdentifiers
         visionHint="得点枠を適用しました。点数はDARTSLIVEの表示をMacで読み取ります。"
     }
 
+    func prepareImpactWithJev() {
+        guard live,let evidence=visionImpact,!visionBusy,
+              let crop=JevBox.BoardCrop(width:evidence.config.w,height:evidence.config.h,flight:evidence.flight),
+              let before=DartVisionReview.boardImage(evidence.before,cfg:evidence.config)?.cropping(to:crop.pixels),
+              let after=DartVisionReview.boardImage(evidence.after,cfg:evidence.config)?.cropping(to:crop.pixels) else { return }
+        jevImpactImages=[before,after]
+    }
+
+    func cancelImpactPreview() { jevImpactImages=[] }
+
     func reviewImpactWithJev() {
-        guard live,let snapshot=calibration,let evidence=visionImpact,
-              let before=DartVisionReview.boardImage(evidence.before,cfg:evidence.config),
-              let after=DartVisionReview.boardImage(evidence.after,cfg:evidence.config),
+        guard live,let snapshot=calibration,let evidence=visionImpact,jevImpactImages.count==2,
+              let crop=JevBox.BoardCrop(width:evidence.config.w,height:evidence.config.h,flight:evidence.flight),
               beginVision(jev:true) else { return }
-        visionImpact=nil;hasVisionImpact=false
+        let images=jevImpactImages
+        visionImpact=nil;hasVisionImpact=false;jevImpactImages=[]
         Task {
-            let answer=await JevBox.find([before,after],instruction:"In state.current, tightly locate the full visible part of the ONE newly appeared yellow-green flight dart, including its flight, shaft, and board-facing tip. Compare with state.before; exclude every previous dart, board marking and shadow.")
+            let answer=await JevBox.find(images,instruction:"Box the new dart in state.current that has a yellow-green flight. Compare with state.before. Include the flight and shaft to the board-facing tip; exclude board markings and shadows.",
+                                       minimumConfidence:evidence.flight==nil ? 0.75 : 0.55)
             let point:BoardPoint?,note:String
             switch answer {
             case .failed(let reason):point=nil;note=reason+" 着弾は保留。"
             case .box(let box):
                 point=await Task.detached(priority:.utility) {
-                    guard box.width*box.height<=0.22 else { return nil as BoardPoint? }
+                    let boardBox=crop.boardBox(box)
+                    guard boardBox.width*boardBox.height<=0.22,
+                          evidence.flight.map({crop.containsFlight($0,in:boardBox)}) ?? true else { return nil as BoardPoint? }
                     return LiveImpactEstimator.tipEvidence(evidence.history,clear:evidence.clear,scoreAt:evidence.time,
-                                                           config:evidence.config,searchBox:box).stable
+                                                           config:evidence.config,searchBox:boardBox).stable
                 }.value
                 note="Jevの枠内で新しい先端を確かめられず、着弾は保留。"
             }
@@ -260,7 +274,7 @@ import UniformTypeIdentifiers
         }
     }
     func reviewImpactWithVision() {
-        if hasJevKey { reviewImpactWithJev();return }
+        if hasJevKey { prepareImpactWithJev();return }
         guard live,let snapshot=calibration,let evidence=visionImpact,let before=DartVisionReview.boardImage(evidence.before,cfg:evidence.config),
               let after=DartVisionReview.boardImage(evidence.after,cfg:evidence.config,points:evidence.points),
               beginVision() else { return }
@@ -323,7 +337,7 @@ import UniformTypeIdentifiers
             return // Initial total is not a throw.
         }
         waitingForTiming=false
-        visionImpact=nil;hasVisionImpact=false
+        visionImpact=nil;hasVisionImpact=false;jevImpactImages=[]
         _ = visionLifetime.startEvent()
         impactTotal=event.displayedTotal
         impactPreviewPoint=nil
@@ -357,7 +371,7 @@ import UniformTypeIdentifiers
             let motion=LiveImpactEstimator.motion(history,scoreAt:at,config:cfg)
             let evidence=motion.map { _ in LiveImpactEstimator.tipEvidence(history,clear:clear,scoreAt:at,config:cfg) }
             let point=evidence?.stable
-            let lime=motion==nil ? LiveImpactEstimator.persistentLime(history,scoreAt:at,config:cfg) : nil
+            let lime=point==nil ? LiveImpactEstimator.persistentLime(history,scoreAt:at,config:cfg) : nil
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.impactComputing=false
@@ -380,9 +394,9 @@ import UniformTypeIdentifiers
                         return (a,b)
                     }
                     let pts=evidence?.candidates ?? []
-                    if let (pre,post)=deltaPair ?? lime,(!pts.isEmpty || self.hasJevKey),let ticket,let total {
-                        let window=history.filter { $0.t>=at-1.17 && $0.t<=at+0.94 }
-                        self.visionImpact=(pre,post,cfg,pts,ticket,total,at,window,clear);self.hasVisionImpact=true
+                    if let (pre,post)=lime.map({($0.before,$0.after)}) ?? deltaPair,(!pts.isEmpty || self.hasJevKey),let ticket,let total {
+                        let window=history.filter { $0.t>=at-1.23 && $0.t<=at+1.63 }
+                        self.visionImpact=(pre,post,cfg,pts,ticket,total,at,window,clear,lime?.flight);self.hasVisionImpact=true
                         if lime != nil { self.impactPreviewText="黄緑の羽の出現を確認。先端は未確定。Jevで探索できます。" }
                     }
                 }
@@ -903,7 +917,23 @@ struct BoardReviewView: View {
                 HStack {
                     Text(candidateText).font(.callout.bold()).foregroundStyle(.purple)
                     if model.canReviewImpact && model.hasVisionImpact {
-                        Button(model.hasJevKey ? "Jevで着弾候補を探す" : "AIで着弾候補を確認") { model.reviewImpactWithVision() }.disabled(model.visionBusy).help("盤面だけの投球前後の画像を設定済みのAIに送ります。人や手が盤面に重なっている場合は送らないでください。")
+                        Button(model.hasJevKey ? "Jevに送る範囲を確認…" : "AIで着弾候補を確認") { model.reviewImpactWithVision() }.disabled(model.visionBusy).help("盤面だけの投球前後の画像を設定済みのAIに送ります。人や手が盤面に重なっている場合は送らないでください。")
+                    }
+                }
+            }
+            if !calibrationOnly && model.jevImpactImages.count==2 {
+                HStack(spacing:12) {
+                    ForEach(model.jevImpactImages.indices,id:\.self) { i in
+                        VStack {
+                            Text(i==0 ? "送信画像：投球前" : "送信画像：投球後").font(.caption)
+                            Image(decorative:model.jevImpactImages[i],scale:1,orientation:.up)
+                                .resizable().scaledToFit().frame(width:125,height:100)
+                        }
+                    }
+                    VStack(alignment:.leading) {
+                        Text("手や人が映っていなければ、写っている範囲だけを送信します。").font(.caption)
+                        Button("この範囲でJevを実行") { model.reviewImpactWithJev() }.disabled(model.visionBusy || recording)
+                        Button("画像を閉じる") { model.cancelImpactPreview() }
                     }
                 }
             }
