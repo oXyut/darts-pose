@@ -33,6 +33,19 @@ import Foundation
         precondition(c.canMatchObservedScore(6,at:six) && !c.canMatchObservedScore(13,at:six))
         precondition(c.canMatchObservedScore(20,at:project(0,-0.55)))
         precondition(c.canMatchObservedScore(60,at:project(0,-0.55)))
+        precondition(c.tripleBandSide(for:[project(0.7,0),project(0.8,0)]) == .outside)
+        precondition(c.tripleBandSide(for:[project(0.3,0),project(0.4,0)]) == .inside)
+        precondition(c.tripleBandSide(for:[project(0.4,0),project(0.8,0)]) == nil)
+        precondition(c.tripleBandSide(for:[project(0.62,0),project(0.8,0)]) == nil)
+        let elbowFrames=(0..<4).map { i -> BoardPoseLink in
+            let joints=[12,14,16].map { id in
+                BoardPoseJoint(i:id,x:0.4,y:id==14 ? 0.5+Double(i)*0.025 : 0.48,z:0,visibility:0.99,presence:0.99)
+            }
+            return BoardPoseLink(device:"iphone",estimatedMacTimeS:1.52+Double(i)*0.13,
+                                 millisecondsBeforeImpact:480-Double(i)*130,frame:.init(t_ms:i*130,joints:joints))
+        }
+        precondition(abs((BoardPoseSummary.rightElbowVerticalTravel(elbowFrames) ?? -100)-7.5)<1e-7)
+        precondition(BoardPoseSummary.rightElbowVerticalTravel(Array(elbowFrames.prefix(2)))==nil)
         let proposal=BoardImpactProposal(id:UUID(),imagePoint:project(0,-0.55),landing:boundary,
              tipFrameS:10.7,opticalImpactS:nil,scoreObservedAtS:10.3,observedPoints:17)
         let confirmed=try proposal.confirmed(round:1,slot:1,poses:[])

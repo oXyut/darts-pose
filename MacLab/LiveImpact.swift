@@ -146,9 +146,9 @@ enum LiveImpactEstimator {
 
     /// Independent cue when gray-level motion is too weak or ambiguous. A compact
     /// lime flight must be absent before the score update and persist in two late
-    /// windows. The cue does not estimate the time or the location of the tip.
+    /// windows. An onset, if found, is the first stable appearance, not exact contact.
     static func persistentLime(_ input:[ImpactSlice],scoreAt:Double,config:LiveImpactConfig)
-        -> (before:ImpactSlice,after:ImpactSlice,flight:CGRect)? {
+        -> (before:ImpactSlice,after:ImpactSlice,flight:CGRect,firstVisibleS:Double?)? {
         guard let early=framesNear(input,start:scoreAt-1.15),
               let late1=framesNear(input,start:scoreAt+0.61),
               let late2=framesNear(input,start:scoreAt+1.36),
@@ -178,17 +178,35 @@ enum LiveImpactEstimator {
         let limitSide=max(12,Int(Double(min(w,h))*0.15))
         guard xs.max()!-xs.min()!<=limitSide,ys.max()!-ys.min()!<=limitSide else { return nil }
         let flight=CGRect(x:xs.min()!,y:ys.min()!,width:xs.max()!-xs.min()!+1,height:ys.max()!-ys.min()!+1)
-        return (before,after,flight)
+        let times=input.filter { abs($0.t-scoreAt)<=1.10 && $0.pixels.count==w*h*4 }
+        let threshold=max(5,Int(Double(hits.count)*0.65))
+        let visible=times.map { sample in
+            hits.count { i in
+                let j=i*4
+                return lime((Double(sample.pixels[j]),Double(sample.pixels[j+1]),Double(sample.pixels[j+2])))
+            }>=threshold
+        }
+        var onsets=[Double]()
+        if times.count>=7 {
+            for i in 3...(times.count-4) where abs(times[i].t-scoreAt)<=0.9 {
+                let area=times[(i-3)...(i+3)]
+                if visible[(i-3)..<i].allSatisfy({!$0}),visible[i...(i+3)].allSatisfy({$0}),
+                   zip(area,area.dropFirst()).allSatisfy({ (0.0001...0.09).contains($1.t-$0.t) }) {
+                    onsets.append(times[i].t)
+                }
+            }
+        }
+        return (before,after,flight,onsets.count==1 ? onsets.first : nil)
     }
 
-    static func tipEvidence(_ input:[ImpactSlice],clear:ImpactSlice,scoreAt:Double,config:LiveImpactConfig,searchBox:CGRect?=nil)
+    static func tipEvidence(_ input:[ImpactSlice],clear:ImpactSlice,scoreAt:Double,config:LiveImpactConfig,searchBox:CGRect?=nil,allowTip:((BoardPoint)->Bool)?=nil)
         -> (stable:BoardPoint?, candidates:[BoardPoint]) {
         var points=[(Int,Int)]()
         let windows=searchBox==nil ? [(0.75,0.55),(1.10,0.55),(0.75,0.70)]
                                    : [(0.75,0.70),(1.10,1.02),(1.10,1.36)]
         for (lead,lag) in windows {
             if let pre=framesNear(input,start:scoreAt-lead),let post=framesNear(input,start:scoreAt+lag),
-               let xy=tip(pre,post,clear,config:config,searchBox:searchBox) { points.append(xy) }
+               let xy=tip(pre,post,clear,config:config,searchBox:searchBox,allowTip:allowTip) { points.append(xy) }
         }
         var distinct=[(Int,Int)]()
         for p in points where !distinct.contains(where: { hypot(Double($0.0-p.0),Double($0.1-p.1))<4 }) {
@@ -205,7 +223,7 @@ enum LiveImpactEstimator {
     /// Resolve a tip locally from spatially constrained frame differences. A color
     /// patch only anchors the search; neither its center nor the score is a tip.
     static func tipFromLime(_ input:[ImpactSlice],clear:ImpactSlice,scoreAt:Double,
-                            config:LiveImpactConfig,flight:CGRect)
+                            config:LiveImpactConfig,flight:CGRect,allowTip:((BoardPoint)->Bool)?=nil)
         -> (stable:BoardPoint?,candidates:[BoardPoint]) {
         let w=CGFloat(config.w),h=CGFloat(config.h)
         guard w>0,h>0 else { return (nil,[]) }
@@ -213,7 +231,7 @@ enum LiveImpactEstimator {
         let pixels=flight.insetBy(dx:-slack,dy:-slack).integral.intersection(CGRect(x:0,y:0,width:w,height:h))
         guard !pixels.isNull else { return (nil,[]) }
         let roi=CGRect(x:pixels.minX/w,y:pixels.minY/h,width:pixels.width/w,height:pixels.height/h)
-        return tipEvidence(input,clear:clear,scoreAt:scoreAt,config:config,searchBox:roi)
+        return tipEvidence(input,clear:clear,scoreAt:scoreAt,config:config,searchBox:roi,allowTip:allowTip)
     }
 
     private static func median5(_ a:UInt8,_ b:UInt8,_ c:UInt8,_ d:UInt8,_ e:UInt8)->UInt8 {
@@ -235,7 +253,7 @@ enum LiveImpactEstimator {
         return (max(min(a,b),min(c,d))+min(max(a,b),max(c,d)))*0.5
     }
 
-    static func tip(_ pre:[ImpactSlice],_ post:[ImpactSlice],_ clear:ImpactSlice,config:LiveImpactConfig,searchBox:CGRect?=nil)->(Int,Int)? {
+    static func tip(_ pre:[ImpactSlice],_ post:[ImpactSlice],_ clear:ImpactSlice,config:LiveImpactConfig,searchBox:CGRect?=nil,allowTip:((BoardPoint)->Bool)?=nil)->(Int,Int)? {
         let w=config.w,h=config.h, n=w*h
         var dr=[Double](repeating:0,count:n),dg=dr,db=dr
         var oldR=dr,oldG=dr,oldB=dr
@@ -304,8 +322,15 @@ enum LiveImpactEstimator {
                   window?.contains(CGPoint(x:x,y:y)) ?? true else { continue }
             rays.append((support,dist,x,y))
         }
-        guard let best=rays.max(by: { $0.0==$1.0 ? $0.1<$1.1 : $0.0<$1.0 }),
-              !rays.contains(where:{ $0.0==best.0 && hypot(Double($0.2-best.2),Double($0.3-best.3))>14 }) else { return nil }
+        // Apply contextual filtering only to endpoints already supported by
+        // the image, never project a point onto a scoring sector. A much
+        // weaker line is not promoted merely because the score fits.
+        let peakSupport=rays.map{$0.0}.max() ?? 0
+        let admissible=allowTip.map { filter in
+            rays.filter { $0.0>=max(4,peakSupport-2) && filter(config.point($0.2,$0.3)) }
+        } ?? rays
+        guard let best=admissible.max(by: { $0.0==$1.0 ? $0.1<$1.1 : $0.0<$1.0 }),
+              !admissible.contains(where:{ $0.0==best.0 && hypot(Double($0.2-best.2),Double($0.3-best.3))>14 }) else { return nil }
         return (best.2,best.3)
     }
 }

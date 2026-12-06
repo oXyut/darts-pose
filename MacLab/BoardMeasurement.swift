@@ -129,6 +129,38 @@ struct BoardCalibration: Codable {
                             nearBoundary:nearRing || nearSector)
     }
 
+    enum TripleBandSide: String {
+        case inside="トリプル帯より内側"
+        case triple="トリプル帯"
+        case outside="トリプル帯より外側"
+    }
+
+    func tripleBandDistance(_ side:TripleBandSide)->ClosedRange<Double>? {
+        guard ringRadii.count==5 else { return nil }
+        let radius=diameterMM/2,inner=ringRadii[2]*radius,outer=ringRadii[3]*radius
+        switch side {
+        case .inside:return 0...inner
+        case .triple:return inner...outer
+        case .outside:return outer...radius
+        }
+    }
+
+    /// A coarse estimate can survive uncertainty within one zone. Never classify
+    /// as inside/outside when endpoints disagree or brush a ring wire.
+    func tripleBandSide(for points:[BoardPoint],marginMM:Double=5)->TripleBandSide? {
+        guard points.count>=2,ringRadii.count==5,marginMM>=0 else { return nil }
+        let margin=2*marginMM/diameterMM, inner=ringRadii[2],outer=ringRadii[3]
+        let sides=points.compactMap { p -> TripleBandSide? in
+            guard let r=map.transform(p)?.radius,r<=1 else { return nil }
+            if r<inner-margin { return .inside }
+            if r>outer+margin { return .outside }
+            if r>inner+margin && r<outer-margin { return .triple }
+            return nil
+        }
+        guard sides.count==points.count,let result=sides.first,sides.allSatisfy({$0==result}) else { return nil }
+        return result
+    }
+
     /// The electronic board is authoritative. A camera candidate near a wire
     /// may match either side; a conflicting unambiguous candidate must not be recorded.
     func canMatchObservedScore(_ score:Int,at point:BoardPoint)->Bool {
@@ -209,6 +241,39 @@ enum BoardLiveFeedback {
             return "右手首が画面端に近いです。投げる方向に余白を足すと比較しやすくなります。"
         }
         return "右手首を追えています。フォームの良し悪しはこの計測だけでは判定しません。"
+    }
+}
+
+enum BoardPoseSummary {
+    private static func visible(_ joints:[BoardPoseJoint],_ id:Int)->BoardPoseJoint? {
+        joints.first { j in
+            j.i==id && (j.visibility ?? 0)>=0.5 && (j.presence ?? 0)>=0.5 &&
+            (0.03...0.97).contains(j.x) && (0.03...0.97).contains(j.y)
+        }
+    }
+    static func rightArmVisibleCount(_ links:[BoardPoseLink])->Int {
+        links.count { link in [12,14,16].allSatisfy { visible(link.frame.joints,$0) != nil } }
+    }
+
+    /// Vertical motion in the image relative to the shoulder, not a 3D angle
+    /// or a verdict on technique. Withhold when the arm leaves the view or
+    /// the timing around the optical cue is sparsely sampled.
+    static func rightElbowVerticalTravel(_ links:[BoardPoseLink])->Double? {
+        let relevant=links.filter { (0...550).contains($0.millisecondsBeforeImpact) }
+            .sorted { $0.estimatedMacTimeS<$1.estimatedMacTimeS }
+        guard relevant.count>=3,let first=relevant.first,let last=relevant.last,
+              last.estimatedMacTimeS-first.estimatedMacTimeS>=0.24,
+              first.millisecondsBeforeImpact>=300,last.millisecondsBeforeImpact<=160,
+              zip(relevant,relevant.dropFirst()).allSatisfy({
+                  (0.001...0.26).contains($1.estimatedMacTimeS-$0.estimatedMacTimeS)
+              }) else { return nil }
+        let values=relevant.compactMap { link -> Double? in
+            let joints=link.frame.joints
+            guard let shoulder=visible(joints,12),let elbow=visible(joints,14),visible(joints,16) != nil else { return nil }
+            return elbow.y-shoulder.y
+        }
+        guard values.count==relevant.count,let min=values.min(),let max=values.max() else { return nil }
+        return (max-min)*100
     }
 }
 

@@ -66,6 +66,13 @@ import UniformTypeIdentifiers
     }
     @Published private(set) var impactPreviewPoint:BoardPoint?
     @Published private(set) var impactPreviewText:String?
+    @Published private(set) var impactTripleSide:BoardCalibration.TripleBandSide?
+    @Published private(set) var measurementScore:Int?
+    @Published private(set) var measurementPoseAnchor:Double?
+    @Published private(set) var measurementDistanceMM:Double?
+    var measurementDistanceRange:ClosedRange<Double>? {
+        impactTripleSide.flatMap { calibration?.tripleBandDistance($0) }
+    }
     private var impactClear:ImpactSlice?
     private var impactSetup:LiveImpactConfig?
     private var recentFrames=[BoardVideoFrame]()
@@ -105,7 +112,7 @@ import UniformTypeIdentifiers
     private func resetImpactReview() {
         visionLifetime.invalidate();visionResults=[]
         visionImpact=nil;hasVisionImpact=false;impactTotal=nil;impactDelta=nil;jevImpactImages=[]
-        impactProposals=[]
+        impactProposals=[];impactTripleSide=nil;measurementScore=nil;measurementPoseAnchor=nil;measurementDistanceMM=nil
     }
     private static var visionRequests=0
     var hasVisionKey:Bool { DartVisionReview.configured }
@@ -271,7 +278,7 @@ import UniformTypeIdentifiers
             let message:String
             if let point,let landing=try? snapshot.measure(point),
                let observed=evidence.delta,snapshot.canMatchObservedScore(observed,at:point) {
-                if disposition == .current { impactPreviewPoint=point }
+                if disposition == .current { impactPreviewPoint=point;measurementDistanceMM=landing.distanceMM }
                 if let delta=evidence.delta,impactProposals.count<24,
                    !impactProposals.contains(where:{$0.id==evidence.ticket.event}) {
                     impactProposals.append(.init(id:evidence.ticket.event,imagePoint:point,landing:landing,
@@ -355,7 +362,8 @@ import UniformTypeIdentifiers
         _ = visionLifetime.startEvent()
         impactTotal=event.displayedTotal
         impactDelta=event.delta
-        impactPreviewPoint=nil
+        measurementScore=event.delta;measurementPoseAnchor=nil;measurementDistanceMM=nil
+        impactPreviewPoint=nil;impactTripleSide=nil
         impactPending=nil
         impactJob=UUID()
         guard event.delta != nil else { impactPreviewText="着弾待機：投球に対応しない得点更新。"; return }
@@ -380,6 +388,7 @@ import UniformTypeIdentifiers
         guard !impactComputing,let at=impactPending,sample.t>=at+LiveImpactEstimator.wait else { return }
         impactPending=nil
         let generation=impactJob, history=impactFrames, ticket=visionLifetime.current, total=impactTotal, delta=impactDelta
+        let calibration=self.calibration
         impactComputing=true
         impactWorker.async { [weak self] in
             // Numeric scores do not participate in tip localization.
@@ -389,7 +398,18 @@ import UniformTypeIdentifiers
             let narrowed=lime.map { cue in
                 LiveImpactEstimator.tipFromLime(history,clear:clear,scoreAt:at,config:cfg,flight:cue.flight)
             }
-            let point=primary?.stable ?? narrowed?.stable
+            let first=primary?.stable ?? narrowed?.stable
+            let constrained:(stable:BoardPoint?,candidates:[BoardPoint])?
+            if let delta,let calibration,let lime,first.map({calibration.canMatchObservedScore(delta,at:$0)}) != true {
+                constrained=LiveImpactEstimator.tipFromLime(history,clear:clear,scoreAt:at,config:cfg,flight:lime.flight,
+                    allowTip:{calibration.canMatchObservedScore(delta,at:$0)})
+            } else { constrained=nil }
+            let point=constrained?.stable ?? first
+            // A stable fit already requires two time windows. A distinct-candidate
+            // list can contain only one point after spatial deduplication.
+            var candidates=(primary?.candidates ?? [])+(narrowed?.candidates ?? [])+(constrained?.candidates ?? [])
+            if let stable=first { candidates.append(stable) }
+            let coarse=calibration?.tripleBandSide(for:candidates)
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.impactComputing=false
@@ -397,9 +417,11 @@ import UniformTypeIdentifiers
                 let validated=point.flatMap { candidate in
                     delta.flatMap { d in self.calibration?.canMatchObservedScore(d,at:candidate)==true ? candidate : nil }
                 }
-                self.impactPreviewPoint=validated
+                self.impactPreviewPoint=validated;self.impactTripleSide=coarse
+                self.measurementPoseAnchor=motion ?? lime?.firstVisibleS
                 if let point=validated,let landing=try? self.calibration?.measure(point) {
-                    let label=primary?.stable==nil ? "着弾候補（羽＋画像差分）" : "着弾候補"
+                    self.measurementDistanceMM=landing.distanceMM
+                    let label=constrained?.stable != nil ? "着弾候補（画像差分＋得点照合）" : primary?.stable==nil ? "着弾候補（羽＋画像差分）" : "着弾候補"
                     self.impactPreviewText=String(format:"%@：ブルから約 %.0f mm（未確認）",label,landing.distanceMM)
                     if let ticket,let delta,let representative=lime?.after ?? history.first(where:{$0.t>=at+0.55}),
                        self.impactProposals.count<24,
@@ -421,7 +443,8 @@ import UniformTypeIdentifiers
                               let b=history.first(where:{$0.t>=cue+0.55}) else { return nil }
                         return (a,b)
                     }
-                    let pts=narrowed?.candidates.isEmpty==false ? (narrowed?.candidates ?? []) : (primary?.candidates ?? [])
+                    let pts=constrained?.candidates.isEmpty==false ? (constrained?.candidates ?? [])
+                        : narrowed?.candidates.isEmpty==false ? (narrowed?.candidates ?? []) : (primary?.candidates ?? [])
                     if let (pre,post)=lime.map({($0.before,$0.after)}) ?? deltaPair,(!pts.isEmpty || self.hasJevKey),let ticket,let total {
                         let window=history.filter { $0.t>=at-1.23 && $0.t<=at+1.63 }
                         self.visionImpact=(pre,post,cfg,pts,ticket,total,at,window,clear,lime?.flight,delta,motion);self.hasVisionImpact=true
@@ -976,6 +999,31 @@ struct BoardReviewView: View {
                         Button(model.hasJevKey ? "Jevに送る範囲を確認…" : "AIで着弾候補を確認") { model.reviewImpactWithVision() }.disabled(model.visionBusy).help("盤面だけの投球前後の画像を設定済みのAIに送ります。人や手が盤面に重なっている場合は送らないでください。")
                     }
                 }
+            }
+            if !calibrationOnly,let score=model.measurementScore {
+                VStack(alignment:.leading,spacing:4) {
+                    Text("今回の実得点：\(score) 点（DARTSLIVE）")
+                    Text("先端・ブルからの距離："+(model.measurementDistanceMM.map {
+                        String(format:"約 %.0f mm（候補）",$0)
+                    } ?? "未確定"))
+                    if let side=model.impactTripleSide,let range=model.measurementDistanceRange {
+                        Text(String(format:"ゾーン：%@（盤面上の範囲 約 %.0f〜%.0f mm）",side.rawValue,range.lowerBound,range.upperBound))
+                    } else { Text("ゾーン：未確定") }
+                    if let t=model.measurementPoseAnchor {
+                        let frames=livePoseAt?(t) ?? []
+                        let phone=frames.filter{$0.device=="iphone"},pad=frames.filter{$0.device=="ipad"}
+                        Text("投球前の姿勢（映像の変化時点に照合）：iPhone \(phone.count)、iPad \(pad.count) フレーム")
+                        if !phone.isEmpty || !pad.isEmpty {
+                            Text("右肩・肘・手首が揃ったフレーム：iPhone \(BoardPoseSummary.rightArmVisibleCount(phone))、iPad \(BoardPoseSummary.rightArmVisibleCount(pad))")
+                            let elbow = BoardPoseSummary.rightElbowVerticalTravel(phone).map {
+                                String(format:"iPhone映像で画面高の %.1f%%", $0)
+                            } ?? BoardPoseSummary.rightElbowVerticalTravel(pad).map {
+                                String(format:"iPad映像で画面高の %.1f%%", $0)
+                            }
+                            Text("右肘の上下幅（肩基準）："+(elbow ?? "フレーム不足または画角外のため判定保留"))
+                        } else { Text("姿勢：映像時刻は特定、端末の骨格フレームは未受信") }
+                    } else { Text("姿勢：投球の映像時刻を特定できず未照合") }
+                }.font(.callout).frame(maxWidth:.infinity,alignment:.leading)
             }
             if !calibrationOnly && model.jevImpactImages.count==2 {
                 HStack(spacing:12) {
