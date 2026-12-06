@@ -1,0 +1,481 @@
+import AppKit
+import AVFoundation
+import SwiftUI
+import UniformTypeIdentifiers
+
+@MainActor final class BoardReviewModel: ObservableObject {
+    @Published var frame: BoardVideoFrame?
+    @Published var straight: CGImage?
+    @Published var candidate: BoardPoint?
+    @Published var candidateTime: Double?
+    @Published var current: BoardPoint?
+    @Published var range=0.0
+    @Published var stride=1.0/30
+    @Published var position=0.0
+    @Published var points=[BoardPoint]()
+    @Published var calibration: BoardCalibration?
+    @Published var diameter=393.7
+    @Published var round=1
+    @Published var slot=1
+    @Published var observed=""
+    @Published var throwsLog=[BoardThrow]()
+    @Published var impact: Double?
+    @Published var status="盤面動画または、Macで準備した盤面カメラを選んでください。"
+    @Published var live=false
+    @Published var source="未選択"
+    @Published var poseSources=0
+    @Published var baselineReady=false
+    private var gen: AVAssetImageGenerator?
+    private var task: Task<Void,Never>?
+    private var poses=[BoardPoseSequence]()
+    private var reference:[UInt8]?
+    private var lastCandidate:BoardPoint?
+    private var candidateSince: Double?
+    private var lastTipFrame: Double?
+    var lastLandingPoint: BoardPoint? { throwsLog.last?.imagePoint }
+    private var processing=false
+    private var revision=UUID()
+    private let worker=DispatchQueue(label:"board.rectification",qos:.userInitiated)
+    private let warp=BoardWarp()
+    var landing: BoardLanding? { current.flatMap { p in calibration.flatMap { try? $0.measure(p) } } }
+    var canChangeSource: Bool { throwsLog.isEmpty }
+
+    struct Export: Encodable {
+        let schemaVersion=1
+        let mode="COUNT-UP"
+        let videoTimeBasis:String
+        let scoreMethod="camera_estimate_or_manually_entered_display_score"
+        let calibration:BoardCalibration?
+        let throwsLog:[BoardThrow]
+        let rounds:[BoardRound]
+    }
+
+    func choose(session: Bool) {
+        guard canChangeSource else { status="記録中の投球を保存してから、別のウインドウで開いてください。"; return }
+        let p=NSOpenPanel()
+        p.canChooseDirectories=session; p.canChooseFiles = !session; p.allowsMultipleSelection=false
+        if !session { p.allowedContentTypes=[.movie] }
+        guard p.runModal() == .OK,let url=p.url else { return }
+        live=false
+        clearCalibration()
+        frame=nil; poses=[]; poseSources=0
+        let video=session ? url.appendingPathComponent("mac.mov") : url
+        source=video.lastPathComponent
+        let asset=AVURLAsset(url:video)
+        let request=UUID()
+        revision=request; status="盤面映像を読み込み中"
+        task?.cancel()
+        task=Task {
+            do {
+                let duration=try await asset.load(.duration).seconds
+                let tracks=try await asset.loadTracks(withMediaType:.video)
+                guard let track=tracks.first,duration.isFinite,duration>0 else { throw BoardError.invalidThrow }
+                let fps=try await track.load(.nominalFrameRate)
+                guard self.revision==request, !Task.isCancelled else { return }
+                stride=fps>0 ? 1/Double(fps) : 1/30
+                range=max(0,duration-stride)
+                gen=BoardVideo.generator(asset)
+                if session {
+                    poses=Self.readPoseSequences(url)
+                    poseSources=poses.count
+                }
+                seek(0)
+                status=session && poses.isEmpty ? "盤面映像は開けました。姿勢の時計合わせに必要なファイルがありません。" : "映像を開きました。盤面の基準点を指定してください。"
+            } catch { if self.revision==request { self.status="盤面動画を開けませんでした。" } }
+        }
+    }
+
+    func setLive() {
+        guard canChangeSource else { status="保存済みの投球を維持するため、別の盤面ウインドウで開いてください。";return }
+        task?.cancel(); gen=nil; poses=[]; poseSources=0
+        range=0; position=0; frame=nil; live=true; source="ライブ・Mac時刻"
+        clearCalibration()
+        status="収録画面で盤面カメラを準備すると映ります。"
+    }
+
+    func incoming(_ image: BoardVideoFrame?) {
+        guard live, let image else { return }
+        frame=image
+        process(image.image,seconds:image.seconds)
+    }
+
+    func seek(_ seconds:Double) {
+        guard !live,let gen else { return }
+        let request=UUID()
+        position=min(max(0,seconds),range)
+        revision=request
+        task?.cancel();gen.cancelAllCGImageGeneration()
+        let at=position
+        task=Task {
+            do {
+                let f=try await BoardVideo.frame(gen,at:at)
+                guard self.revision==request, !Task.isCancelled else { return }
+                frame=f; process(f.image,seconds:f.seconds)
+            } catch {
+                if self.revision==request,!Task.isCancelled { status="この位置のフレームを取得できませんでした。" }
+            }
+        }
+    }
+
+    func clearCalibration() {
+        guard throwsLog.isEmpty else { status="この計測には既に投球があります。変更する場合は別の盤面ウインドウを使ってください。"; return }
+        revision=UUID();points=[]; calibration=nil; current=nil; straight=nil; reference=nil
+        lastCandidate=nil; candidate=nil; candidateTime=nil;candidateSince=nil;baselineReady=false; impact=nil; lastTipFrame=nil
+    }
+
+    func pick(_ point: BoardPoint) {
+        guard let frame else { return }
+        if let calibration {
+            current=point;lastTipFrame=frame.seconds
+            if let hit=try? calibration.measure(point) {
+                status=hit.nearBoundary ? "区画境界に近いため推定点は保留。実得点は入力できます。" : "先端を指定しました。［着弾を登録］で記録します。"
+            }
+            return
+        }
+        if points.count == BoardCalibration.labels.count { points.removeLast() }
+        points.append(point)
+        if points.count==BoardCalibration.labels.count {
+            do {
+                calibration=try BoardCalibration(points:points,diameterMM:diameter)
+                status="補正済み。空の盤面を基準にすると映像の変化候補を表示できます。"
+                process(frame.image,seconds:frame.seconds)
+            } catch { status=error.localizedDescription }
+        }
+    }
+
+    func saveReference() {
+        guard let frame,calibration != nil, let luma=BoardChangeDetector.luma(frame.image) else { return }
+        reference=luma; baselineReady=true; candidate=nil;lastCandidate=nil;candidateTime=nil;candidateSince=nil
+        status="変化の比較元を保存しました（アプリ内のみ）。"
+    }
+
+    private func process(_ image: CGImage, seconds: Double) {
+        guard let calibration, !processing else { return }
+        let reference=self.reference
+        let warp=self.warp
+        let rev=revision
+        processing=true
+        worker.async {
+            let corrected=warp.corrected(image,by:calibration.map)
+            let next=reference.flatMap { old in BoardChangeDetector.luma(image).flatMap {
+                BoardChangeDetector.candidate(before:old,after:$0,map:calibration.map)
+            } }
+            DispatchQueue.main.async {
+                self.processing=false
+                guard self.revision==rev else { return }
+                self.straight=corrected
+                if let next, let prior=self.lastCandidate, prior.distance(next)<0.025 {
+                    self.candidate=next
+                    self.candidateTime=self.candidateSince
+                } else {
+                    self.candidate=nil;self.candidateTime=nil
+                    self.candidateSince=next == nil ? nil : seconds
+                }
+                self.lastCandidate=next
+            }
+        }
+    }
+
+    func keyImpact() {
+        impact=frame?.seconds
+        if impact != nil { status="この映像フレームの時刻を着弾の目安にしました。" }
+    }
+
+    func add(_ kind: BoardThrow.Kind) {
+        guard !throwsLog.contains(where:{$0.round==round && $0.slot==slot}) else { status="そのラウンド・投順は記録済みです。"; return }
+        let scoreText=observed.trimmingCharacters(in:.whitespacesAndNewlines)
+        let score=Int(scoreText)
+        guard scoreText.isEmpty || score != nil else { status="実得点は整数を入力してください。"; return }
+        let hit=kind == .hit ? landing : nil
+        do {
+            let pair=impact.map { t in poses.flatMap { $0.preceding(t) } } ?? []
+            let entry=try BoardThrow(round:round,slot:slot,kind:kind,tipFrameS:kind == .hit ? lastTipFrame : nil,
+                                    impactS:impact,imagePoint:kind == .hit ? current : nil,landing:hit,observedPoints:score,poses:pair)
+            throwsLog.append(entry)
+            if slot<3 { slot += 1 }
+            else if round<8 { round += 1;slot=1 }
+            if kind == .hit, let frame, let marked=lastTipFrame, abs(frame.seconds-marked)<0.5,
+               reference != nil, let next=BoardChangeDetector.luma(frame.image) { reference=next }
+            current=nil; observed=""; lastTipFrame=nil; impact=nil; candidate=nil;lastCandidate=nil
+            candidateTime=nil;candidateSince=nil
+            status="R\(entry.round)・第\(entry.slot)投を登録。\(pair.isEmpty ? "姿勢の紐づけなし。" : "着弾前の姿勢 \(pair.count) フレームを紐づけ。")"
+        } catch { status=error.localizedDescription }
+    }
+
+    func undo() {
+        guard let p=throwsLog.popLast() else { return }
+        round=p.round;slot=p.slot
+        observed=p.observedPoints.map(String.init) ?? ""
+        current=p.imagePoint;impact=p.impactS;lastTipFrame=p.tipFrameS
+        status="最後の1投を取り消しました。"
+    }
+
+    func export() {
+        let p=NSSavePanel()
+        p.allowedContentTypes=[.json];p.nameFieldStringValue="posetrack-throws.json"
+        guard p.runModal() == .OK,let url=p.url else { return }
+        do {
+            let enc=JSONEncoder();enc.outputFormatting=[.prettyPrinted,.sortedKeys]
+            let data=try enc.encode(Export(videoTimeBasis:live ? "mac_monotonic_host_seconds" : "mac_video_pts_seconds",
+                calibration:calibration,throwsLog:throwsLog,rounds:BoardRound.summarize(throwsLog)))
+            try data.write(to:url,options:.atomic);status="投球とラウンドのJSONを保存しました。"
+        } catch { status="JSONを保存できませんでした。" }
+    }
+
+    func linkCompletedRecording(_ folder: URL) {
+        guard live else { return }
+        let video=folder.appendingPathComponent("mac.mov")
+        let timing=folder.appendingPathComponent("mac-timing.json")
+        guard FileManager.default.fileExists(atPath:video.path),
+              let data=try? Data(contentsOf:timing),
+              let mac=try? JSONDecoder().decode(FirstFrame.self,from:data),
+              mac.first_saved_frame_host_s.isFinite else { status="この収録のMac時刻がありません。"; return }
+        let seq=Self.readPoseSequences(folder).map {
+            BoardPoseSequence(device:$0.device,videoZeroOnMacS:$0.videoZeroOnMacS+mac.first_saved_frame_host_s,frames:$0.frames)
+        }
+        guard !seq.isEmpty else { status="収録の姿勢ファイルまたは時計差情報がありません。"; return }
+        let sessionPath=folder.appendingPathComponent("three-sync-request.json")
+        guard let sessionData=try? Data(contentsOf:sessionPath),
+              let session=try? JSONDecoder().decode(PoseClocks.self,from:sessionData),
+              let start=session.mac_requested_start_host_s else { return }
+        let minT=mac.first_saved_frame_host_s
+        let maxT=start+35
+        poses=seq;poseSources=seq.count
+        throwsLog=throwsLog.map { entry in
+            guard let t=entry.impactS, t>=minT,t<=maxT else { return entry }
+            return (try? BoardThrow(round:entry.round,slot:entry.slot,kind:entry.kind,tipFrameS:entry.tipFrameS,
+                impactS:t,imagePoint:entry.imagePoint,landing:entry.landing,observedPoints:entry.observedPoints,
+                poses:seq.flatMap {$0.preceding(t)})) ?? entry
+        }
+        status="回収した骨格データを、記録した着弾時刻に照合しました。"
+    }
+
+    private struct FirstFrame: Decodable { let first_saved_frame_host_s: Double }
+    private struct MobileInfo: Decodable { let capture_timing: FirstFrame }
+    private struct PoseClocks: Decodable {
+        struct Clock: Decodable { let remote_minus_mac_s: Double }
+        let clocks:[String:Clock]
+        let mac_requested_start_host_s:Double?
+    }
+    private static func readPoseSequences(_ folder: URL) -> [BoardPoseSequence] {
+        let dec=JSONDecoder()
+        func item<T:Decodable>(_ file:String,as: T.Type) -> T? {
+            guard let data=try? Data(contentsOf:folder.appendingPathComponent(file)),data.count<256_000 else { return nil }
+            return try? dec.decode(T.self,from:data)
+        }
+        guard let mac=item("mac-timing.json",as:FirstFrame.self),
+              let clock=item("three-sync-request.json",as:PoseClocks.self) else { return [] }
+        return ["iphone","ipad"].compactMap { dev in
+            guard let offset=clock.clocks[dev]?.remote_minus_mac_s,offset.isFinite,
+                  let run=item(dev+"-run.json",as:MobileInfo.self) else { return nil }
+            let url=folder.appendingPathComponent(dev+"-landmarks.ndjson")
+            guard let n=try? url.resourceValues(forKeys:[.fileSizeKey]).fileSize,n>0,n<12_000_000,
+                  let data=try? Data(contentsOf:url) else { return nil }
+            let lines=data.split(separator:10)
+            let frames=lines.compactMap { try? dec.decode(BoardPoseFrame.self,from:Data($0)) }
+            guard frames.count==lines.count, !frames.isEmpty,
+                  frames.allSatisfy({ $0.t_ms>=0 && $0.joints.count<=33 }),
+                  zip(frames,frames.dropFirst()).allSatisfy({ $0.t_ms < $1.t_ms }) else { return nil }
+            let zero=run.capture_timing.first_saved_frame_host_s-offset-mac.first_saved_frame_host_s
+            return zero.isFinite ? .init(device:dev,videoZeroOnMacS:zero,frames:frames) : nil
+        }
+    }
+}
+
+struct BoardReviewView: View {
+    @ObservedObject var model:BoardReviewModel
+    var afterSourceChange: ((Bool)->Void)? = nil
+    var synchronizedFolder: URL? = nil
+    @State private var zoom=1.0
+    @State private var pan=CGSize.zero
+
+    var body:some View {
+        VStack(alignment:.leading,spacing:10) {
+            HStack {
+                Text("盤面・投球の計測").font(.title.bold())
+                if let afterSourceChange {
+                    Button("盤面カメラのライブ映像") { model.setLive();afterSourceChange(model.live) }
+                }
+                Button("盤面動画を開く…") { model.choose(session:false);afterSourceChange?(model.live) }
+                Button("3台の収録を開く…") { model.choose(session:true);afterSourceChange?(model.live) }
+                Text(model.source).foregroundStyle(.secondary)
+            }
+            HStack(alignment:.top,spacing:12) {
+                VStack(alignment:.leading) {
+                    HStack {
+                        Text("撮影映像 · 外周とブルの認識位置").font(.headline)
+                        Picker("拡大",selection:$zoom) {
+                            Text("1×").tag(1.0);Text("2×").tag(2.0);Text("4×").tag(4.0);Text("8×").tag(8.0)
+                        }.fixedSize().onChange(of:zoom) { _,_ in pan = .zero }
+                    }
+                    imagePanel
+                }.frame(maxWidth:.infinity)
+                VStack(alignment:.leading) {
+                    Text("正面補正 · 盤面の実寸座標").font(.headline)
+                    correctionPanel
+                }.frame(maxWidth:.infinity)
+            }.frame(height:300)
+            if !model.live,model.range>0 {
+                HStack {
+                    Button("◀ 1フレーム") { model.seek(model.position-model.stride) }
+                    Slider(value:Binding(get:{model.position},set:{model.seek($0)}),in:0...model.range)
+                    Button("1フレーム ▶") { model.seek(model.position+model.stride) }
+                    Text(String(format:"%.3f 秒",model.frame?.seconds ?? model.position)).monospacedDigit()
+                }
+            }
+            HStack {
+                if model.calibration==nil {
+                    Text(BoardCalibration.labels[min(model.points.count,9)]).bold()
+                    TextField("ダブル外径 mm",value:$model.diameter,format:.number).frame(width:78)
+                    Text("外径 mm（実測値を優先）").font(.caption)
+                } else {
+                    Button("変化の比較元を保存") { model.saveReference() }
+                    if model.baselineReady { Text("黄：映像差分候補（先端ではない）").font(.caption).foregroundStyle(.yellow) }
+                    Button("現在の時刻を使う") { model.keyImpact() }
+                    if let hint=model.candidateTime {
+                        Button("変化候補の時刻を使う") { model.impact=hint }
+                    }
+                    if model.impact != nil { Text("着弾時刻あり").foregroundStyle(.green) }
+                }
+                Button("補正をやり直す") { model.clearCalibration() }.disabled(!model.throwsLog.isEmpty)
+            }
+            if let hit=model.landing {
+                Text("\(hit.sector)  ·  \(hit.estimatedPoints.map { "\($0)点（推定）" } ?? "推定点は保留")  ·  ブルから \(hit.distanceMM,format:.number.precision(.fractionLength(1))) mm")
+                    .font(.title3.bold()).monospacedDigit()
+            }
+            HStack {
+                Stepper("R\(model.round)",value:$model.round,in:1...8).fixedSize()
+                Stepper("第\(model.slot)投",value:$model.slot,in:1...3).fixedSize()
+                TextField("実得点（任意）",text:$model.observed).frame(width:100)
+                Button("着弾を登録") { model.add(.hit) }.disabled(model.landing==nil)
+                Button("盤外・弾かれ") { model.add(.miss) }.disabled(model.frame==nil)
+                Button("不明として記録") { model.add(.unknown) }.disabled(model.frame==nil)
+                Button("1投取り消す") { model.undo() }.disabled(model.throwsLog.isEmpty)
+                Button("JSONを書き出す…") { model.export() }.disabled(model.throwsLog.isEmpty)
+                if let synchronizedFolder,model.live {
+                    Button("回収した姿勢を照合") { model.linkCompletedRecording(synchronizedFolder) }
+                }
+            }
+            ScrollView {
+                VStack(alignment:.leading,spacing:4) {
+                    ForEach(BoardRound.summarize(model.throwsLog),id:\.round) { r in
+                        Text("R\(r.round)  \(r.recordedThrows)/3投  推定計 \(r.estimatedTotal.map(String.init) ?? "未確定")  実得点計 \(r.observedTotal.map(String.init) ?? "未入力")")
+                            .font(.callout.bold())
+                    }
+                    ForEach(model.throwsLog) { item in
+                        let distance=item.landing.map { String(format:"%.1f mm",$0.distanceMM) } ?? "距離なし"
+                        Text("R\(item.round)-\(item.slot)  \(item.landing?.sector ?? (item.kind == .miss ? "盤外" : "不明"))  ·  \(item.estimatedPoints.map(String.init) ?? "—") 点  ·  \(distance)  ·  姿勢 \(item.poses.count) フレーム")
+                            .font(.caption.monospacedDigit())
+                    }
+                }.frame(maxWidth:.infinity,alignment:.leading)
+            }.frame(minHeight:35)
+            Text(model.status).font(.callout)
+            Text("実得点は手入力。姿勢の照合は着弾前の候補で、リリース時刻や測定精度を保証しません。").font(.caption).foregroundStyle(.secondary)
+        }.padding(18)
+    }
+
+    private var imagePanel: some View {
+        GeometryReader { geo in
+            ZStack(alignment:.topLeading) {
+                Color.black
+                if let frame=model.frame {
+                    let original=fitted(frame.image,size:geo.size)
+                    let pivot=zoom>1 && model.points.count>=5 ? model.points[4] : .init(x:0.5,y:0.5)
+                    let w=original.width*zoom,h=original.height*zoom
+                    let f=CGRect(x:geo.size.width/2-w*pivot.x+pan.width,y:geo.size.height/2-h*pivot.y+pan.height,width:w,height:h)
+                    Image(decorative:frame.image,scale:1,orientation:.up).resizable()
+                        .frame(width:f.width,height:f.height).position(x:f.midX,y:f.midY)
+                    Canvas { c,_ in
+                        let outlinePoints:[CGPoint]
+                        if let cal=model.calibration {
+                            outlinePoints=(0..<72).compactMap { i in
+                                let angle=Double(i)*2 * .pi/72
+                                return cal.map.sourcePoint(.init(x:sin(angle),y:-cos(angle))).map { viewPoint($0,f) }
+                            }
+                        } else { outlinePoints=model.points.prefix(4).map { viewPoint($0,f) } }
+                        if outlinePoints.count>=2 {
+                            var outline=Path();outline.addLines(outlinePoints)
+                            if outlinePoints.count>=4 { outline.closeSubpath() }
+                            c.stroke(outline,with:.color(.mint),style:.init(lineWidth:1.5,dash:[4,3]))
+                        }
+                        if let center=model.calibration?.map.sourcePoint(.init(x:0,y:0)) {
+                            let pos=viewPoint(center,f)
+                            var cross=Path()
+                            cross.move(to:.init(x:pos.x-8,y:pos.y));cross.addLine(to:.init(x:pos.x+8,y:pos.y))
+                            cross.move(to:.init(x:pos.x,y:pos.y-8));cross.addLine(to:.init(x:pos.x,y:pos.y+8))
+                            c.stroke(cross,with:.color(.cyan),lineWidth:2)
+                        }
+                        for (i,p) in model.points.enumerated() {
+                            let at=viewPoint(p,f)
+                            dot(c,at,i==4 ? .cyan : .mint, i==4 ? 6 : 3)
+                        }
+                        if let p=model.candidate { dot(c,viewPoint(p,f),.yellow,7) }
+                        if let p=model.current ?? model.lastLandingPoint { dot(c,viewPoint(p,f),.pink,5) }
+                    }.allowsHitTesting(false)
+                    Color.clear.contentShape(Rectangle()).gesture(DragGesture(minimumDistance:0).onEnded { v in
+                        if abs(v.translation.width)>=6 || abs(v.translation.height)>=6 {
+                            if zoom>1 { pan.width += v.translation.width;pan.height += v.translation.height }
+                            return
+                        }
+                        guard f.contains(v.location) else { return }
+                        model.pick(.init(x:(v.location.x-f.minX)/f.width,y:(v.location.y-f.minY)/f.height))
+                    })
+                } else { Text("映像待ち").foregroundStyle(.white).position(x:geo.size.width/2,y:geo.size.height/2) }
+            }.clipped()
+        }
+    }
+
+    private var correctionPanel: some View {
+        GeometryReader { geo in
+            let length=min(geo.size.width,geo.size.height)
+            let center=CGPoint(x:geo.size.width/2,y:geo.size.height/2)
+            let radius=length/2.1
+            ZStack {
+                Color.black
+                if let image=model.straight {
+                    Image(decorative:image,scale:1,orientation:.up).resizable()
+                        .frame(width:length,height:length)
+                }
+                if let c=model.calibration {
+                    Canvas { ctx,_ in
+                        for r in c.ringRadii+[1] {
+                            let v=radius*r
+                            ctx.stroke(Path(ellipseIn:CGRect(x:center.x-v,y:center.y-v,width:v*2,height:v*2)),with:.color(.mint.opacity(0.72)),lineWidth:1)
+                        }
+                        for index in 0..<20 {
+                            let a=(Double(index)-0.5)*Double.pi/10
+                            var p=Path()
+                            p.move(to:.init(x:center.x+sin(a)*radius*c.ringRadii[1],y:center.y-cos(a)*radius*c.ringRadii[1]))
+                            p.addLine(to:.init(x:center.x+sin(a)*radius,y:center.y-cos(a)*radius))
+                            ctx.stroke(p,with:.color(.mint.opacity(0.55)),lineWidth:0.8)
+                        }
+                        dot(ctx,center,.cyan,4)
+                        if let p=(model.current ?? model.lastLandingPoint).flatMap({c.map.transform($0)}) {
+                            dot(ctx,.init(x:center.x+p.x*radius,y:center.y+p.y*radius),.pink,5)
+                        }
+                        if let p=model.candidate.flatMap({c.map.transform($0)}) {
+                            dot(ctx,.init(x:center.x+p.x*radius,y:center.y+p.y*radius),.yellow,7)
+                        }
+                    }
+                } else { Text("基準10点を指定すると補正を表示").foregroundStyle(.white) }
+            }.clipped()
+        }
+    }
+
+    private func fitted(_ image:CGImage,size:CGSize)->CGRect {
+        let s=min(size.width/CGFloat(image.width),size.height/CGFloat(image.height))
+        let w=CGFloat(image.width)*s,h=CGFloat(image.height)*s
+        return CGRect(x:(size.width-w)/2,y:(size.height-h)/2,width:w,height:h)
+    }
+    private func viewPoint(_ p:BoardPoint,_ rect:CGRect)->CGPoint {
+        .init(x:rect.minX+p.x*rect.width,y:rect.minY+p.y*rect.height)
+    }
+    private func dot(_ c:GraphicsContext,_ p:CGPoint,_ color:Color,_ r:Double) {
+        c.stroke(Path(ellipseIn:CGRect(x:p.x-r,y:p.y-r,width:2*r,height:2*r)),with:.color(color),lineWidth:2)
+    }
+}
+
+struct OfflineBoardReviewWindow: View {
+    @StateObject private var model=BoardReviewModel()
+    var body:some View { BoardReviewView(model:model) }
+}

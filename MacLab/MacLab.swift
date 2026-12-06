@@ -9,6 +9,7 @@ final class MacRecorder: NSObject, AVCaptureFileOutputRecordingDelegate {
     let camera = AVCaptureSession()
     private let output = AVCaptureMovieFileOutput()
     var onReady: ((Bool) -> Void)?
+    lazy var boardFeed: BoardFeed = { let feed = BoardFeed(); feed.session = camera; return feed }()
     var onFinish: ((Bool) -> Void)?
     var onFileFinish: ((URL, Bool) -> Void)?
 
@@ -17,6 +18,7 @@ final class MacRecorder: NSObject, AVCaptureFileOutputRecordingDelegate {
     }
 
     func prepare(deviceID: String? = nil) {
+        let feed = deviceID == nil ? nil : boardFeed
         AVCaptureDevice.requestAccess(for: .video) { ok in
             self.queue.async {
                 guard ok else { self.ready(false); return }
@@ -33,6 +35,9 @@ final class MacRecorder: NSObject, AVCaptureFileOutputRecordingDelegate {
                     if self.camera.outputs.isEmpty {
                         guard self.camera.canAddOutput(self.output) else { self.camera.commitConfiguration(); self.ready(false); return }
                         self.camera.addOutput(self.output)
+                    }
+                    if let feed, !self.camera.outputs.contains(feed.output), self.camera.canAddOutput(feed.output) {
+                        self.camera.addOutput(feed.output)
                     }
                     self.camera.commitConfiguration()
                 } else if self.camera.inputs.isEmpty {
@@ -310,6 +315,9 @@ struct PoseMacLab: App {
     var body: some Scene {
         WindowGroup("PoseTrack · 3台収録", id:"three-lab") {
             ThreeLabView().frame(minWidth:860,minHeight:500)
+        }
+        WindowGroup("PoseTrack · 盤面動画の計測", id:"board-review") {
+            OfflineBoardReviewWindow().frame(minWidth:950,minHeight:650)
         }
         WindowGroup("PoseTrack · 2台収録（従来）", id:"two-lab") {
             VStack(alignment:.leading,spacing:14) {
