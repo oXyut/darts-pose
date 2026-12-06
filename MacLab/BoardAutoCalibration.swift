@@ -83,33 +83,58 @@ enum BoardAutoCalibration {
         }
         guard all.count>=100 else {throw missing}
         let sx=workScaleX/refScaleX,sy=workScaleY/refScaleY
-        func score(_ probes:[Probe],_ x:Double,_ y:Double,_ scale:Double)->Double {
+        struct Fit {
+            var m,x,y,s,angle,stretch:Double
+        }
+        func score(_ probes:[Probe],_ x:Double,_ y:Double,_ scale:Double,_ angle:Double=0,_ stretch:Double=1)->Double {
+            let u=cos(angle)*scale,v=sin(angle)*scale
             var n=0.0,a=0.0,b=0.0,aa=0.0,bb=0.0,ab=0.0
             for p in probes {
-                guard let t=target.value(x+p.dx*sx*scale,y+p.dy*sy*scale) else { return -1 }
+                let dx=p.dx*sx,dy=p.dy*sy*stretch
+                guard let t=target.value(x+dx*u-dy*v,y+dx*v+dy*u) else { return -1 }
                 n+=1;a+=p.v;b+=t;aa+=p.v*p.v;bb+=t*t;ab+=p.v*t
             }
             let den=(aa-a*a/n)*(bb-b*b/n)
             guard den>n*n*64 else { return -1 }
             return (ab-a*b/n)/sqrt(den)
         }
-        var best=(-1.0,start.0,start.1,1.0)
-        func consider(_ x:Double,_ y:Double,_ s:Double) {
-            let m=score(all,x,y,s)
-            if m>best.0 {best=(m,x,y,s)}
+        func displaced(_ dx:Double,_ dy:Double,_ f:Fit)->(Double,Double) {
+            let x=dx*sx,y=dy*sy*f.stretch
+            let u=cos(f.angle)*f.s,v=sin(f.angle)*f.s
+            return (f.x+x*u-y*v,f.y+x*v+y*u)
+        }
+        var best=Fit(m:-1,x:start.0,y:start.1,s:1,angle:0,stretch:1)
+        func consider(_ x:Double,_ y:Double,_ s:Double,_ a:Double=0,_ stretch:Double=1) {
+            let m=score(all,x,y,s,a,stretch)
+            if m>best.m {best = .init(m:m,x:x,y:y,s:s,angle:a,stretch:stretch)}
         }
         for s in [0.82,0.90,1.0,1.10,1.18] {
             for y in stride(from:-54,through:54,by:6) {for x in stride(from:-72,through:72,by:6) {
                 consider(start.0+Double(x),start.1+Double(y),s)
             }}
         }
+        if best.m<0.77 {
+            for a in [-0.21,-0.14,-0.07,0.07,0.14,0.21] {
+                for s in [0.78,0.85,0.92,1.0,1.09,1.18] {
+                    for y in stride(from:-56,through:72,by:7) {for x in stride(from:-77,through:84,by:7) {
+                        consider(start.0+Double(x),start.1+Double(y),s,a)
+                    }}
+                }
+            }
+        }
         let coarse=best
-        for s in [coarse.3-0.04,coarse.3-0.02,coarse.3,coarse.3+0.02,coarse.3+0.04] {
-            for y in -5...5 {for x in -5...5 {
-                consider(coarse.1+Double(x),coarse.2+Double(y),s)
+        for stretch in [0.92,0.97,1.0,1.03,1.08] {
+            for ds in [-0.04,-0.02,0,0.02,0.04] {for da in [-0.035,0,0.035] {
+                for y in -4...4 {for x in -4...4 {
+                    consider(coarse.x+Double(x),coarse.y+Double(y),coarse.s+ds,coarse.angle+da,stretch)
+                }}
             }}
         }
-        guard best.0>=0.68 else {throw missing}
+        let refined=best
+        for y in -2...2 {for x in -2...2 {for da in [-0.02,0,0.02] {
+            consider(refined.x+Double(x),refined.y+Double(y),refined.s,refined.angle+da,refined.stretch)
+        }}}
+        guard best.m>=0.68 else {throw missing}
         func patch(_ p:BoardPoint, radius:Int=11)->[Probe] {
             let c=templatePoint(p)
             return stride(from:-radius,through:radius,by:2).flatMap { dy in
@@ -122,10 +147,10 @@ enum BoardAutoCalibration {
         for p in d.anchors.prefix(4) {
             let c=templatePoint(p), probes=patch(p)
             guard probes.count>=70 else {throw missing}
-            let x=best.1+(c.x-ctr.x)*sx*best.3,y=best.2+(c.y-ctr.y)*sy*best.3
+            let (x,y)=displaced(c.x-ctr.x,c.y-ctr.y,best)
             var local=(-1.0,x,y,Double.infinity)
             for dy in -7...7 {for dx in -7...7 {
-                let s=score(probes,x+Double(dx),y+Double(dy),best.3)
+                let s=score(probes,x+Double(dx),y+Double(dy),best.s,best.angle,best.stretch)
                 let shift=hypot(Double(dx),Double(dy))
                 if s>local.0 || (s==local.0 && shift<local.3) { local=(s,x+Double(dx),y+Double(dy),shift) }
             }}
@@ -147,13 +172,13 @@ enum BoardAutoCalibration {
             if i==0 {
                 var candidate=(-1.0,x,y)
                 for dy in [-2.0,-1,0,1,2] {for dx in [-2.0,-1,0,1,2] where hypot(dx,dy)<=2.1 {
-                    let m=score(probes,x+dx,y+dy,best.3)
+                    let m=score(probes,x+dx,y+dy,best.s,best.angle,best.stretch)
                     if m>candidate.0 {candidate=(m,x+dx,y+dy)}
                 }}
                 allPoints[4] = .init(x:candidate.1/Double(target.w),y:candidate.2/Double(target.h))
                 return candidate.0
             }
-            return score(probes,x,y,best.3)
+            return score(probes,x,y,best.s,best.angle,best.stretch)
         }
         guard agreements.count==9,agreements[0]>=0.76,agreements.filter({$0>=0.70}).count>=7 else {throw missing}
         let c=try BoardCalibration(points:allPoints,diameterMM:d.diameterMM)

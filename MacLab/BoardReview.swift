@@ -38,6 +38,8 @@ import UniformTypeIdentifiers
     var lastLandingPoint: BoardPoint? { throwsLog.last?.imagePoint }
     private var processing=false
     private var autoRequested=false
+    private var autoAttempts=0
+    private var autoNextFrameAfter = -Double.infinity
     private var revision=UUID()
     private let worker=DispatchQueue(label:"board.rectification",qos:.userInitiated)
     private let warp=BoardWarp()
@@ -115,13 +117,14 @@ import UniformTypeIdentifiers
     func incoming(_ image: BoardVideoFrame?) {
         guard live, let image else { return }
         frame=image
-        if autoRequested { autoRequested=false; detect(on:image) }
+        if autoRequested,image.seconds>=autoNextFrameAfter { autoRequested=false; detect(on:image) }
         process(image.image,seconds:image.seconds)
     }
 
     func requestAutoCalibration() {
         guard live,!autoSearching else { return }
         clearCalibration()
+        autoAttempts=0
         if let frame { detect(on:frame) }
         else { autoRequested=true;status="盤面カメラの映像を待っています。" }
     }
@@ -129,6 +132,7 @@ import UniformTypeIdentifiers
     private func detect(on frame:BoardVideoFrame) {
         guard !autoSearching else { return }
         autoSearching=true
+        autoAttempts += 1
         status="外周・ブル・盤面の目印を照合中…"
         let tag=revision,warp=self.warp
         worker.async {
@@ -151,8 +155,14 @@ import UniformTypeIdentifiers
                     self.straight=preview
                     self.autoAgreement=match.agreement
                     self.status="盤面候補を検出。外周・ブル・リングが合っていれば［補正を確定］。"
-                case .failure:
-                    self.status="盤面を照合できません。全体が映り、照明と画角が基準に近いことを確認して［再検出］。"
+                case .failure(let error):
+                    if self.autoAttempts<3,error is BoardError {
+                        self.autoRequested=true
+                        self.autoNextFrameAfter=frame.seconds+0.15
+                        self.status="次のフレームで盤面を照合中…"
+                    } else {
+                        self.status=(error as? BoardError)?.localizedDescription ?? "盤面の基準データを読み込めません。"
+                    }
                 }
             }
         }
@@ -179,7 +189,7 @@ import UniformTypeIdentifiers
     func clearCalibration() {
         guard throwsLog.isEmpty else { status="この計測には既に投球があります。変更する場合は別の盤面ウインドウを使ってください。"; return }
         revision=UUID();points=[]; calibration=nil; current=nil; straight=nil; reference=nil
-        autoAgreement=nil;autoRequested=false;autoSearching=false
+        autoAgreement=nil;autoRequested=false;autoSearching=false;autoAttempts=0;autoNextFrameAfter = -.infinity
         lastCandidate=nil; candidate=nil; candidateTime=nil;candidateSince=nil;baselineReady=false; impact=nil; lastTipFrame=nil;liveFeedback=nil
     }
 
@@ -542,7 +552,7 @@ struct BoardReviewView: View {
                             dot(ctx,.init(x:center.x+p.x*radius,y:center.y+p.y*radius),.yellow,7)
                         }
                     }
-                } else { Text("基準10点を指定すると補正を表示").foregroundStyle(.white) }
+                } else { Text(calibrationOnly ? "盤面を照合すると補正を表示" : "基準10点を指定すると補正を表示").foregroundStyle(.white) }
             }.clipped()
         }
     }
