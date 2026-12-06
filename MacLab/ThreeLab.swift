@@ -518,14 +518,13 @@ struct ThreeLabView: View {
                 }
             }
             HStack {
-                Button("3台の録画を開始") {
+                Button("録画の準備を開く…") {
                     if boardReview.canChangeSource && !boardReview.live {
                         boardReview.setLive()
                         if let setup=lab.boardSetup { boardReview.useSetup(setup,referenceFrom:calibrationModel) }
                     }
                     showBoard=true
-                    lab.begin(cameraID:selected)
-                }.buttonStyle(.borderedProminent).disabled(!lab.canStart || (!boardReview.live && !boardReview.canChangeSource))
+                }.buttonStyle(.borderedProminent).disabled(lab.boardSetup==nil || (!boardReview.live && !boardReview.canChangeSource))
                 Button("停止して回収") { lab.stop() }.disabled(!lab.canStop)
                 Button("時計差を再計測") { lab.sync() }.disabled(lab.state != nil || lab.connected.isEmpty)
                 Button(lab.boardSetup == nil ? "盤面を補正…" : "盤面を補正し直す…") { openCalibration() }
@@ -602,9 +601,12 @@ struct ThreeLabView: View {
                     Spacer()
                     Button("キャンセル") { showCalibration=false }
                         .keyboardShortcut(.cancelAction)
-                    Button("補正を確定") {
-                        guard let setup=calibrationModel.reviewedSetup else { return }
+                    Button(calibrationModel.jevScoreCandidate != nil ? "得点枠と補正をまとめて確定" : "補正を確定") {
+                        guard let setup=calibrationModel.reviewedSetup,
+                              calibrationModel.jevScoreCandidate != nil || calibrationModel.scoreRegion != nil else { return }
+                        if calibrationModel.jevScoreCandidate != nil { calibrationModel.applyJevScore() }
                         calibrationModel.saveReference(prepareLiveImpact:true)
+                        guard calibrationModel.hasImpactReference else { return }
                         lab.acceptBoardSetup(setup,cameraID:selected)
                         if boardReview.canChangeSource {
                             boardReview.setLive()
@@ -612,7 +614,8 @@ struct ThreeLabView: View {
                         }
                         showCalibration=false
                     }.buttonStyle(.borderedProminent)
-                     .disabled(calibrationModel.reviewedSetup==nil || !lab.canCalibrate(selected))
+                     .disabled(calibrationModel.reviewedSetup==nil || !lab.canCalibrate(selected) ||
+                               (calibrationModel.jevScoreCandidate==nil && calibrationModel.scoreRegion==nil))
                 }.padding([.top,.trailing],12)
                 BoardReviewView(model:calibrationModel,calibrationOnly:true)
             }.frame(minWidth:940,minHeight:565)
@@ -623,12 +626,18 @@ struct ThreeLabView: View {
             VStack {
                 HStack {
                     Spacer()
-                    Button("3台の録画を開始") { lab.begin(cameraID:selected) }.disabled(!lab.canStart || !boardReview.live)
+                    Button("3台の録画を開始") {
+                        guard boardReview.impactStartIssue==nil else { return }
+                        lab.begin(cameraID:selected)
+                    }.disabled(!lab.canStart || boardReview.impactStartIssue != nil)
                     Button("停止して回収") { lab.stop() }.disabled(!lab.canStop)
                     Text(lab.status).lineLimit(1)
                     if lab.state != nil { Text("ライブ骨格 (lab.livePoseReceipts) 件").monospacedDigit() }
                     Button("閉じる") { showBoard=false }.padding(.trailing,12)
                 }.padding(.top,10)
+                if lab.state==nil,let issue=boardReview.impactStartIssue {
+                    Text("録画前："+issue).font(.callout).foregroundStyle(.orange)
+                }
                 BoardReviewView(model:boardReview,afterSourceChange:{ lab.recorder.boardFeed.setActive($0) },
                     synchronizedFolder:lab.directory, livePoseAt:{ lab.livePose(near:$0) },
                     recording:lab.state != nil)

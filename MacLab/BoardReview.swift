@@ -53,6 +53,16 @@ import UniformTypeIdentifiers
     private var lastScoreSample = -Double.infinity
     private var scoreGeneration=UUID()
     private var scoreMisses=0
+    private var lastGoodScoreAt:Double?
+    @Published private(set) var scoreReadable=false
+    var hasImpactReference:Bool { impactClear != nil && impactSetup != nil }
+    var impactStartIssue:String? {
+        if !live { return "盤面カメラのライブ映像を開いてください。" }
+        if !hasImpactReference { return "矢のない盤面で補正を確定してください。" }
+        if scoreRegion==nil { return "得点枠を設定してください。緑の枠は［適用］で確定します。" }
+        if !scoreReadable { return "得点が安定して読めるまで録画は始まりません。" }
+        return nil
+    }
     @Published private(set) var impactPreviewPoint:BoardPoint?
     @Published private(set) var impactPreviewText:String?
     private var impactClear:ImpactSlice?
@@ -64,6 +74,7 @@ import UniformTypeIdentifiers
     private var lastStableScoreAt:Double?
     private var impactJob=UUID()
     private var impactComputing=false
+    private var waitingForTiming=false
     private let impactWorker=DispatchQueue(label:"board.impact.detect",qos:.utility)
 
     @Published private(set) var visionBusy=false
@@ -277,7 +288,8 @@ import UniformTypeIdentifiers
     func armImpactPreview() -> LiveImpactConfig? {
         resetImpactReview();visionHint=nil
         impactPending=nil
-        lastStableScoreAt=nil
+        lastStableScoreAt=scoreReadable ? lastGoodScoreAt : nil
+        waitingForTiming=lastStableScoreAt != nil
         impactFrames.removeAll()
         impactPreviewPoint=nil
         impactPreviewText=nil
@@ -286,13 +298,14 @@ import UniformTypeIdentifiers
         guard live,impactClear != nil,let cfg=impactSetup else {
             impactPreviewText="着弾保留：空の盤面の基準を取得できませんでした。";return nil
         }
-        impactPreviewText=scoreRegion==nil ? "着弾待機：得点枠が未設定です。" : "着弾待機：得点欄の初期値を確認中。"
+        impactPreviewText=waitingForTiming ? "着弾待機：盤面の比較用映像を準備中。" : "着弾待機：得点欄の初期値を確認中。"
         impactStream=cfg
         return cfg
     }
 
     func stopImpactPreview() {
         impactStream=nil
+        waitingForTiming=false
         impactFrames.removeAll()
         if impactPending != nil { impactPreviewText="着弾保留：停止までに投球後のフレームが揃いませんでした。" }
         impactPending=nil
@@ -305,9 +318,11 @@ import UniformTypeIdentifiers
         let previousRead=lastStableScoreAt
         lastStableScoreAt=event.observedAt
         guard let previousRead else {
-            impactPreviewText="着弾待機：合計 \(event.displayedTotal) 点を基準に、次の得点更新を待っています。"
+            waitingForTiming=true
+            impactPreviewText="着弾待機：盤面の比較用映像を準備中。"
             return // Initial total is not a throw.
         }
+        waitingForTiming=false
         visionImpact=nil;hasVisionImpact=false
         _ = visionLifetime.startEvent()
         impactTotal=event.displayedTotal
@@ -329,6 +344,10 @@ import UniformTypeIdentifiers
         impactFrames.append(sample)
         impactFrames.removeAll { sample.t-$0.t>LiveImpactEstimator.retention }
         if impactFrames.count>150 { impactFrames.removeFirst(impactFrames.count-150) }
+        if waitingForTiming,let first=impactFrames.first?.t,sample.t-first>=1.65,let total=scoreboardTotal {
+            waitingForTiming=false
+            impactPreviewText="着弾待機：合計 \(total) 点。次の得点更新を待っています。"
+        }
         guard !impactComputing,let at=impactPending,sample.t>=at+LiveImpactEstimator.wait else { return }
         impactPending=nil
         let generation=impactJob, history=impactFrames, ticket=visionLifetime.current, total=impactTotal
@@ -378,7 +397,7 @@ import UniformTypeIdentifiers
         scores=ScoreTransitions()
         lastScoreSample = -Double.infinity
         scoreboardTotal=nil
-        scoreMisses=0
+        scoreMisses=0;scoreReadable=false;lastGoodScoreAt=nil
         scoreboardText=scoreRegion==nil ? "得点欄を設定すると、表示中の合計を読み取ります。" : "得点欄の読み取り中。"
     }
 
@@ -401,7 +420,10 @@ import UniformTypeIdentifiers
                     self.scoreboardTotal=event.displayedTotal
                     self.scoreImpact(event)
                 }
+                if let value,value==self.scoreboardTotal { self.lastGoodScoreAt=seconds }
                 self.scoreMisses=value==nil ? self.scoreMisses+1 : 0
+                let fresh=self.lastGoodScoreAt.map { seconds-$0<=0.5 } ?? false
+                if fresh != self.scoreReadable { self.scoreReadable=fresh }
                 if self.scoreMisses>=5 {
                     self.scoreboardText=self.scoreboardTotal==nil ? "得点欄を読めません。" : "得点欄を読めません。最後の読取値を表示しています。"
                 }
@@ -923,7 +945,6 @@ struct BoardReviewView: View {
                 Text("実得点は手入力。姿勢の照合は着弾前の候補で、リリース時刻や測定精度を保証しません。").font(.caption).foregroundStyle(.secondary)
             }
         }.padding(18)
-         .onChange(of:recording) { _,active in if active { model.resetScoreReading() } }
     }
 
     private var imagePanel: some View {
