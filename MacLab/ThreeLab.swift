@@ -12,6 +12,9 @@ final class ThreeControl: ObservableObject {
     @Published private(set) var images: [LabSlot: CGImage] = [:]
     @Published private(set) var state: ThreeRun?
     @Published private(set) var directory: URL?
+    @Published private(set) var livePoseReceipts = 0
+    private var liveOrigin:Double?
+    private var liveSamples: [LabSlot:[BoardLiveSample]] = [:]
     @Published private(set) var cameraReady = false
     @Published private(set) var cameraBusy = false
     @Published private(set) var boardSetup:BoardSetupSnapshot?
@@ -182,6 +185,21 @@ final class ThreeControl: ObservableObject {
         if m.kind == "preview-on" { preview.insert(slot); return }
         if m.kind == "preview-off" { preview.remove(slot); images.removeValue(forKey:slot); return }
         guard let id = m.id else { return }
+        if m.kind == "live-pose" {
+            guard let run=state,run.id==id,run.fullyConfirmed,recording,!stopping,
+                  let remote=m.a,let clock=clocks[slot],let packet=m.pose,
+                  packet.count<=6,Set(packet.map(\.i)).count==packet.count,packet.allSatisfy(\.valid) else { return }
+            let at=remote-clock.remote_minus_mac_s
+            let now=LabClock.now
+            guard at.isFinite,at >= run.due-0.2, at <= now+0.25, at >= now-1,
+                  at > (liveSamples[slot]?.last?.macS ?? -.infinity) else { return }
+            let joints=packet.map { BoardPoseJoint(i:$0.i,x:Double($0.x),y:Double($0.y),z:0,
+                visibility:$0.v.map(Double.init),presence:$0.p.map(Double.init)) }
+            liveSamples[slot,default:[]].append(.init(macS:at,joints:joints))
+            if liveSamples[slot,default:[]].count>300 { liveSamples[slot]?.removeFirst() }
+            livePoseReceipts += 1
+            return
+        }
         if m.kind == "pong", let t0 = pings[slot]?.removeValue(forKey:id), let b = m.b, let c = m.c,
            state == nil {
             let now = LabClock.now
@@ -196,6 +214,17 @@ final class ThreeControl: ObservableObject {
         if m.kind == "rejected" || m.kind == "failed" {
             if !recording { abort("準備できない端末があるため開始しませんでした") }
             else { stop(); status = slot.title + "が収録を完了できませんでした。保存できたファイルは残します。" }
+        }
+    }
+
+    func livePose(near impactS:Double) -> [BoardPoseLink] {
+        guard impactS.isFinite,let origin=liveOrigin else { return [] }
+        return LabSlot.allCases.flatMap { slot in
+            (liveSamples[slot] ?? []).filter { impactS-$0.macS >= 0 && impactS-$0.macS <= 0.85 }.map {
+                .init(device:slot.rawValue,estimatedMacTimeS:$0.macS,
+                      millisecondsBeforeImpact:(impactS-$0.macS)*1000,frame:.init(
+                        t_ms:Int((($0.macS-origin)*1000).rounded()),joints:$0.joints))
+            }
         }
     }
 
@@ -214,6 +243,7 @@ final class ThreeControl: ObservableObject {
             let encoder = JSONEncoder(); encoder.outputFormatting = [.prettyPrinted,.sortedKeys]
             try encoder.encode(manifest).write(to:folder.appendingPathComponent("three-sync-request.json"),options:.atomic)
         } catch { status = "収録フォルダを作成できませんでした"; return }
+        liveSamples=[:];livePoseReceipts=0;liveOrigin=due
         state = .init(id:id,due:due); directory = folder; images = [:]; received = []; offered = []
         sequence = id; stopping = false; recording = false
         for slot in LabSlot.allCases {
@@ -366,8 +396,14 @@ struct ThreeLabView: View {
                 }
             }
             HStack {
-                Button("3台の録画を開始") { lab.begin(cameraID:selected) }
-                    .buttonStyle(.borderedProminent).disabled(!lab.canStart)
+                Button("3台の録画を開始") {
+                    if boardReview.canChangeSource && !boardReview.live {
+                        boardReview.setLive()
+                        if let setup=lab.boardSetup { boardReview.useSetup(setup,referenceFrom:calibrationModel) }
+                    }
+                    showBoard=true
+                    lab.begin(cameraID:selected)
+                }.buttonStyle(.borderedProminent).disabled(!lab.canStart || (!boardReview.live && !boardReview.canChangeSource))
                 Button("停止して回収") { lab.stop() }.disabled(!lab.canStop)
                 Button("時計差を再計測") { lab.sync() }.disabled(lab.state != nil || lab.connected.isEmpty)
                 Button(lab.boardSetup == nil ? "盤面を補正…" : "盤面を補正し直す…") { openCalibration() }
@@ -381,7 +417,7 @@ struct ThreeLabView: View {
             Text(lab.boardSetup == nil ? "録画前：盤面カメラを準備し、［盤面を補正…］で確認してください。" : "盤面補正済み。カメラやボードを動かしたら補正し直してください。")
                 .font(.callout)
             Text(lab.status)
-            Text("iPadの完全バックグラウンド撮影・3台のライブ解析は未対応。").font(.footnote).foregroundStyle(.secondary)
+            Text("録画中は着弾を手動指定して骨格を照合。iPadの完全なバックグラウンド撮影には非対応。").font(.footnote).foregroundStyle(.secondary)
             Spacer()
         }.padding(24)
         .onChange(of:selected) { _,_ in lab.invalidateBoardSetup() }
@@ -411,13 +447,15 @@ struct ThreeLabView: View {
             VStack {
                 HStack {
                     Spacer()
-                    Button("3台の録画を開始") { lab.begin(cameraID:selected) }.disabled(!lab.canStart)
+                    Button("3台の録画を開始") { lab.begin(cameraID:selected) }.disabled(!lab.canStart || !boardReview.live)
                     Button("停止して回収") { lab.stop() }.disabled(!lab.canStop)
                     Text(lab.status).lineLimit(1)
+                    if lab.state != nil { Text("ライブ骨格 (lab.livePoseReceipts) 件").monospacedDigit() }
                     Button("閉じる") { showBoard=false }.padding(.trailing,12)
                 }.padding(.top,10)
                 BoardReviewView(model:boardReview,afterSourceChange:{ lab.recorder.boardFeed.setActive($0) },
-                    synchronizedFolder: lab.directory)
+                    synchronizedFolder:lab.directory, livePoseAt:{ lab.livePose(near:$0) },
+                    recording:lab.state != nil)
             }.frame(minWidth:1000,minHeight:690)
              .onReceive(lab.recorder.boardFeed.$latest) { boardReview.incoming($0) }
              .onAppear { if boardReview.live { lab.recorder.boardFeed.setActive(true) } }

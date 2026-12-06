@@ -86,6 +86,7 @@ enum CaptureLayout: String, Equatable {
 struct AlignedPreview {
     let image: CGImage
     let joints: [Joint]
+    let captureHostS: Double?
 }
 
 final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBufferDelegate {
@@ -600,12 +601,12 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
                         capturedTake.appendPose(points,latency:latency,ticket:ticket)
                     }
                     DispatchQueue.main.async {
-                        self.preview = previewImage.map { AlignedPreview(image: $0, joints: points) }
+                        self.preview = previewImage.map { AlignedPreview(image: $0, joints: points,captureHostS:host) }
                     }
                 case .failure(let error):
                     if let capturedTake, self.take === capturedTake { capturedTake.info.pose_errors += 1 }
                     DispatchQueue.main.async {
-                        self.preview = previewImage.map { AlignedPreview(image: $0, joints: []) }
+                        self.preview = previewImage.map { AlignedPreview(image: $0, joints: [],captureHostS:host) }
                     }
                     if self.callbacks == 0 { self.report(error) }
                 }

@@ -38,6 +38,18 @@ import Foundation
             fatalError("accepted invalid calibration")
         } catch is BoardError { }
         let joint=BoardPoseJoint(i:16,x:0.5,y:0.7,z:0,visibility:0.9,presence:0.9)
+        precondition(BoardLiveFeedback.text([]).contains("揃って"))
+        let clipped=BoardPoseJoint(i:16,x:0.98,y:0.5,z:0,visibility:0.9,presence:0.9)
+        let links=[joint,clipped].enumerated().map { i,j in
+            BoardPoseLink(device:"iphone",estimatedMacTimeS:102+Double(i),millisecondsBeforeImpact:90,
+                          frame:.init(t_ms:i*100,joints:[j]))
+        }
+        precondition(BoardLiveFeedback.text(links).contains("画面端"))
+        let wire=LabMessage(kind:"live-pose",id:UUID(),a:102,pose:[.init(i:16,x:0.98,y:0.5,v:0.9,p:0.9)])
+        let bytes=try JSONEncoder().encode(wire)
+        precondition(bytes.count<2048)
+        let decoded=try JSONDecoder().decode(LabMessage.self,from:bytes)
+        precondition(decoded.pose?.first?.valid == true)
         let phone=BoardPoseSequence(device:"iphone",videoZeroOnMacS:0.2,frames:
             [600,700,850,900].map { .init(t_ms:$0,joints:[joint]) })
         let pad=BoardPoseSequence(device:"ipad",videoZeroOnMacS:-0.2,frames:

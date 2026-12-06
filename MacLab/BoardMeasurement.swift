@@ -169,6 +169,25 @@ struct BoardPoseLink: Codable {
     let millisecondsBeforeImpact: Double
     let frame: BoardPoseFrame
 }
+struct BoardLiveSample {
+    let macS:Double
+    let joints:[BoardPoseJoint]
+}
+
+enum BoardLiveFeedback {
+    static func text(_ links:[BoardPoseLink]) -> String {
+        guard !links.isEmpty else { return "姿勢データがまだ揃っていません。端末の接続と画角を確認してください。" }
+        let wrists=links.compactMap { l in l.frame.joints.first { $0.i==16 } }
+        let visible=wrists.filter { ($0.visibility ?? 0)>=0.5 && ($0.presence ?? 0)>=0.5 &&
+            (0...1).contains($0.x) && (0...1).contains($0.y) }
+        if visible.count<2 { return "投球直前の右手首を追えていません。腕が隠れない角度を試してください。" }
+        if visible.contains(where: { $0.x<0.08 || $0.x>0.92 || $0.y<0.08 || $0.y>0.92 }) {
+            return "右手首が画面端に近いです。投げる方向に余白を足すと比較しやすくなります。"
+        }
+        return "右手首を追えています。フォームの良し悪しはこの計測だけでは判定しません。"
+    }
+}
+
 struct BoardPoseSequence {
     let device: String
     let videoZeroOnMacS: Double

@@ -25,6 +25,7 @@ import UniformTypeIdentifiers
     @Published var source="未選択"
     @Published var poseSources=0
     @Published var baselineReady=false
+    @Published var liveFeedback: String?
     private var gen: AVAssetImageGenerator?
     private var task: Task<Void,Never>?
     private var poses=[BoardPoseSequence]()
@@ -135,7 +136,7 @@ import UniformTypeIdentifiers
     func clearCalibration() {
         guard throwsLog.isEmpty else { status="この計測には既に投球があります。変更する場合は別の盤面ウインドウを使ってください。"; return }
         revision=UUID();points=[]; calibration=nil; current=nil; straight=nil; reference=nil
-        lastCandidate=nil; candidate=nil; candidateTime=nil;candidateSince=nil;baselineReady=false; impact=nil; lastTipFrame=nil
+        lastCandidate=nil; candidate=nil; candidateTime=nil;candidateSince=nil;baselineReady=false; impact=nil; lastTipFrame=nil;liveFeedback=nil
     }
 
     func pick(_ point: BoardPoint) {
@@ -196,14 +197,17 @@ import UniformTypeIdentifiers
         if impact != nil { status="この映像フレームの時刻を着弾の目安にしました。" }
     }
 
-    func add(_ kind: BoardThrow.Kind) {
+    func add(_ kind: BoardThrow.Kind, livePoseAt: ((Double)->[BoardPoseLink])? = nil) {
         guard !throwsLog.contains(where:{$0.round==round && $0.slot==slot}) else { status="そのラウンド・投順は記録済みです。"; return }
         let scoreText=observed.trimmingCharacters(in:.whitespacesAndNewlines)
         let score=Int(scoreText)
         guard scoreText.isEmpty || score != nil else { status="実得点は整数を入力してください。"; return }
         let hit=kind == .hit ? landing : nil
         do {
-            let pair=impact.map { t in poses.flatMap { $0.preceding(t) } } ?? []
+            let liveImpact=live ? (impact ?? candidateTime) : nil
+            let tracked=liveImpact.flatMap { livePoseAt?($0) } ?? []
+            let impact=liveImpact ?? self.impact
+            let pair = tracked.isEmpty ? (impact.map { t in poses.flatMap { $0.preceding(t) } } ?? []) : tracked
             let entry=try BoardThrow(round:round,slot:slot,kind:kind,tipFrameS:kind == .hit ? lastTipFrame : nil,
                                     impactS:impact,imagePoint:kind == .hit ? current : nil,landing:hit,observedPoints:score,poses:pair)
             throwsLog.append(entry)
@@ -211,7 +215,11 @@ import UniformTypeIdentifiers
             else if round<8 { round += 1;slot=1 }
             if kind == .hit, let frame, let marked=lastTipFrame, abs(frame.seconds-marked)<0.5,
                reference != nil, let next=BoardChangeDetector.luma(frame.image) { reference=next }
-            current=nil; observed=""; lastTipFrame=nil; impact=nil; candidate=nil;lastCandidate=nil
+            current=nil; observed=""; lastTipFrame=nil; self.impact=nil; candidate=nil;lastCandidate=nil
+            if live {
+                let phone=tracked.filter { $0.device=="iphone" }
+                liveFeedback = liveImpact == nil ? "着弾時刻が未指定のため、フォームは照合していません。" : BoardLiveFeedback.text(phone)
+            }
             candidateTime=nil;candidateSince=nil
             status="R\(entry.round)・第\(entry.slot)投を登録。\(pair.isEmpty ? "姿勢の紐づけなし。" : "着弾前の姿勢 \(pair.count) フレームを紐づけ。")"
         } catch { status=error.localizedDescription }
@@ -302,6 +310,8 @@ struct BoardReviewView: View {
     var afterSourceChange: ((Bool)->Void)? = nil
     var synchronizedFolder: URL? = nil
     var calibrationOnly=false
+    var livePoseAt: ((Double)->[BoardPoseLink])? = nil
+    var recording=false
     @State private var zoom=1.0
     @State private var pan=CGSize.zero
 
@@ -311,10 +321,10 @@ struct BoardReviewView: View {
                 Text(calibrationOnly ? "録画前の盤面補正" : "盤面・投球の計測").font(.title.bold())
                 if !calibrationOnly {
                     if let afterSourceChange {
-                        Button("盤面カメラのライブ映像") { model.setLive();afterSourceChange(model.live) }
+                        Button("盤面カメラのライブ映像") { model.setLive();afterSourceChange(model.live) }.disabled(recording)
                     }
-                    Button("盤面動画を開く…") { model.choose(session:false);afterSourceChange?(model.live) }
-                    Button("3台の収録を開く…") { model.choose(session:true);afterSourceChange?(model.live) }
+                    Button("盤面動画を開く…") { model.choose(session:false);afterSourceChange?(model.live) }.disabled(recording)
+                    Button("3台の収録を開く…") { model.choose(session:true);afterSourceChange?(model.live) }.disabled(recording)
                 }
                 Text(model.source).foregroundStyle(.secondary)
             }
@@ -355,7 +365,7 @@ struct BoardReviewView: View {
                     }
                     if model.impact != nil { Text("着弾時刻あり").foregroundStyle(.green) }
                 }
-                Button("補正をやり直す") { model.clearCalibration() }.disabled(!model.throwsLog.isEmpty)
+                Button("補正をやり直す") { model.clearCalibration() }.disabled(!model.throwsLog.isEmpty || recording)
             }
             if calibrationOnly {
                 Text("盤面に何も刺さっていない状態で、外周とブルが合うことを見て確認してください。")
@@ -365,16 +375,17 @@ struct BoardReviewView: View {
                     Text("\(hit.sector)  ·  \(hit.estimatedPoints.map { "\($0)点（推定）" } ?? "推定点は保留")  ·  ブルから \(hit.distanceMM,format:.number.precision(.fractionLength(1))) mm")
                         .font(.title3.bold()).monospacedDigit()
                 }
+                if let feedback=model.liveFeedback { Text(feedback).font(.callout.bold()) }
                 HStack {
                     Stepper("R\(model.round)",value:$model.round,in:1...8).fixedSize()
                     Stepper("第\(model.slot)投",value:$model.slot,in:1...3).fixedSize()
                     TextField("実得点（任意）",text:$model.observed).frame(width:100)
-                    Button("着弾を登録") { model.add(.hit) }.disabled(model.landing==nil)
+                    Button("着弾を登録") { model.add(.hit,livePoseAt:livePoseAt) }.disabled(model.landing==nil)
                     Button("盤外・弾かれ") { model.add(.miss) }.disabled(model.frame==nil)
                     Button("不明として記録") { model.add(.unknown) }.disabled(model.frame==nil)
                     Button("1投取り消す") { model.undo() }.disabled(model.throwsLog.isEmpty)
                     Button("JSONを書き出す…") { model.export() }.disabled(model.throwsLog.isEmpty)
-                    if let synchronizedFolder,model.live {
+                    if let synchronizedFolder,model.live,!recording {
                         Button("回収した姿勢を照合") { model.linkCompletedRecording(synchronizedFolder) }
                     }
                 }
