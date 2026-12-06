@@ -29,6 +29,10 @@ import Foundation
         precondition(off.estimatedPoints==0)
         let boundary=try c.measure(project(0,-0.55))
         precondition(boundary.nearBoundary && boundary.estimatedPoints==nil)
+        let six=project(0.7,0)
+        precondition(c.canMatchObservedScore(6,at:six) && !c.canMatchObservedScore(13,at:six))
+        precondition(c.canMatchObservedScore(20,at:project(0,-0.55)))
+        precondition(c.canMatchObservedScore(60,at:project(0,-0.55)))
         let proposal=BoardImpactProposal(id:UUID(),imagePoint:project(0,-0.55),landing:boundary,
              tipFrameS:10.7,opticalImpactS:nil,scoreObservedAtS:10.3,observedPoints:17)
         let confirmed=try proposal.confirmed(round:1,slot:1,poses:[])

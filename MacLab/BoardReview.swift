@@ -269,7 +269,8 @@ import UniformTypeIdentifiers
             let disposition=visionLifetime.disposition(evidence.ticket)
             guard live,disposition != .expired else { return }
             let message:String
-            if let point,let landing=try? snapshot.measure(point) {
+            if let point,let landing=try? snapshot.measure(point),
+               let observed=evidence.delta,snapshot.canMatchObservedScore(observed,at:point) {
                 if disposition == .current { impactPreviewPoint=point }
                 if let delta=evidence.delta,impactProposals.count<24,
                    !impactProposals.contains(where:{$0.id==evidence.ticket.event}) {
@@ -278,7 +279,8 @@ import UniformTypeIdentifiers
                     impactProposals.sort { $0.scoreObservedAtS < $1.scoreObservedAtS }
                 }
                 message=String(format:"Jev補助候補：ブルから約 %.0f mm（未確認）",landing.distanceMM)
-            } else { message=note }
+            } else if point != nil { message="DARTSLIVEの得点と位置が一致せず保留。" }
+            else { message=note }
             visionResults.append(.init(id:evidence.ticket.event,text:"合計 \(evidence.total) 点の投球 · "+message))
             if visionResults.count>4 { visionResults.removeFirst(visionResults.count-4) }
         }
@@ -300,10 +302,12 @@ import UniformTypeIdentifiers
             guard live,disposition != .expired else { return }
             let message:String
             if let index=options.firstIndex(where:{$0.id==verdict.candidate}),
+               let observed=evidence.delta,snapshot.canMatchObservedScore(observed,at:evidence.points[index]),
                let landing=try? snapshot.measure(evidence.points[index]) {
                 if disposition == .current { impactPreviewPoint=evidence.points[index] }
                 message=String(format:"AI補助候補：ブルから約 %.0f mm（未確認）",landing.distanceMM)
-            } else { message=verdict.status+" 着弾は保留。" }
+            } else if verdict.candidate != nil { message="DARTSLIVEの得点と位置が一致せず保留。" }
+            else { message=verdict.status+" 着弾は保留。" }
             visionResults.append(.init(id:evidence.ticket.event,text:"合計 \(evidence.total) 点の投球 · "+message))
             if visionResults.count>4 { visionResults.removeFirst(visionResults.count-4) }
         }
@@ -390,8 +394,11 @@ import UniformTypeIdentifiers
                 guard let self else { return }
                 self.impactComputing=false
                 guard self.impactJob==generation,self.live else { return }
-                self.impactPreviewPoint=point
-                if let point,let landing=try? self.calibration?.measure(point) {
+                let validated=point.flatMap { candidate in
+                    delta.flatMap { d in self.calibration?.canMatchObservedScore(d,at:candidate)==true ? candidate : nil }
+                }
+                self.impactPreviewPoint=validated
+                if let point=validated,let landing=try? self.calibration?.measure(point) {
                     let label=primary?.stable==nil ? "着弾候補（羽＋画像差分）" : "着弾候補"
                     self.impactPreviewText=String(format:"%@：ブルから約 %.0f mm（未確認）",label,landing.distanceMM)
                     if let ticket,let delta,let representative=lime?.after ?? history.first(where:{$0.t>=at+0.55}),
@@ -419,6 +426,9 @@ import UniformTypeIdentifiers
                         let window=history.filter { $0.t>=at-1.23 && $0.t<=at+1.63 }
                         self.visionImpact=(pre,post,cfg,pts,ticket,total,at,window,clear,lime?.flight,delta,motion);self.hasVisionImpact=true
                         if lime != nil { self.impactPreviewText="黄緑の羽の出現を確認。先端は未確定。Jevで探索できます。" }
+                    }
+                    if point != nil,let delta {
+                        self.impactPreviewText="着弾保留：推定位置がDARTSLIVEの実得点 \(delta) 点と一致しません。"
                     }
                 }
             }

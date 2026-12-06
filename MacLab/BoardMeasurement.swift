@@ -128,6 +128,30 @@ struct BoardCalibration: Codable {
                             sector:band, estimatedPoints:(nearRing || nearSector) ? nil : nominal,
                             nearBoundary:nearRing || nearSector)
     }
+
+    /// The electronic board is authoritative. A camera candidate near a wire
+    /// may match either side; a conflicting unambiguous candidate must not be recorded.
+    func canMatchObservedScore(_ score:Int,at point:BoardPoint)->Bool {
+        guard let landing=try? measure(point) else { return false }
+        if let estimate=landing.estimatedPoints { return estimate==score }
+        guard let center=map.transform(point) else { return false }
+        func nominal(_ label:String)->Int? {
+            if label=="SB" || label=="DB" { return 50 }
+            if label=="OFF" { return 0 }
+            guard let value=Int(label.dropFirst()) else { return nil }
+            return value*(label.first=="T" ? 3 : label.first=="D" ? 2 : 1)
+        }
+        if nominal(landing.sector)==score { return true }
+        for mm in [1.5,3.0] {
+            for sector in 0..<24 {
+                let angle=Double(sector)*(.pi/12), r=2*mm/diameterMM
+                let q=BoardPoint(x:center.x+r*cos(angle),y:center.y+r*sin(angle))
+                if let p=map.sourcePoint(q),let nearby=try? measure(p),nominal(nearby.sector)==score { return true }
+            }
+        }
+        return false
+    }
+
 }
 
 struct BoardSetupSnapshot: Codable {
