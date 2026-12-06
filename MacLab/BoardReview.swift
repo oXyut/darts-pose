@@ -43,6 +43,56 @@ import UniformTypeIdentifiers
     private var revision=UUID()
     private let worker=DispatchQueue(label:"board.rectification",qos:.userInitiated)
     private let warp=BoardWarp()
+    @Published private(set) var scoreRegion:ScoreRegion?
+    @Published private(set) var scoreboardTotal:Int?
+    @Published private(set) var scoreboardText="得点欄を設定すると、表示中の合計を読み取ります。"
+    private let scoreQueue=DispatchQueue(label:"board.score.read",qos:.utility)
+    private let scoreOCR=ScoreReader()
+    private var scores=ScoreTransitions()
+    private var scoreReading=false
+    private var lastScoreSample = -Double.infinity
+    private var scoreGeneration=UUID()
+    private var scoreMisses=0
+
+    func setScoreRegion(_ region:ScoreRegion?) {
+        scoreRegion=region
+        resetScoreReading()
+    }
+
+    func resetScoreReading() {
+        scoreGeneration=UUID()
+        scores=ScoreTransitions()
+        lastScoreSample = -Double.infinity
+        scoreboardTotal=nil
+        scoreMisses=0
+        scoreboardText=scoreRegion==nil ? "得点欄を設定すると、表示中の合計を読み取ります。" : "得点欄の読み取り中。"
+    }
+
+    private func readScore(_ frame:BoardVideoFrame) {
+        guard let region=scoreRegion,!scoreReading,
+              frame.seconds-lastScoreSample>=0.19,
+              let crop=region.crop(frame.image) else { return }
+        scoreReading=true
+        lastScoreSample=frame.seconds
+        let generation=scoreGeneration
+        let seconds=frame.seconds
+        let reader=scoreOCR
+        scoreQueue.async { [weak self] in
+            let value=reader.read(crop)
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.scoreReading=false
+                guard self.scoreGeneration==generation,self.live else { return }
+                if let event=self.scores.accept(value,at:seconds) {
+                    self.scoreboardTotal=event.displayedTotal
+                }
+                self.scoreMisses=value==nil ? self.scoreMisses+1 : 0
+                if self.scoreMisses>=5 { self.scoreboardText="得点欄を読めません。最後の読取値を表示しています。" }
+                else if self.scoreboardTotal != nil { self.scoreboardText="得点表示から読取。投球への割り当てはまだ行いません。" }
+            }
+        }
+    }
+
     var landing: BoardLanding? { current.flatMap { p in calibration.flatMap { try? $0.measure(p) } } }
     var canChangeSource: Bool { throwsLog.isEmpty }
     var reviewedSetup: BoardSetupSnapshot? {
@@ -56,6 +106,7 @@ import UniformTypeIdentifiers
         points=setup.calibration.landmarks
         diameter=setup.calibration.diameterMM
         calibration=setup.calibration
+        setScoreRegion(model.scoreRegion)
         reference=model.reference
         baselineReady=reference != nil
         status="収録前に確認した補正を適用しました。"
@@ -78,6 +129,7 @@ import UniformTypeIdentifiers
         if !session { p.allowedContentTypes=[.movie] }
         guard p.runModal() == .OK,let url=p.url else { return }
         live=false
+        setScoreRegion(nil)
         clearCalibration()
         frame=nil; poses=[]; poseSources=0
         let video=session ? url.appendingPathComponent("mac.mov") : url
@@ -117,6 +169,7 @@ import UniformTypeIdentifiers
     func incoming(_ image: BoardVideoFrame?) {
         guard live, let image else { return }
         frame=image
+        readScore(image)
         if autoRequested,image.seconds>=autoNextFrameAfter { autoRequested=false; detect(on:image) }
         process(image.image,seconds:image.seconds)
     }
@@ -368,6 +421,8 @@ struct BoardReviewView: View {
     var recording=false
     @State private var zoom=1.0
     @State private var pan=CGSize.zero
+    @State private var pickingScore=false
+    @State private var firstScoreCorner:BoardPoint?
 
     var body:some View {
         VStack(alignment:.leading,spacing:10) {
@@ -427,6 +482,20 @@ struct BoardReviewView: View {
                     Button("補正をやり直す") { model.clearCalibration() }.disabled(!model.throwsLog.isEmpty || recording)
                 }
             }
+            if model.live {
+                HStack {
+                    Button(pickingScore ? "範囲指定をやめる" : "得点欄を設定") {
+                        pickingScore.toggle(); firstScoreCorner=nil
+                        if pickingScore { zoom=1; pan = .zero }
+                    }.disabled(model.frame==nil)
+                    if let total=model.scoreboardTotal {
+                        Text("DARTSLIVE 合計 \(total) 点").bold().monospacedDigit()
+                    }
+                    Text(pickingScore
+                         ? (firstScoreCorner==nil ? "数字の左上をクリック" : "数字の右下をクリック")
+                         : model.scoreboardText).font(.caption)
+                }
+            }
             if calibrationOnly {
                 Text("盤面に何も刺さっていない状態で、外周とブルが合うことを見て確認してください。")
                 Text(model.status).font(.callout)
@@ -466,6 +535,7 @@ struct BoardReviewView: View {
                 Text("実得点は手入力。姿勢の照合は着弾前の候補で、リリース時刻や測定精度を保証しません。").font(.caption).foregroundStyle(.secondary)
             }
         }.padding(18)
+         .onChange(of:recording) { _,active in if active { model.resetScoreReading() } }
     }
 
     private var imagePanel: some View {
@@ -507,6 +577,12 @@ struct BoardReviewView: View {
                             let at=viewPoint(p,f)
                             dot(c,at,i==4 ? .cyan : .mint, i==4 ? 6 : 3)
                         }
+                        if let rect=model.scoreRegion?.rect {
+                            let mark=CGRect(x:f.minX+rect.minX*f.width,y:f.minY+rect.minY*f.height,
+                                            width:rect.width*f.width,height:rect.height*f.height)
+                            c.stroke(Path(mark),with:.color(.orange),style:.init(lineWidth:1.5,dash:[4,2]))
+                        }
+                        if let first=firstScoreCorner { dot(c,viewPoint(first,f),.orange,4) }
                         if let p=model.candidate { dot(c,viewPoint(p,f),.yellow,7) }
                         if let p=model.current ?? model.lastLandingPoint { dot(c,viewPoint(p,f),.pink,5) }
                     }.allowsHitTesting(false)
@@ -520,8 +596,20 @@ struct BoardReviewView: View {
                             return
                         }
                         guard CGRect(origin:.zero,size:geo.size).contains(v.location),
-                              f.contains(v.location),!calibrationOnly else { return }
-                        model.pick(.init(x:(v.location.x-f.minX)/f.width,y:(v.location.y-f.minY)/f.height))
+                              f.contains(v.location) else { return }
+                        let point=BoardPoint(x:(v.location.x-f.minX)/f.width,y:(v.location.y-f.minY)/f.height)
+                        if pickingScore {
+                            if let first=firstScoreCorner {
+                                let rect=CGRect(x:min(first.x,point.x),y:min(first.y,point.y),
+                                    width:abs(first.x-point.x),height:abs(first.y-point.y))
+                                if let region=ScoreRegion(rect) {
+                                    model.setScoreRegion(region);pickingScore=false
+                                }
+                                firstScoreCorner=nil
+                            } else { firstScoreCorner=point }
+                            return
+                        }
+                        if !calibrationOnly { model.pick(point) }
                     })
                 } else { Text("映像待ち").foregroundStyle(.white).position(x:geo.size.width/2,y:geo.size.height/2) }
             }.frame(width:geo.size.width,height:geo.size.height)
