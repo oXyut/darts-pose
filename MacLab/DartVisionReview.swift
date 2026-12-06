@@ -11,8 +11,28 @@ struct DartVisionReview {
         let description: String
     }
 
+    private final class SessionCredential: @unchecked Sendable {
+        let lock=NSLock()
+        var value:String?
+        func read()->String? { lock.withLock { value } }
+        func set(_ newValue:String?) { lock.withLock { value=newValue } }
+    }
+    private static let sessionCredential=SessionCredential()
     static var configured: Bool { !key.isEmpty }
-    private static var key: String { ProcessInfo.processInfo.environment["POSETRACK_DECISIONS_API_KEY"] ?? "" }
+    private static var key: String {
+        sessionCredential.read() ?? ProcessInfo.processInfo.environment["POSETRACK_DECISIONS_API_KEY"] ?? ""
+    }
+    static func acceptsKey(_ candidate:String)->Bool {
+        let value=candidate.trimmingCharacters(in:.whitespacesAndNewlines)
+        return value.range(of:#"^sk-[A-Za-z0-9_-]{12,250}$"#,options:.regularExpression) != nil
+    }
+    @discardableResult
+    static func setSessionKey(_ input:String)->Bool {
+        guard acceptsKey(input) else { return false }
+        sessionCredential.set(input.trimmingCharacters(in:.whitespacesAndNewlines))
+        return true
+    }
+    static func disableForSession() { sessionCredential.set("") }
 
     private struct Answer: Decodable {
         let name: String

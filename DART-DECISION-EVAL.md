@@ -46,10 +46,10 @@ python3 tools/review-dart-vision.py --provider jev --mode impact \
 
 ### Native Mac trial
 
-- No key means no remote buttons and no requests. Opt in with a project credential
-  passed privately as the app process environment variable
-  `POSETRACK_DECISIONS_API_KEY`. Do not enter it into chat, a command argument,
-  project files, or Git. No need to set up both providers.
+- No key means no remote buttons and no requests. In the Mac app, open AI settings and
+  use the masked input to enable a project key for the running app only. The key is
+  not written to disk. Do not send it to chat or put it in scripts or Git. Developer
+  builds can also receive `POSETRACK_DECISIONS_API_KEY` in their environment.
 - Before recording, the score-box helper compares alternate trims entirely inside
   the user's rough selection. It accepts a box only after three recent local
   reads agree. It does not replace DARTSLIVE scoring.

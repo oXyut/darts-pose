@@ -361,6 +361,9 @@ struct ThreeLabView: View {
     @State private var selected = ""
     @State private var showBoard = false
     @State private var showCalibration = false
+    @State private var showAISettings = false
+    @State private var aiKeyInput = ""
+    @State private var aiEnabled = DartVisionReview.configured
     @StateObject private var boardReview = BoardReviewModel()
     @StateObject private var calibrationModel = BoardReviewModel()
 
@@ -373,7 +376,12 @@ struct ThreeLabView: View {
 
     var body: some View {
         VStack(alignment:.leading,spacing:14) {
-            Text("Mac × iPhone × iPad").font(.largeTitle.bold())
+            HStack {
+                Text("Mac × iPhone × iPad").font(.largeTitle.bold())
+                Spacer()
+                Button(aiEnabled ? "AI設定…（有効）" : "AI設定…") { showAISettings=true }
+                    .disabled(lab.state != nil)
+            }
             Text("盤面1台＋フォーム2台。動画・骨格は停止後に回収。").foregroundStyle(.secondary)
             HStack {
                 Picker("盤面カメラ",selection:$selected) {
@@ -448,6 +456,27 @@ struct ThreeLabView: View {
         .onChange(of:selected) { _,_ in lab.invalidateBoardSetup() }
         .onChange(of:lab.cameraReady) { _,ready in
             if ready,!showBoard,!showCalibration,lab.canCalibrate(selected) { openCalibration() }
+        }
+        .sheet(isPresented:$showAISettings,onDismiss:{ aiKeyInput="" }) {
+            VStack(alignment:.leading,spacing:12) {
+                Text("OpenAI Decisions（試験版）").font(.title2.bold())
+                Text("キーはこの起動中だけ使い、終了時に破棄します。画像を送るのはAI確認ボタンを押したときだけです。")
+                    .fixedSize(horizontal:false,vertical:true)
+                SecureField("OpenAI APIキー",text:$aiKeyInput)
+                HStack {
+                    if aiEnabled {
+                        Button("この起動では無効にする") {
+                            DartVisionReview.disableForSession();aiKeyInput="";aiEnabled=false;showAISettings=false
+                        }
+                    }
+                    Spacer()
+                    Button("キャンセル") { showAISettings=false }.keyboardShortcut(.cancelAction)
+                    Button("この起動中だけ有効にする") {
+                        guard DartVisionReview.setSessionKey(aiKeyInput) else { return }
+                        aiKeyInput="";aiEnabled=true;showAISettings=false
+                    }.keyboardShortcut(.defaultAction).disabled(!DartVisionReview.acceptsKey(aiKeyInput))
+                }
+            }.padding(22).frame(width:480)
         }
         .sheet(isPresented:$showCalibration,onDismiss:{ lab.recorder.boardFeed.setActive(false) }) {
             VStack {

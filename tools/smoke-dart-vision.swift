@@ -25,6 +25,12 @@ import CoreGraphics
         precondition(run.disposition(first) == .earlier && run.disposition(next) == .current)
         run.invalidate()
         precondition(run.disposition(first) == .expired && run.disposition(next) == .expired)
+        precondition(!DartVisionReview.setSessionKey("not a key"))
+        precondition(DartVisionReview.setSessionKey("sk-proj-FAKE_TEST_123456789"))
+        precondition(DartVisionReview.configured)
+        DartVisionReview.disableForSession()
+        precondition(!DartVisionReview.configured)
+        print("session key validation, enable and disable passed")
         print("review lifetime: capture stopped, later event and recalibration")
         print("choice validation, abstention, score rectangles and rendered contact sheet passed; no network")
     }
