@@ -5,3 +5,41 @@
 - モデル比較は「候補なし」を残し、同じ着弾前後の盤面切り抜きと候補A–DをJevとOpenAI Decisionsに与える。スコア画面を除き、候補の正解をモデルに知らせない。得点の絞り込みあり・なしを別に比較する。候補がそもそも生成されなければ、再ランキングでは復元できない。
 - 12投（4ラウンド×3）は調整セットに混ぜない。記録項目は着弾時刻誤差、先端誤差mm、区画一致、未検出・誤検出、保留、1投ごとの遅延。正解位置は録画後に確認し、プレイ中の入力は不要。盤外・弾かれが含まれる場合は着弾なしの検出精度も別集計する。
 - [Jev](https://www.getjevai.com/docs#images) と [OpenAI Decisions](https://developers.openai.com/api/docs/guides/decisions) を別々にテストする。 `tools/probe-decision-review.py` は既定でネットワーク送信なし。外部に画像を送る際は、盤面だけの切り抜きで被写体・背景・反射がないこと、費用を確認し、明示的に `--send` を付ける。APIキーは環境変数で渡し、コードや出力に含めない。
+
+## Candidate-choice adapter for score regions and uncertain impacts
+
+`tools/review-dart-vision.py` uses the public Jev and OpenAI Decisions choice schemas.
+This is an evaluation adapter, not yet called by the Mac app.
+
+- Score-box: pass one reviewed, display-only annotated crop and up to four locally
+  generated boxes `[left,top,right,bottom]` normalized to that crop. Ask which box
+  contains only the cumulative digits. Verify stability with local OCR; do not
+  let the service infer or overwrite the score.
+- Impact: pass same-size reviewed board-only before/after PNG crops. Mark candidate
+  points `[x,y]` on the second crop, normalized to its own pixels. Do not ask
+  the service to invent coordinates when the local pipeline has no evidence.
+- Candidate JSON maps one or more of `a`, `b`, `c`, `d` to normalized geometry.
+  The adapter returns the original geometry, never model-generated coordinates.
+  Abstention, a refusal, a foreign label, or uncalibrated/low confidence yields a
+  hold. Even a high-confidence result is an unconfirmed proposal requiring local
+  evidence and review.
+- Defaults to no request. `--fixture FILE` evaluates a mock. Each explicit
+  `--send` invokes exactly one provider once; there is no automatic retry. The
+  runtime should batch hypotheses, prefer local OCR and motion as the default,
+  and track budget per session on the order of 100 calls, not one per frame.
+- If board landmarks move during dart removal, suspend localization. Recompute
+  board and score regions only after the board is clear and stable over several
+  frames; never adopt the hand/occluded frame as a clean reference.
+- No recorded clip, camera full frame, or person image is necessary to verify the
+  protocol. The two providers and two modes passed dry-run and fixture checks,
+  including abstention, refusal, bad labels, low confidence and missing keys.
+  Real quality, cost and latency are not measured by fixtures.
+
+Example (dry run, using already-reviewed annotated crops):
+
+```sh
+python3 tools/review-dart-vision.py --provider openai --mode score-box \
+  --candidates boxes.json display-annotated.png
+python3 tools/review-dart-vision.py --provider jev --mode impact \
+  --candidates tips.json before.png after-annotated.png
+```
