@@ -202,6 +202,20 @@ enum LiveImpactEstimator {
                             Int(median(points.map{Double($0.1)}).rounded())),candidates)
     }
 
+    /// Resolve a tip locally from spatially constrained frame differences. A color
+    /// patch only anchors the search; neither its center nor the score is a tip.
+    static func tipFromLime(_ input:[ImpactSlice],clear:ImpactSlice,scoreAt:Double,
+                            config:LiveImpactConfig,flight:CGRect)
+        -> (stable:BoardPoint?,candidates:[BoardPoint]) {
+        let w=CGFloat(config.w),h=CGFloat(config.h)
+        guard w>0,h>0 else { return (nil,[]) }
+        let slack=0.32*min(w,h)
+        let pixels=flight.insetBy(dx:-slack,dy:-slack).integral.intersection(CGRect(x:0,y:0,width:w,height:h))
+        guard !pixels.isNull else { return (nil,[]) }
+        let roi=CGRect(x:pixels.minX/w,y:pixels.minY/h,width:pixels.width/w,height:pixels.height/h)
+        return tipEvidence(input,clear:clear,scoreAt:scoreAt,config:config,searchBox:roi)
+    }
+
     private static func median5(_ a:UInt8,_ b:UInt8,_ c:UInt8,_ d:UInt8,_ e:UInt8)->UInt8 {
         let lo=min(a,b),hi=max(a,b), low=min(c,d),high=max(c,d)
         return max(min(max(lo,low),min(hi,high)), min(e,max(min(hi,high),max(lo,low))))

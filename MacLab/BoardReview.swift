@@ -369,16 +369,20 @@ import UniformTypeIdentifiers
         impactWorker.async { [weak self] in
             // Numeric scores do not participate in tip localization.
             let motion=LiveImpactEstimator.motion(history,scoreAt:at,config:cfg)
-            let evidence=motion.map { _ in LiveImpactEstimator.tipEvidence(history,clear:clear,scoreAt:at,config:cfg) }
-            let point=evidence?.stable
-            let lime=point==nil ? LiveImpactEstimator.persistentLime(history,scoreAt:at,config:cfg) : nil
+            let primary=motion.map { _ in LiveImpactEstimator.tipEvidence(history,clear:clear,scoreAt:at,config:cfg) }
+            let lime=primary?.stable==nil ? LiveImpactEstimator.persistentLime(history,scoreAt:at,config:cfg) : nil
+            let narrowed=lime.map { cue in
+                LiveImpactEstimator.tipFromLime(history,clear:clear,scoreAt:at,config:cfg,flight:cue.flight)
+            }
+            let point=primary?.stable ?? narrowed?.stable
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.impactComputing=false
                 guard self.impactJob==generation,self.live else { return }
                 self.impactPreviewPoint=point
                 if let point,let landing=try? self.calibration?.measure(point) {
-                    self.impactPreviewText=String(format:"着弾候補：ブルから約 %.0f mm（未確認）",landing.distanceMM)
+                    let label=primary?.stable==nil ? "着弾候補（羽＋画像差分）" : "着弾候補"
+                    self.impactPreviewText=String(format:"%@：ブルから約 %.0f mm（未確認）",label,landing.distanceMM)
                 } else {
                     if motion==nil {
                         let head=history.first?.t ?? at,tail=history.last?.t ?? at
@@ -393,7 +397,7 @@ import UniformTypeIdentifiers
                               let b=history.first(where:{$0.t>=cue+0.55}) else { return nil }
                         return (a,b)
                     }
-                    let pts=evidence?.candidates ?? []
+                    let pts=narrowed?.candidates.isEmpty==false ? (narrowed?.candidates ?? []) : (primary?.candidates ?? [])
                     if let (pre,post)=lime.map({($0.before,$0.after)}) ?? deltaPair,(!pts.isEmpty || self.hasJevKey),let ticket,let total {
                         let window=history.filter { $0.t>=at-1.23 && $0.t<=at+1.63 }
                         self.visionImpact=(pre,post,cfg,pts,ticket,total,at,window,clear,lime?.flight);self.hasVisionImpact=true
