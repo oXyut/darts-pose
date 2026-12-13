@@ -102,6 +102,14 @@ enum LabTrust {
     }
 }
 
+enum LabResourceRoute {
+    /// Reserved even with live trace receiving disabled. Never pass these
+    /// resource names to the legacy MOV / landmarks / run.json handler.
+    static func isReservedTrace(_ name: String) -> Bool {
+        name.lowercased().hasPrefix("pt-local-trace-")
+    }
+}
+
 final class LabPeer: NSObject, MCSessionDelegate, MCNearbyServiceAdvertiserDelegate, MCNearbyServiceBrowserDelegate {
     private let service = "pose-sync-lab"
     private var identity = MCPeerID(displayName: "PoseLab-" + UUID().uuidString)
@@ -126,7 +134,7 @@ final class LabPeer: NSObject, MCSessionDelegate, MCNearbyServiceAdvertiserDeleg
     }
     private func authenticated(_ p:MCPeerID) {
         advertiser?.stopAdvertisingPeer(); browser?.stopBrowsingForPeers()
-        peer = p; pairing = ""; exchange = nil; newKey = nil
+        peer = p; authenticatedResourceEpoch = UUID(); pairing = ""; exchange = nil; newKey = nil
         onReady?(true)
     }
     private func reject() {
@@ -151,6 +159,7 @@ final class LabPeer: NSObject, MCSessionDelegate, MCNearbyServiceAdvertiserDeleg
     private static let previewMagic = Data("PTPV1".utf8)
     static let previewLimit = 48 * 1024
     // Called synchronously on the main thread while the temporary resource is still valid.
+    private(set) var authenticatedResourceEpoch: UUID?
     var onFile: ((String, URL) -> Void)?
     private var isHost = false
 
@@ -175,7 +184,7 @@ final class LabPeer: NSObject, MCSessionDelegate, MCNearbyServiceAdvertiserDeleg
     func reset() {
         advertiser?.stopAdvertisingPeer(); advertiser = nil
         browser?.stopBrowsingForPeers(); browser = nil
-        peer = nil; attempt = nil; pairing = ""; nonce = nil
+        peer = nil; authenticatedResourceEpoch = nil; attempt = nil; pairing = ""; nonce = nil
         scope=nil; account=nil; reconnecting=false; secureHandshake=false
         exchange=nil; newKey=nil; sessionDeadline=UUID()
         link.disconnect()
@@ -352,12 +361,13 @@ final class LabPeer: NSObject, MCSessionDelegate, MCNearbyServiceAdvertiserDeleg
 
     func session(_ session: MCSession, didReceive stream: InputStream, withName n: String, fromPeer p: MCPeerID) { stream.close() }
     func session(_ session: MCSession, didStartReceivingResourceWithName n: String, fromPeer p: MCPeerID, with progress: Progress) {
+        if LabResourceRoute.isReservedTrace(n) { progress.cancel(); return }
         DispatchQueue.main.async {
             guard session === self.link, self.isHost, self.peer == p, progress.totalUnitCount <= 512_000_000 else { progress.cancel(); return }
         }
     }
     func session(_ session: MCSession, didFinishReceivingResourceWithName n: String, fromPeer p: MCPeerID, at localURL: URL?, withError error: Error?) {
-        guard error == nil, let localURL else { return }
+        guard !LabResourceRoute.isReservedTrace(n), error == nil, let localURL else { return }
         let deliver = {
             guard session === self.link, self.isHost, self.peer == p else { return }
             self.onFile?(n,localURL)
