@@ -7,7 +7,7 @@ final class CountUpCaptureController: ObservableObject {
     @Published private(set) var problems = [
         "実際の採点レイアウトと独立した照合値が必要です。",
         "着弾の探索範囲と、回収後の盤面補正を確認してください。",
-        "手と矢の分離を直接確認するリリース検出を接続してください。"
+        "側面端末の背景・探索範囲と、リリース時刻誤差の独立検証が必要です。"
     ]
     private var adapters: CountUpLiveAdapters?
     private var prepared: CountUpLiveSession.Preparation?

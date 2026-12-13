@@ -7,6 +7,18 @@ struct CountUpHistory {
         let points: Int
     }
 
+    struct ViewCoverage: Codable, Equatable {
+        let view: ObservationArchive.View
+        let expectedSlots: Int?
+        let savedSlots: Int
+        let documentedDrops: Int
+        let unverifiedSlots: Int
+        let lastExpectedMacSeconds: Double?
+        let lastSavedMacSeconds: Double?
+
+        var complete: Bool { expectedSlots.map { $0 > 0 && savedSlots == $0 } ?? false }
+    }
+
     struct LiveEvidence: Codable, Equatable {
         let end: String
         let independentlyAgreed: Bool
@@ -15,6 +27,12 @@ struct CountUpHistory {
         let rawBatchIDs: [UUID]
         let originalsCoverAllViews: Bool
         let captureFilesComplete: Bool
+        var coverage: [ViewCoverage]? = nil
+
+        var originalsComplete: Bool {
+            guard let coverage, coverage.count == 3, Set(coverage.map(\.view)).count == 3 else { return false }
+            return coverage.allSatisfy(\.complete)
+        }
     }
 
     struct Game: Codable, Equatable {
@@ -31,7 +49,7 @@ struct CountUpHistory {
         let live: LiveEvidence?
 
         var eligibleForCoaching: Bool {
-            reconciledTotal != nil && (live?.originalsCoverAllViews ?? true)
+            reconciledTotal != nil && (live.map { $0.captureFilesComplete && $0.originalsComplete } ?? true)
         }
     }
 

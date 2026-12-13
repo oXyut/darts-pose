@@ -123,16 +123,31 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
     private let output = AVCaptureVideoDataOutput()
     private var model: PoseLandmarker?
     private var livePoseTap: LivePosePipelineTap?
+    private var sideReleasePreparation: SideReleaseDetector.Preparation?
+
+    /// Called by the local side-camera calibration workflow while the writer is idle.
+    func setSideReleasePreparation(_ preparation: SideReleaseDetector.Preparation?) {
+        capture.async {
+            guard !LabBuildScope.diagnostics else { return }
+            if preparation != nil {
+                guard self.labID == nil, self.take == nil, !self.writing else { return }
+            }
+            self.sideReleasePreparation = preparation
+        }
+    }
 
     /// Opt in before the Count Up run is armed. The caller owns authorization and transport.
     func setLivePoseAnalysis(_ request: LivePosePipelineTap.Request?,
                              send: @escaping (LivePoseStream.Packet) -> Void,
+                             sendRelease: @escaping (SideReleaseDetector.Transition) -> Void = { _ in },
+                             sideUnavailable: @escaping () -> Void = {},
                              completed: @escaping (Bool) -> Void) {
         capture.async {
             if let request {
                 guard !LabBuildScope.diagnostics, self.active, self.labID == nil, self.take == nil,
-                      !self.writing, self.nextObservation == nil,
+                      !self.writing,
                       self.requestedCaptureFPS == LivePoseStream.framesPerSecond,
+                      request.view != .side || self.sideReleasePreparation != nil,
                       request.startSourceSeconds.isFinite, request.startSourceSeconds > LabClock.now,
                       let asset = Bundle.main.url(forResource: "pose_landmarker_lite", withExtension: "task"),
                       let modelBytes = try? Data(contentsOf: asset, options: .mappedIfSafe) else {
@@ -145,7 +160,9 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
                     DispatchQueue.main.async { completed(false) }
                     return
                 }
-                self.livePoseTap = LivePosePipelineTap(request: request, send: send)
+                self.livePoseTap = LivePosePipelineTap(request: request,
+                    sidePreparation: request.view == .side ? self.sideReleasePreparation : nil,
+                    send: send, sendRelease: sendRelease, sideUnavailable: sideUnavailable)
             } else {
                 self.livePoseTap = nil
             }
@@ -500,6 +517,7 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
             else if !self.writing { self.finishLab(nil) }
             self.active = false
             self.livePoseTap = nil
+            self.sideReleasePreparation = nil
             self.generation += 1
             if self.session.isRunning { self.session.stopRunning() }
             self.model = nil
@@ -630,7 +648,7 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
                 }
                 self.labPrepared = nil
                 self.take = prepared
-                self.beginObservation(session: id, prepared: self.labReservation)
+                if mode != .countUp { self.beginObservation(session: id, prepared: self.labReservation) }
                 self.labReservation = nil
                 DispatchQueue.main.async { self.recording = true }
                 let stopAfter: Double
@@ -795,12 +813,14 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
         lastCameraDimensions = (width,height)
         let capturedTake = take
         let live = !connection.isVideoMirrored ? recordingLivePoseTap : nil
-        let liveFrame = live?.reserve(.init(
+        let liveStamp = CaptureObservationTap.Stamp(
             native: .init(value: pts.value, scale: pts.timescale, epoch: pts.epoch),
             sourceHostSeconds: host,
             imageBasis: .init(version: 1, width: width, height: height, inputOrientation: "up",
                 mirrored: false, space: "mediapipe-normalized-input-xy",
-                estimatorRevision: LivePoseStream.estimatorRevision)), callbackSeconds: callbackHost)
+                estimatorRevision: LivePoseStream.estimatorRevision))
+        let liveFrame = live?.reserve(liveStamp, callbackSeconds: callbackHost)
+        let sideRaster = liveFrame == nil ? nil : live?.sideRaster
         let ticket = capturedTake?.offerVideo(sampleBuffer,pts:pts,width:width,height:height,
                                                hostPTS:host,callbackHost:callbackHost)
         let now = ProcessInfo.processInfo.systemUptime
@@ -857,6 +877,7 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
                 return (joints.count == 33 ? joints : [], classification)
             }
             let inferenceFinished = LabClock.now
+            let sidePixels = sideRaster.flatMap { SideReleaseDetector.Pixels.copyBGRA(pixel, area: $0.area, setup: $0.setup) }
             let latency = (ProcessInfo.processInfo.systemUptime - start) * 1000
             if let liveFrame {
                 let disposition: CaptureObservationTap.Disposition
@@ -883,6 +904,15 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
             }
             self.capture.async {
                 self.inFlight = false
+                if let live, self.recordingLivePoseTap === live, let sidePixels {
+                    let landmarks: [SideReleaseDetector.Landmark]
+                    if case .success(let (points, .pose)) = outcome {
+                        landmarks = points.map {
+                            .init(index: $0.i, x: $0.x, y: $0.y, z: $0.z, visibility: $0.visibility, presence: $0.presence)
+                        }
+                    } else { landmarks = [] }
+                    live.observeSide(stamp: liveStamp, pixels: sidePixels, landmarks: landmarks)
+                }
                 guard self.active, self.generation == currentGeneration else { return }
                 self.latestLatency = latency
                 switch outcome {

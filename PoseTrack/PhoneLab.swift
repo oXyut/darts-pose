@@ -119,6 +119,7 @@ final class PhoneLab: ObservableObject {
     private var pendingArm: UUID?
     private var probeGate = LabDiagnosticSourceGate()
     private var activeProbe = false
+    private var activeCountUp = false
     weak var diagnostics: CaptureDiagnosticsModel?
     private var stoppingAttempt: UUID?
     var preparingRecording: Bool { activeRun != nil }
@@ -295,8 +296,9 @@ final class PhoneLab: ObservableObject {
     private func handleDisconnection() {
         acceptedTrace = nil; clearTraceTransfer(); sendNextDiagnostics = false; pendingArm = nil
         probeGate.invalidateChallenges()
+        pipeline?.setSideReleasePreparation(nil)
         if let id = activeRun {
-            if activeProbe { pipeline?.labStop(id: id) }
+            if activeProbe || activeCountUp { pipeline?.labStop(id: id) }
             else { pipeline?.labCancelPreparation(id: id) }
         }
         setPreview(false)
@@ -366,12 +368,13 @@ final class PhoneLab: ObservableObject {
             if reservation != nil { diagnosticsTransferStatus = "録画終了後にMacへ別コピーを送ります" }
             activeRun = id
             activeProbe = isProbe
+            activeCountUp = m.recordingMode == .countUp
             let preparedConsent = reservation == nil ? nil : acceptedTrace
             let attempt = UUID()
             runAttempt = attempt
             pendingArm = attempt
             stoppingAttempt = nil
-            if !isProbe { sendNextDiagnostics = false }
+            if !isProbe && m.recordingMode != .countUp { sendNextDiagnostics = false }
             let prepareRecording = {
                 pipeline.labStart(id: id, due: due, requiresCommit: m.kind != "start", reservation: reservation,
                                   makeProbePump: makeProbePump, mode: m.recordingMode, accepted: { [weak self] ok in
@@ -383,6 +386,7 @@ final class PhoneLab: ObservableObject {
                         if ok { pipeline.labStop(id: id) }
                         self.activeRun = nil
                         self.activeProbe = false
+                        self.activeCountUp = false
                         self.runAttempt = nil
                         if let preparedConsent, self.acceptedTrace == preparedConsent {
                             self.acceptedTrace = nil
@@ -398,6 +402,7 @@ final class PhoneLab: ObservableObject {
                     guard let self, self.runAttempt == attempt, self.activeRun == id else { return }
                     self.activeRun = nil
                     self.activeProbe = false
+                    self.activeCountUp = false
                     self.runAttempt = nil
                     if folder == nil, let preparedConsent, self.acceptedTrace == preparedConsent {
                         self.acceptedTrace = nil
@@ -420,7 +425,7 @@ final class PhoneLab: ObservableObject {
 #if POSE_LIVE_ANALYSIS
                 guard let name = m.analysisView, let view = LivePoseStream.View(rawValue: name),
                       let stream = m.analysisStream, let connection = m.analysisConnection else {
-                    activeRun = nil; runAttempt = nil; pendingArm = nil
+                    activeRun = nil; activeCountUp = false; runAttempt = nil; pendingArm = nil
                     peer.send(.init(kind: "rejected", id: id))
                     return
                 }
@@ -430,6 +435,13 @@ final class PhoneLab: ObservableObject {
                     guard let self, self.activeRun == id, self.runAttempt == attempt,
                           self.connectionEpoch == epoch else { return }
                     self.peer.sendLivePoseAnalysis(packet)
+                }, sendRelease: { [weak self] transition in
+                    guard let self, self.activeRun == id, self.runAttempt == attempt,
+                          self.connectionEpoch == epoch else { return }
+                    self.peer.sendSideReleaseAnalysis(transition)
+                }, sideUnavailable: { [weak self] in
+                    guard let self, self.activeRun == id, self.runAttempt == attempt else { return }
+                    self.peer.send(.init(kind: "countup-side-unavailable", id: id))
                 }, completed: { [weak self] ready in
                     guard let self, self.activeRun == id, self.runAttempt == attempt, self.pendingArm == attempt,
                           self.connectionEpoch == epoch else {
@@ -437,14 +449,14 @@ final class PhoneLab: ObservableObject {
                         return
                     }
                     guard ready else {
-                        self.activeRun = nil; self.runAttempt = nil; self.pendingArm = nil
-                        self.peer.send(.init(kind: "rejected", id: id))
+                        self.activeRun = nil; self.activeCountUp = false; self.runAttempt = nil; self.pendingArm = nil
+                        self.peer.send(.init(kind: view == .side ? "countup-side-unavailable" : "rejected", id: id))
                         return
                     }
                     prepareRecording()
                 })
 #else
-                activeRun = nil; runAttempt = nil; pendingArm = nil
+                activeRun = nil; activeCountUp = false; runAttempt = nil; pendingArm = nil
                 peer.send(.init(kind: "rejected", id: id))
 #endif
             } else {

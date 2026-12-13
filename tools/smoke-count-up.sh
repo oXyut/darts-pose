@@ -26,7 +26,7 @@ compile ThrowEventMatcherSmoke MacLab/ThrowEventMatcher.swift
 compile BoardDistanceValidationSmoke MacLab/BoardMeasurement.swift MacLab/BoardDistanceValidation.swift
 compile TwoViewPoseFeaturesSmoke PoseTrack/CaptureObservationTap.swift MacLab/TwoViewPoseFeatures.swift
 compile CountUpCoreSmoke MacLab/CountUpCore.swift
-compile CountUpIntegrationSmoke PoseTrack/CaptureObservationTap.swift MacLab/BoardMeasurement.swift \
+compile CountUpIntegrationSmoke PoseTrack/CaptureObservationTap.swift PoseTrack/LivePoseStream.swift MacLab/LivePoseReleaseAdapter.swift MacLab/BoardMeasurement.swift \
     MacLab/BoardDistanceValidation.swift MacLab/TwoViewPoseFeatures.swift MacLab/ThrowEventMatcher.swift \
     MacLab/CountUpCore.swift MacLab/CoachingEvidence.swift MacLab/ObservationArchive.swift \
     MacLab/CountUpIntegration.swift MacLab/CountUpLiveSession.swift MacLab/CountUpHistory.swift

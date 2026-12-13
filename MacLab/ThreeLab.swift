@@ -240,6 +240,11 @@ final class ThreeControl: ObservableObject {
                       route.connection == self.peers[slot]?.authenticatedResourceEpoch else { return }
                 self.countUpAcquisition?.ingest(packet, route: route, arrivedAt: time)
             }
+            peer.onSideReleaseAnalysis = { [weak self] transition, time in
+                guard let self, self.isCountUp, self.connected.contains(slot), let route = self.analysisRoutes[slot],
+                      route.view == .side, route.connection == self.peers[slot]?.authenticatedResourceEpoch else { return }
+                self.countUpAcquisition?.ingestRelease(transition, route: route, arrivedAt: time)
+            }
 #endif
             peer.onPreview = { [weak self] in self?.picture($0, from: slot) }
             peer.onFile = { [weak self] in self?.file($0, at: $1, from: slot) }
@@ -425,6 +430,11 @@ final class ThreeControl: ObservableObject {
             state?.arm(slot, id: id)
         }
         if m.kind == "committed" { state?.confirm(slot, id:id) }
+        if m.kind == "countup-side-unavailable", isCountUp, analysisRoutes[slot]?.view == .side {
+            stop(reason: .sourceFailed)
+            status = "側面の背景・探索範囲・撮影条件を確認できませんでした。"
+            return
+        }
         if m.kind == "rejected" || m.kind == "failed" {
             if !recording { abort("準備できない端末があるため開始しませんでした") }
             else { stop(reason: .captureFailed); status = slot.title + "が収録を完了できませんでした。保存できたファイルは残します。" }

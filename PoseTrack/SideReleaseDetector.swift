@@ -431,3 +431,43 @@ struct SideReleaseDetector {
             && max(abs(dx - hx), abs(dy - hy)) <= config.handMarginPixels
     }
 }
+
+extension SideReleaseDetector {
+    /// Local side-camera preparation captured with the exact deployed raster and settings.
+    struct Preparation {
+        let basis: CaptureObservationTap.ImageBasis
+        let background: Pixels
+        let arm: Arm
+        let direction: Direction
+        let search: Area
+        let anchors: [Area]
+        let markerAreaPixels: ClosedRange<Int>
+        let handMarginPixels: Int
+        let maximumDartLengthPixels: Int
+
+        func detector(for setup: LivePoseStream.Setup) -> SideReleaseDetector? {
+            guard setup.basis == basis else { return nil }
+            return .init(configuration: .init(setup: setup, arm: arm, direction: direction, search: search,
+                anchors: anchors, markerAreaPixels: markerAreaPixels, handMarginPixels: handMarginPixels,
+                maximumDartLengthPixels: maximumDartLengthPixels), background: background)
+        }
+    }
+
+    /// Only timing evidence crosses the local authenticated link; the pixels stay on the side device.
+    enum Transport {
+        private static let magic = Data("PLR1".utf8)
+
+        static func recognizes(_ bytes: Data) -> Bool { bytes.starts(with: magic) }
+
+        static func encode(_ transition: Transition) -> Data? {
+            guard let payload = try? JSONEncoder().encode(transition),
+                  payload.count <= LivePoseStream.packetLimit - magic.count else { return nil }
+            return magic + payload
+        }
+
+        static func decode(_ bytes: Data) -> Transition? {
+            guard recognizes(bytes), bytes.count <= LivePoseStream.packetLimit else { return nil }
+            return try? JSONDecoder().decode(Transition.self, from: Data(bytes.dropFirst(magic.count)))
+        }
+    }
+}

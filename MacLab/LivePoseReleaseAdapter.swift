@@ -25,6 +25,14 @@ enum LivePoseReleaseAdapter {
 
         func macSeconds(_ sourceSeconds: Double) -> Double { sourceSeconds - remoteMinusMacSeconds }
 
+        var certifiedCoverageUS: Match.Interval? {
+            guard isValid,
+                  let start = Int64(exactly: ((macSeconds(validSourceSeconds.lowerBound) + errorSeconds) * 1_000_000).rounded(.up)),
+                  let end = Int64(exactly: ((macSeconds(validSourceSeconds.upperBound) - errorSeconds) * 1_000_000).rounded(.down)),
+                  start <= end else { return nil }
+            return start...end
+        }
+
         func covers(mac lower: Double, through upper: Double) -> Bool {
             macSeconds(validSourceSeconds.lowerBound) + errorSeconds <= lower
                 && upper <= macSeconds(validSourceSeconds.upperBound) - errorSeconds

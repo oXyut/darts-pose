@@ -882,6 +882,13 @@ final class LabPeer: NSObject, MCSessionDelegate, MCNearbyServiceAdvertiserDeleg
     }
 #if POSE_LIVE_ANALYSIS
     var onLivePoseAnalysis: ((LivePoseStream.Packet, Double) -> Void)?
+    var onSideReleaseAnalysis: ((SideReleaseDetector.Transition, Double) -> Void)?
+
+    func sendSideReleaseAnalysis(_ transition: SideReleaseDetector.Transition) {
+        guard !LabBuildScope.diagnostics, !isHost, let peer,
+              let bytes = SideReleaseDetector.Transport.encode(transition) else { return }
+        try? link.send(bytes, toPeers: [peer], with: .reliable)
+    }
 
     @discardableResult
     func sendLivePoseAnalysis(_ packet: LivePoseStream.Packet) -> Bool {
@@ -994,6 +1001,15 @@ final class LabPeer: NSObject, MCSessionDelegate, MCNearbyServiceAdvertiserDeleg
     }
     func session(_ session: MCSession, didReceive data: Data, fromPeer p: MCPeerID) {
 #if POSE_LIVE_ANALYSIS
+        if SideReleaseDetector.Transport.recognizes(data) {
+            let arrived = LabClock.now
+            guard !LabBuildScope.diagnostics, let transition = SideReleaseDetector.Transport.decode(data) else { return }
+            DispatchQueue.main.async {
+                guard session === self.link, self.isHost, self.peer == p else { return }
+                self.onSideReleaseAnalysis?(transition, arrived)
+            }
+            return
+        }
         if LivePoseStream.recognizes(data) {
             let arrived = LabClock.now
             guard !LabBuildScope.diagnostics, let packet = LivePoseStream.decode(data) else { return }

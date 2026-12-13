@@ -58,8 +58,11 @@ struct CountUpLiveSession {
         let configuration: CountUpIntegration.Configuration
         let flightTimeUS: ThrowEventMatcher.Interval
         var releaseDetectorValidated = false
+        var poseClockCoverageUS: [ThrowEventMatcher.Source: ThrowEventMatcher.Interval] = [:]
 
-        func problems(nowUS: Tick, storageReady: Bool) -> [String] {
+        func problems(nowUS: Tick, storageReady: Bool, preparing: Bool = true) -> [String] {
+            let neededDuration = CountUpLiveSession.gameTimeoutUS + (preparing ? 7_000_000 : 2_000_000)
+            let (neededEnd, clockOverflow) = nowUS.addingReportingOverflow(neededDuration)
             var reasons: [String] = []
             if display?.passes != true { reasons.append("投別採点を独立に照合できていません。") }
             if front?.passes != true { reasons.append("正面姿勢の有効率・撮影間隔を確認してください。") }
@@ -67,9 +70,12 @@ struct CountUpLiveSession {
             if boardCalibration == nil { reasons.append("独立点で検証した盤面補正が必要です。") }
             if ![ThrowEventMatcher.Source.board, .front, .side].allSatisfy({ source in
                 guard let begin = connections[source]?.calibratedFrom, let error = clockErrorUS[source] else { return false }
-                return begin >= 0 && begin <= nowUS && (0...15_000).contains(error)
-            }) { reasons.append("盤面と両視点の時計誤差を確認してください。") }
-            if !releaseDetectorValidated { reasons.append("手と矢の分離を直接確認するリリース検出と時刻精度の検証が必要です。") }
+                guard begin >= 0, begin <= nowUS, (0...15_000).contains(error), !clockOverflow else { return false }
+                if source == .board { return true } // Direct on the Mac monotonic clock.
+                guard let coverage = poseClockCoverageUS[source] else { return false }
+                return coverage.lowerBound <= nowUS && coverage.upperBound >= neededEnd
+            }) { reasons.append("収録予定の全区間を覆う盤面と両視点の時計写像を確認してください。") }
+            if !releaseDetectorValidated { reasons.append("側面の背景・探索範囲と、リリース時刻誤差の独立検証を確認してください。") }
             if !preservesOriginals { reasons.append("元観測の保存経路を確認してください。") }
             if !storageReady { reasons.append("Macの保存先と空き容量を確認してください。") }
             return reasons
@@ -88,6 +94,22 @@ struct CountUpLiveSession {
         let evidence: [UUID: CountUpIntegration.PoseInput]
     }
 
+    /// Source-declared sampling grid. Supply from the capture schedule, independently of received frames.
+    struct OriginalGrid: Equatable {
+        let view: ObservationArchive.View
+        let streamID: UUID
+        let connectionID: UUID
+        let firstSequence: Int64
+        let firstMacSeconds: Double
+        let periodSeconds: Double
+    }
+
+    private struct OriginalSlot: Equatable {
+        let time: Double?
+        let uncertainty: Double?
+        let dropped: Bool
+    }
+
     enum Input {
         case display(CountUpIntegration.DisplayRead, eventID: String, observedAtUS: Tick)
         case scoreEvent(CountUpCore.Event)
@@ -99,6 +121,7 @@ struct CountUpLiveSession {
         case pose(PoseBatch)
         /// Declare a closed observation window after allowing for relevant in-flight packets.
         case closeMatch(receiptCutoffUS: Tick)
+        case originalGrid(OriginalGrid)
         case originals(ObservationArchive.Batch)
         case speechOpportunity(safeUntilUS: Tick)
         case stanceStarted
@@ -126,6 +149,8 @@ struct CountUpLiveSession {
     static let startTimeoutUS: Tick = 60_000_000
     static let gameTimeoutUS: Tick = 720_000_000
     static let recoverySeconds: Double = 180
+    /// Allow for the existing at-most-five-second writer preparation and the live evidence deadline.
+    static let requiredClockCoverageSeconds: Double = Double(gameTimeoutUS) / 1_000_000 + 7
     static let minimumFreeBytes: Int64 = 8_000_000_000
 
     let scope: Scope
@@ -139,7 +164,11 @@ struct CountUpLiveSession {
     private var board: [UUID: CountUpIntegration.BoardInput] = [:]
     private var pose: [UUID: CountUpIntegration.PoseInput] = [:]
     private var positions: [Position: CountUpIntegration.IndexedSlot] = [:]
-    private var rawViews: Set<ObservationArchive.View> = []
+    private var originalGrids: [ObservationArchive.View: OriginalGrid] = [:]
+    private var originalSlots: [UUID: [Int64: OriginalSlot]] = [:]
+    private var originalViews: [UUID: ObservationArchive.View] = [:]
+    private var conflictingOriginals: [UUID: Set<Int64>] = [:]
+    private var stoppedAtUS: Tick?
     private var rawIDs: Set<UUID> = []
     private var reference: [Position: Int] = [:]
     private var referenceConflict = false
@@ -149,7 +178,7 @@ struct CountUpLiveSession {
 
     init(scope: Scope, preparation: Preparation, history: CountUpHistory,
          storageReady: Bool, capturedAtUS: Tick) throws {
-        let problems = preparation.problems(nowUS: capturedAtUS, storageReady: storageReady)
+        let problems = preparation.problems(nowUS: capturedAtUS, storageReady: storageReady, preparing: false)
         guard problems.isEmpty, let display = preparation.display else { throw Failure.preparation(problems) }
         self.scope = scope
         self.history = history
@@ -166,20 +195,28 @@ struct CountUpLiveSession {
         guard nowUS >= capturedAtUS else { throw Failure.invalidInput }
         // Source drains can deliver original observations and the independent reference during collection.
         switch input {
+        case .originalGrid(let grid):
+            let start = Double(capturedAtUS) / 1_000_000
+            guard grid.connectionID == connections[source(for: grid.view)]?.id,
+                  grid.firstSequence >= 0, grid.firstMacSeconds.isFinite,
+                  (1.0 / 120...1).contains(grid.periodSeconds), grid.firstMacSeconds >= start - grid.periodSeconds,
+                  grid.firstMacSeconds <= start + 2 * grid.periodSeconds,
+                  originalViews[grid.streamID].map({ $0 == grid.view }) ?? true,
+                  originalGrids[grid.view].map({ $0 == grid }) ?? true else { throw Failure.invalidInput }
+            originalGrids[grid.view] = grid
+            originalViews[grid.streamID] = grid.view
+            return
         case .originals(let batch):
-            let source: ThrowEventMatcher.Source
-            switch batch.stream.view {
-            case .board: source = .board
-            case .front: source = .front
-            case .side: source = .side
-            }
-            guard batch.gameID == scope.gameID, batch.stream.connectionEpoch == connections[source]?.id,
+            guard batch.gameID == scope.gameID,
+                  batch.stream.connectionEpoch == connections[source(for: batch.stream.view)]?.id,
+                  originalViews[batch.stream.id].map({ $0 == batch.stream.view }) ?? true,
                   batch.frames.count <= 240, batch.candidates.count <= 256 else {
                 throw Failure.invalidInput
             }
             try history.archive.save(batch)
             rawIDs.insert(batch.id)
-            rawViews.insert(batch.stream.view)
+            originalViews[batch.stream.id] = batch.stream.view
+            catalogue(batch)
             return
         case .reference(let row, let source):
             guard source == referenceSource, row.position.throwInGame != nil, (0...60).contains(row.points) else {
@@ -238,7 +275,7 @@ struct CountUpLiveSession {
             projection.speechDeadlineUS = nil
         case .sourceFailed:
             stop(.sourceFailed, at: nowUS)
-        case .reference, .originals, .drained:
+        case .reference, .originalGrid, .originals, .drained:
             break
         }
     }
@@ -257,6 +294,7 @@ struct CountUpLiveSession {
     mutating func stop(_ reason: End, at nowUS: Tick) {
         guard projection.end == nil else { return }
         projection.end = reason
+        stoppedAtUS = nowUS
         projection.speechDeadlineUS = nil
         projection.presentation = nil
         if reason != .finish {
@@ -273,15 +311,77 @@ struct CountUpLiveSession {
     }
 
     func save(captureFilesComplete: Bool = true) throws -> CountUpHistory.Game {
-        guard let end = projection.end else { throw Failure.invalidInput }
+        guard let end = projection.end, let stoppedAtUS else { throw Failure.invalidInput }
         let result = integration.score.throwsInOrder
         let agreed = !referenceConflict && reference.count == CountUpCore.throwCount
             && result.count == reference.count && result.allSatisfy { $0.score.points == reference[$0.position] }
         let referenceRows = reference.map { ScoreRow(position: $0.key, points: $0.value) }.sorted { $0.position < $1.position }
+        let coverage = [ObservationArchive.View.board, .front, .side].map {
+            originalCoverage($0, stop: Double(stoppedAtUS) / 1_000_000)
+        }
         return try history.save(integration, live: .init(end: end.rawValue, independentlyAgreed: agreed,
             referenceSource: referenceSource, reference: referenceRows,
             rawBatchIDs: rawIDs.sorted { $0.uuidString < $1.uuidString },
-            originalsCoverAllViews: rawViews == [.board, .front, .side], captureFilesComplete: captureFilesComplete))
+            originalsCoverAllViews: coverage.allSatisfy(\.complete), captureFilesComplete: captureFilesComplete,
+            coverage: coverage))
+    }
+
+    private func source(for view: ObservationArchive.View) -> ThrowEventMatcher.Source {
+        switch view {
+        case .board: return .board
+        case .front: return .front
+        case .side: return .side
+        }
+    }
+
+    private mutating func catalogue(_ batch: ObservationArchive.Batch) {
+        let clocks = Dictionary(uniqueKeysWithValues: batch.clocks.map { ($0.id, $0) })
+        let stream = batch.stream.id
+        for frame in batch.frames {
+            let clock = frame.clockID.flatMap { clocks[$0] }
+            let time = frame.captureSourceSeconds.flatMap { source in
+                clock.map { $0.macReferenceSeconds + (source - $0.sourceReferenceSeconds) * $0.macSecondsPerSourceSecond }
+            }
+            let slot = OriginalSlot(time: time, uncertainty: clock?.uncertaintySeconds, dropped: frame.status == .notCaptured)
+            if let previous = originalSlots[stream]?[frame.sequence], previous != slot {
+                conflictingOriginals[stream, default: []].insert(frame.sequence)
+            } else {
+                originalSlots[stream, default: [:]][frame.sequence] = slot
+            }
+        }
+    }
+
+    private func originalCoverage(_ view: ObservationArchive.View, stop: Double) -> CountUpHistory.ViewCoverage {
+        guard let grid = originalGrids[view] else {
+            return .init(view: view, expectedSlots: nil, savedSlots: 0, documentedDrops: 0, unverifiedSlots: 0,
+                         lastExpectedMacSeconds: nil, lastSavedMacSeconds: nil)
+        }
+        let duration = stop - grid.firstMacSeconds
+        let slots = (duration / grid.periodSeconds).rounded(.up)
+        guard slots.isFinite, slots <= (Double(Self.gameTimeoutUS) / 1_000_000 + 30) * 120 else {
+            return .init(view: view, expectedSlots: nil, savedSlots: 0, documentedDrops: 0, unverifiedSlots: 0,
+                         lastExpectedMacSeconds: nil, lastSavedMacSeconds: nil)
+        }
+        let count = Int(max(0, slots))
+        var saved = 0
+        var dropped = 0
+        var uncertain = 0
+        var latest: Double?
+        for offset in 0..<count {
+            let (sequence, overflow) = grid.firstSequence.addingReportingOverflow(Int64(offset))
+            guard !overflow, let slot = originalSlots[grid.streamID]?[sequence] else { continue }
+            let expected = grid.firstMacSeconds + Double(offset) * grid.periodSeconds
+            guard conflictingOriginals[grid.streamID]?.contains(sequence) != true,
+                  let time = slot.time, let uncertainty = slot.uncertainty, time.isFinite,
+                  (0...0.015).contains(uncertainty),
+                  abs(time - expected) + uncertainty <= grid.periodSeconds / 2 else { uncertain += 1; continue }
+            if slot.dropped { dropped += 1; continue }
+            saved += 1
+            latest = time
+        }
+        return .init(view: view, expectedSlots: count, savedSlots: saved, documentedDrops: dropped, unverifiedSlots: uncertain,
+            lastExpectedMacSeconds: count > 0 ? grid.firstMacSeconds + Double(count - 1) * grid.periodSeconds : nil,
+            lastSavedMacSeconds: latest)
     }
 
     private mutating func append(_ inputs: [Observation]) throws {

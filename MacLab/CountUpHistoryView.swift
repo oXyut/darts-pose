@@ -43,6 +43,15 @@ struct CountUpHistoryView: View {
             } else {
                 Text("合計は未照合")
             }
+            if let live = game.live {
+                if let coverage = live.coverage {
+                    ForEach(coverage, id: \.view) { row in
+                        Text(coverageText(row)).font(.footnote).foregroundStyle(.secondary)
+                    }
+                } else {
+                    Text("元観測の期待枠を照合できません").font(.footnote).foregroundStyle(.secondary)
+                }
+            }
             List(game.scoreRows, id: \.position) { score in
                 let row = measurements[score.position]
                 VStack(alignment: .leading, spacing: 4) {
@@ -67,6 +76,25 @@ struct CountUpHistoryView: View {
                 }
             }
         }
+    }
+
+    private func coverageText(_ row: CountUpHistory.ViewCoverage) -> String {
+        let view: String
+        switch row.view {
+        case .board: view = "盤面"
+        case .front: view = "正面"
+        case .side: view = "側面"
+        }
+        guard let expected = row.expectedSlots else { return view + "の期待枠は未確認" }
+        var text = "\(view)の元観測 \(row.savedSlots) / \(expected) 枠"
+        if row.documentedDrops > 0 { text += "、撮影欠落 \(row.documentedDrops) 枠" }
+        if row.unverifiedSlots > 0 { text += "、時刻未照合 \(row.unverifiedSlots) 枠" }
+        if let expectedEnd = row.lastExpectedMacSeconds, let savedEnd = row.lastSavedMacSeconds,
+           expectedEnd - savedEnd >= 0.1 {
+            let seconds = (expectedEnd - savedEnd).formatted(.number.precision(.fractionLength(1)))
+            text += "、末尾 \(seconds) 秒不足"
+        }
+        return text
     }
 
     private func reload() {

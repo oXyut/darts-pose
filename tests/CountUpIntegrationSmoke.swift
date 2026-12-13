@@ -117,6 +117,7 @@ enum CountUpIntegrationSmoke {
         let incomplete = try history.save(missing)
         precondition(incomplete.reconciledTotal == nil && incomplete.scoreRows[0].score.points == nil)
         try liveEntry(root.appendingPathComponent("live-entry", isDirectory: true), board: board)
+        try liveEntry(root.appendingPathComponent("missing-originals", isDirectory: true), board: board, missingSideTail: true)
         print("Synthetic Count Up: 24 throws, 8 rounds, \(expectedTotal) points, 23 complete measurements, 24 history rows reused")
     }
 
@@ -251,7 +252,8 @@ enum CountUpIntegrationSmoke {
 }
 
 extension CountUpIntegrationSmoke {
-    static func liveEntry(_ folder: URL, board: BoardDistanceValidation.ValidatedCalibration) throws {
+    static func liveEntry(_ folder: URL, board: BoardDistanceValidation.ValidatedCalibration,
+                          missingSideTail: Bool = false) throws {
         typealias Live = CountUpLiveSession
         let history = CountUpHistory(root: folder)
         let start: Int64 = 1_000_000
@@ -260,14 +262,26 @@ extension CountUpIntegrationSmoke {
             .board: .init(id: boardID, calibratedFrom: 0), .front: .init(id: front, calibratedFrom: 0),
             .side: .init(id: side, calibratedFrom: 0)
         ]
+        let scope = Matcher.Scope(gameID: UUID(), recordingID: UUID())
+        let startSeconds = Double(start) / 1_000_000
+        var clocks = poseClockFixture(scope: scope, connection: side, startSeconds: startSeconds)
+        let fullRange = clocks.long.clock.certifiedCoverageUS!
         let proofRows = [0, 20, 20].enumerated().map { Live.ScoreRow(position: position($0.offset), points: $0.element) }
         let display = Live.DisplayProof(normalizedSource: "synthetic-parser", referenceSource: "fixture-oracle",
             normalized: proofRows, reference: proofRows, identifiesGameAndCollection: true)
         let pose = Live.PoseProof(valid: 8, expected: 8, maximumGapSeconds: 0.04,
                                  periodSeconds: 1.0 / 30, windowSeconds: 0.25, independentGeometryError: 0.01)
         let preparation = Live.Preparation(display: display, front: pose, side: pose, boardCalibration: board,
-            connections: connections, clockErrorUS: [.board: 20, .front: 20, .side: 20], preservesOriginals: true,
-            configuration: configuration, flightTimeUS: 100_000...220_000, releaseDetectorValidated: true)
+            connections: connections, clockErrorUS: [.board: 20, .front: 15_000, .side: 15_000], preservesOriginals: true,
+            configuration: configuration, flightTimeUS: 100_000...220_000, releaseDetectorValidated: true,
+            poseClockCoverageUS: [.front: fullRange, .side: fullRange])
+        var shortPreparation = preparation
+        shortPreparation.poseClockCoverageUS[.side] = clocks.short.clock.certifiedCoverageUS
+        precondition(!shortPreparation.problems(nowUS: start, storageReady: true).isEmpty)
+        do {
+            _ = try Live(scope: scope, preparation: shortPreparation, history: history, storageReady: true, capturedAtUS: start)
+            preconditionFailure("A short clock may not authorize capture")
+        } catch Live.Failure.preparation {}
         func prepared(_ scope: Matcher.Scope) throws -> Live {
             try .init(scope: scope, preparation: preparation, history: history, storageReady: true, capturedAtUS: start)
         }
@@ -276,17 +290,47 @@ extension CountUpIntegrationSmoke {
                                        reference: proofRows, identifiesGameAndCollection: true).passes)
         precondition(!Live.PoseProof(valid: 6, expected: 8, maximumGapSeconds: 0.04,
                                      periodSeconds: 1.0 / 30, windowSeconds: 0.25, independentGeometryError: 0.01).passes)
-        let scope = Matcher.Scope(gameID: UUID(), recordingID: UUID())
         var run = try prepared(scope)
         try run.receive(.display(.started, eventID: "start", observedAtUS: start), at: start)
-        try run.receive(.originals(originals(.board, boardID, scope)), at: start)
-        try run.receive(.originals(originals(.front, front, scope)), at: start)
-        try run.receive(.originals(originals(.side, side, scope)), at: start)
+        let streams = [fixtureStream(.board, boardID), fixtureStream(.front, front), fixtureStream(.side, side)]
+        let period = 1.0 / 30
+        for stream in streams {
+            try run.receive(.originalGrid(.init(view: stream.view, streamID: stream.id,
+                connectionID: stream.connectionEpoch, firstSequence: 0, firstMacSeconds: startSeconds,
+                periodSeconds: period)), at: start)
+            try run.receive(.originals(originals(stream, scope, startSeconds, slots: 0..<1)), at: start)
+        }
+        var lastConverted = startSeconds
         var total = 0
         var shown = 0
         for index in 0..<24 {
             let pos = position(index)
             let impact = start + Int64(index + 1) * 4_000_000
+            let expectedTime = Double(impact) / 1_000_000
+            let wire = fixturePoseFrame(clocks.long.setup, slot: (index + 1) * 120)
+            if case .accepted(let timing) = clocks.long.ingest(wire, arrivalSeconds: expectedTime + 0.1) {
+                precondition(timing.captureMacSeconds > lastConverted && abs(timing.captureMacSeconds - expectedTime) < 1e-9)
+                lastConverted = timing.captureMacSeconds
+            } else { preconditionFailure("Verified full take clock required for each throw") }
+            if index == 0 {
+                if case .accepted = clocks.short.ingest(wire, arrivalSeconds: expectedTime + 0.1) {} else {
+                    preconditionFailure("The short interval covers the early throw")
+                }
+            }
+            if index == 14 || index == 23 {
+                if case .invalid = clocks.short.ingest(wire, arrivalSeconds: expectedTime + 0.1) {} else {
+                    preconditionFailure("Short calibration may not extend to the +60 s or last throw")
+                }
+                let oldEpoch = fixturePoseFrame(clocks.long.setup, slot: (index + 1) * 120 + 1, epoch: -1)
+                if case .invalid = clocks.long.ingest(oldEpoch, arrivalSeconds: expectedTime + 0.2) {} else {
+                    preconditionFailure("Old native epoch must be rejected")
+                }
+                clocks.long.discard(beforeMacSeconds: expectedTime - 3)
+                let late = fixturePoseFrame(clocks.long.setup, slot: 120)
+                if case .invalid = clocks.long.ingest(late, arrivalSeconds: expectedTime + 0.3) {} else {
+                    preconditionFailure("Closed historic frames cannot reenter the live buffer")
+                }
+            }
             if index == 8 {
                 run.tick(start + 32_000_000)
                 precondition(run.projection.end == nil)
@@ -332,11 +376,33 @@ extension CountUpIntegrationSmoke {
         let finish = start + 100_000_000
         try run.receive(.display(.finished(total: total), eventID: "finish", observedAtUS: finish), at: finish)
         precondition(run.projection.end == .finish)
+        let finishSeconds = Double(finish) / 1_000_000
+        precondition(clocks.long.clock.covers(mac: startSeconds, through: finishSeconds))
+        precondition(!clocks.short.clock.covers(mac: startSeconds, through: finishSeconds))
+        let expectedFrames = 3_000
+        for stream in streams {
+            let last = missingSideTail && stream.view == .side ? 2_700 : expectedFrames
+            for first in stride(from: 1, to: last, by: 240) {
+                try run.receive(.originals(originals(stream, scope, startSeconds,
+                    slots: first..<min(first + 240, last))), at: finish + 1)
+            }
+        }
         try run.receive(.drained, at: finish + 1)
         let saved = try run.save()
         let reloaded = try CountUpHistory(root: folder).game(scope.gameID)
         precondition(reloaded == saved && reloaded.reconciledTotal == total && reloaded.measurements.count == 24)
-        precondition(reloaded.live?.rawBatchIDs.count == 3 && reloaded.live?.captureFilesComplete == true && run.didDrain)
+        guard let live = reloaded.live, let coverage = live.coverage,
+              let sideCoverage = coverage.first(where: { $0.view == .side }) else { preconditionFailure("Missing raw coverage report") }
+        precondition(live.captureFilesComplete && live.independentlyAgreed && run.didDrain)
+        precondition(coverage.count == 3 && coverage.allSatisfy { $0.expectedSlots == expectedFrames })
+        precondition(sideCoverage.savedSlots == (missingSideTail ? 2_700 : expectedFrames))
+        precondition(reloaded.eligibleForCoaching == !missingSideTail)
+        if missingSideTail {
+            guard let expected = sideCoverage.lastExpectedMacSeconds, let saved = sideCoverage.lastSavedMacSeconds else {
+                preconditionFailure("Missing end-of-game timestamps")
+            }
+            precondition(abs(expected - saved - 10) < 1e-9)
+        }
         let nextScope = Matcher.Scope(gameID: UUID(), recordingID: UUID())
         var next = try prepared(nextScope)
         try next.receive(.display(.started, eventID: "new-start", observedAtUS: start), at: start)
@@ -350,8 +416,8 @@ extension CountUpIntegrationSmoke {
         try next.receive(.pose(.init(observations: evidence.observations.filter { $0.kind != .impact },
                                      evidence: evidence.pose)), at: evidence.receiptCutoff)
         try next.receive(.closeMatch(receiptCutoffUS: evidence.receiptCutoff), at: evidence.decisionTime)
-        precondition(next.projection.assessment?.priorThrowCount == 24)
-        precondition(next.projection.assessment?.advice?.priorGameIDs == [scope.gameID])
+        precondition(next.projection.assessment?.priorThrowCount == (missingSideTail ? 0 : 24))
+        precondition(next.projection.assessment?.advice?.priorGameIDs == (missingSideTail ? nil : [scope.gameID]))
         precondition(next.projection.presentation == nil)
         for (index, reason) in [Live.End.operatorStopped, .sourceFailed, .startTimeout, .gameTimeout].enumerated() {
             var interrupted = try prepared(.init(gameID: UUID(), recordingID: UUID()))
@@ -371,12 +437,49 @@ extension CountUpIntegrationSmoke {
         print("Synthetic live entry: 24 throws, 8 rounds, \(total) points, pre-Finish screen/speech dispatch, history and timeouts passed")
     }
 
-    static func originals(_ view: ObservationArchive.View, _ epoch: UUID, _ scope: Matcher.Scope) -> ObservationArchive.Batch {
-        let stream = ObservationArchive.Stream(id: UUID(), connectionEpoch: epoch, view: view,
-            width: 1920, height: 1080, orientation: "up", mirrored: false, cameraRevision: "fixture",
-            calibrationRevision: "fixture", estimatorRevision: "fixture")
-        return .init(schemaVersion: 1, gameID: scope.gameID, id: UUID(), stream: stream, clocks: [],
-            frames: [.init(sequence: 0, captureSourceSeconds: nil, sourcePTS: nil, sourceTimeScale: nil,
-                           clockID: nil, status: .notCaptured, joints: [])], candidates: [])
+    static func fixtureStream(_ view: ObservationArchive.View, _ epoch: UUID) -> ObservationArchive.Stream {
+        .init(id: UUID(), connectionEpoch: epoch, view: view, width: 1920, height: 1080,
+            orientation: "up", mirrored: false, cameraRevision: "fixture", calibrationRevision: "fixture",
+            estimatorRevision: "fixture")
+    }
+
+    static func originals(_ stream: ObservationArchive.Stream, _ scope: Matcher.Scope, _ start: Double,
+                          slots: Range<Int>) -> ObservationArchive.Batch {
+        let clock = ObservationArchive.Clock(id: UUID(), connectionEpoch: stream.connectionEpoch,
+            sourceReferenceSeconds: start + 2, macReferenceSeconds: start, macSecondsPerSourceSecond: 1,
+            uncertaintySeconds: 0.015)
+        return .init(schemaVersion: 1, gameID: scope.gameID, id: UUID(), stream: stream, clocks: [clock],
+            frames: slots.map {
+                .init(sequence: Int64($0), captureSourceSeconds: start + 2 + Double($0) / 30,
+                      sourcePTS: Int64($0), sourceTimeScale: 30, clockID: clock.id, status: .observed, joints: [])
+            }, candidates: [])
+    }
+
+    static func poseClockFixture(scope: Matcher.Scope, connection: UUID, startSeconds: Double)
+        -> (short: LivePoseReleaseAdapter.ViewBuffer, long: LivePoseReleaseAdapter.ViewBuffer) {
+        typealias Adapter = LivePoseReleaseAdapter
+        let remote = startSeconds + 2
+        let image = Tap.ImageBasis(version: 1, width: 1920, height: 1080, inputOrientation: "up",
+            mirrored: false, space: "mediapipe-normalized-input-xy", estimatorRevision: LivePoseStream.estimatorRevision)
+        let setup = LivePoseStream.Setup(streamID: UUID(), recordingID: scope.recordingID, connectionID: connection,
+            view: .side, sourceOriginSeconds: remote, sourceFramesPerSecond: 30, nativeEpoch: 6, basis: image)
+        let short = Adapter.Clock(connectionID: connection, remoteMinusMacSeconds: 2, errorSeconds: 0.015,
+                                  validSourceSeconds: (remote - 1)...(remote + 8.02))
+        let required = CountUpLiveSession.requiredClockCoverageSeconds
+        let long = Adapter.Clock(connectionID: connection, remoteMinusMacSeconds: 2, errorSeconds: 0.015,
+                                 validSourceSeconds: (remote - 1)...(remote + required + 0.02))
+        precondition(short.covers(mac: startSeconds, through: startSeconds + 8))
+        precondition(!short.covers(mac: startSeconds, through: startSeconds + required))
+        precondition(long.covers(mac: startSeconds, through: startSeconds + required))
+        return (.init(scope: scope, setup: setup, clock: short)!, .init(scope: scope, setup: setup, clock: long)!)
+    }
+
+    static func fixturePoseFrame(_ setup: LivePoseStream.Setup, slot: Int, epoch: Int64? = nil) -> LivePoseStream.Frame {
+        let source = setup.sourceOriginSeconds + Double(slot) * setup.period
+        return .init(streamID: setup.streamID, slot: Int64(slot),
+            native: .init(value: Int64(slot), scale: 30, epoch: epoch ?? setup.nativeEpoch),
+            captureSeconds: source, callbackSeconds: source + 0.002,
+            inferenceStartedSeconds: nil, inferenceFinishedSeconds: nil, sentSeconds: source + 0.003,
+            disposition: .busySkip)
     }
 }

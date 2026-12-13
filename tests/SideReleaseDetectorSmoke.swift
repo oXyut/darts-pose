@@ -145,6 +145,9 @@ enum SideReleaseDetectorSmoke {
         let encoded = try JSONEncoder().encode(transition)
         let decoded = try JSONDecoder().decode(Detector.Transition.self, from: encoded)
         precondition(decoded == transition)
+        let packet = Detector.Transport.encode(transition)!
+        precondition(Detector.Transport.recognizes(packet) && Detector.Transport.decode(packet) == transition)
+        precondition(Detector.Transport.decode(packet + Data(repeating: 0, count: 2_048)) == nil)
 
         let scope = ThrowEventMatcher.Scope(gameID: UUID(), recordingID: setup.recordingID)
         let buffer = Adapter.ViewBuffer(scope: scope, setup: setup,
@@ -164,6 +167,23 @@ enum SideReleaseDetectorSmoke {
         }
         precondition(candidate.id == id && candidate.kind == .release(.side))
         precondition(range.contains(9_033_334) && range.contains(9_066_666) && !range.contains(9_100_000))
+
+        var series = SideReleaseSeries()
+        let received = series.record(transition, arrivedAt: 9.3, setup: setup)
+        precondition(received != nil && series.record(transition, arrivedAt: 9.31, setup: setup) == nil)
+        precondition(series.candidates(buffer: buffer, timing: nil, captureCompatibilityID: "fixture",
+                                       cutoffUS: 9_400_000).isEmpty)
+        let timing = SideReleaseTiming(detectorRevision: Detector.revision, captureCompatibilityID: "fixture",
+            independentReferenceID: "independent-synthetic-clock", basis: setup.basis, maximumTimingErrorSeconds: 0.001)
+        precondition(series.candidates(buffer: buffer, timing: timing, captureCompatibilityID: "changed-camera",
+                                       cutoffUS: 9_400_000).isEmpty)
+        precondition(series.candidates(buffer: buffer, timing: timing, captureCompatibilityID: "fixture",
+                                       cutoffUS: 9_250_000).isEmpty)
+        let releases = series.candidates(buffer: buffer, timing: timing, captureCompatibilityID: "fixture",
+                                          cutoffUS: 9_400_000)
+        precondition(releases.count == 1 && releases.first?.capture == range && releases.first?.id == received?.id)
+        verifySameThrow(scope: scope, buffer: buffer, releases: releases)
+
         guard case .late = Adapter.sideRelease(id: id, buffer: buffer, transition: transition,
                 validation: proof, arrivalSeconds: 9.5, receiptCutoffUS: 9_400_000) else {
             preconditionFailure("A late direct observation cannot enter the matcher")
@@ -174,6 +194,25 @@ enum SideReleaseDetectorSmoke {
                 validation: wrongRevision, arrivalSeconds: 9.3, receiptCutoffUS: 9_400_000) else {
             preconditionFailure("The previous detector revision cannot authorize a release")
         }
+    }
+
+    static func verifySameThrow(scope: ThrowEventMatcher.Scope, buffer: Adapter.ViewBuffer,
+                                releases: [ThrowEventMatcher.Observation]) {
+        typealias Match = ThrowEventMatcher
+        let board = UUID()
+        let impact = Match.Observation(id: UUID(), scope: scope, connectionID: board, kind: .impact,
+                                        capture: 9_225_000...9_227_000, receivedAt: 9_250_000)
+        let slot = Match.Slot(id: UUID(), disposition: .retained, impactSearch: 9_220_000...9_230_000,
+                              displayDeadline: 10_000_000)
+        let later = Match.Slot(id: UUID(), disposition: .retained, impactSearch: 9_800_000...9_820_000,
+                               displayDeadline: 10_000_000)
+        let policy = Match.Policy(flightTime: 100_000...230_000, poseOffsets: -300_000 ... -50_000)!
+        let result = Match.match(.init(scope: scope, connections: [.board: .init(id: board, calibratedFrom: 0),
+                .side: buffer.connection], slots: [slot, later], observations: [impact] + releases,
+                receiptCutoff: 9_400_000, decisionTime: 9_400_000), policy: policy)
+        precondition(result.throwsInOrder[0].impact.observation?.id == impact.id)
+        precondition(result.throwsInOrder[0].release.observation?.id == releases.first?.id)
+        precondition(result.throwsInOrder[1].release.observation == nil)
     }
 
     static func verifyUnknowns() {

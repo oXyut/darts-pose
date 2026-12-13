@@ -20,11 +20,6 @@ final class CountUpAcquisition {
 
     struct ThrowSearch {
         let slot: CountUpIntegration.IndexedSlot
-        let view: LivePoseStream.View
-        let releaseID: UUID
-        let releaseEvidence: Pose.ReleaseEvidence
-        let releaseValidation: Pose.ReleaseValidation?
-        let releaseArrival: Double
         let cutoffUS: Int64
         let boardTimingErrorSeconds: Double
         let contact: (LiveBoardImpactAdapter.Candidate) -> LiveBoardImpactAdapter.ContactReview
@@ -37,6 +32,7 @@ final class CountUpAcquisition {
         let boardReference: () -> BoardReference?
         let poseClock: (LivePoseStream.View) -> Pose.Clock?
         let rotation: (LivePoseStream.View) -> TwoViewPoseFeatures.RasterRotation
+        var sideTiming: () -> SideReleaseTiming? = { nil }
         let frontUpperArmPixels: Double
         /// Flush full original batches and independent score rows, then emit drained.
         let drain: (CountUpLiveSession.Scope, @escaping (CountUpLiveSession.Input) -> Void) -> Void
@@ -55,12 +51,20 @@ final class CountUpAcquisition {
     private var board = LiveBoardImpactAdapter()
     private var frames: [ImpactSlice] = []
     private var buffers: [LivePoseStream.View: Pose.ViewBuffer] = [:]
+    private var releases = SideReleaseSeries()
+    private struct WindowKey: Hashable {
+        let release: UUID
+        let slot: UUID
+        let view: LivePoseStream.View
+    }
+    private var closedWindows: [WindowKey: Pose.Window] = [:]
     private var raw: [LivePoseStream.View: [LivePoseStream.Frame]] = [:]
     private var scoreFrames: AnyCancellable?
     private var boardFrames: AnyCancellable?
     private var scope: CountUpLiveSession.Scope?
     private var emit: ((CountUpLiveSession.Input) -> Void)?
     private var preparation: CountUpLiveSession.Preparation?
+    private var approvedPoseClocks: [LivePoseStream.View: Pose.Clock] = [:]
 
     init(setup: Setup, feed: BoardFeed, history: CountUpHistory) {
         self.setup = setup
@@ -84,22 +88,32 @@ final class CountUpAcquisition {
             let boardReady = self.armBoard()
             let frontArm = self.setup.frontUpperArmPixels
             var connections = evidence.connections
+            var clockErrors = evidence.clockErrorUS
+            var clockCoverage: [ThrowEventMatcher.Source: ThrowEventMatcher.Interval] = [:]
+            self.approvedPoseClocks.removeAll()
             let now = LabClock.now
             for (view, source) in [(LivePoseStream.View.front, ThrowEventMatcher.Source.front), (.side, .side)] {
                 guard let clock = self.setup.poseClock(view), clock.isValid,
-                      clock.connectionID == connections[source]?.id,
-                      clock.covers(mac: now, through: now + 8) else {
+                      clock.connectionID == connections[source]?.id, clock.errorSeconds <= 0.015,
+                      let error = Int64(exactly: (clock.errorSeconds * 1_000_000).rounded(.up)),
+                      let coverage = clock.certifiedCoverageUS,
+                      clock.covers(mac: now, through: now + CountUpLiveSession.requiredClockCoverageSeconds) else {
                     connections.removeValue(forKey: source)
                     continue
                 }
+                clockErrors[source] = max(clockErrors[source] ?? error, error)
+                clockCoverage[source] = coverage
+                self.approvedPoseClocks[view] = clock
             }
             let result = CountUpLiveSession.Preparation(
                 display: self.score.canStart ? evidence.display : nil,
                 front: frontArm.isFinite && frontArm > 0 ? evidence.front : nil, side: evidence.side,
                 boardCalibration: boardReady ? evidence.boardCalibration : nil, connections: connections,
-                clockErrorUS: evidence.clockErrorUS, preservesOriginals: evidence.preservesOriginals,
+                clockErrorUS: clockErrors, preservesOriginals: evidence.preservesOriginals,
                 configuration: evidence.configuration, flightTimeUS: evidence.flightTimeUS,
-                releaseDetectorValidated: evidence.releaseDetectorValidated)
+                releaseDetectorValidated: self.setup.sideTiming()?.isVerified(
+                    for: evidence.configuration.conditions.captureCompatibilityID) == true,
+                poseClockCoverageUS: clockCoverage)
             self.preparation = result
             return result
         }, start: { [weak self] scope, emit in
@@ -116,6 +130,9 @@ final class CountUpAcquisition {
             self.scope = nil
             self.buffers.removeAll()
             self.raw.removeAll()
+            self.releases = .init()
+            self.closedWindows.removeAll()
+            self.approvedPoseClocks.removeAll()
             self.score = .init(gameID: UUID(), ocr: self.setup.scoreOCR)
             self.board = .init()
         })
@@ -155,9 +172,13 @@ final class CountUpAcquisition {
         case .setup(let header):
             guard header.recordingID == scope.recordingID, header.streamID == route.stream,
                   header.view == route.view, header.connectionID == route.connection,
-                  buffers[route.view] == nil, let clock = setup.poseClock(route.view),
+                  buffers[route.view] == nil, let clock = approvedPoseClocks[route.view],
                   clock.connectionID == route.connection else { return }
-            buffers[route.view] = .init(scope: scope, setup: header, clock: clock)
+            guard let buffer = Pose.ViewBuffer(scope: scope, setup: header, clock: clock) else { return }
+            buffers[route.view] = buffer
+            let view: ObservationArchive.View = route.view == .front ? .front : .side
+            emit?(.originalGrid(.init(view: view, streamID: header.streamID, connectionID: header.connectionID,
+                firstSequence: 0, firstMacSeconds: clock.macSeconds(header.sourceOriginSeconds), periodSeconds: header.period)))
         case .frame(let frame):
             guard frame.streamID == route.stream, var buffer = buffers[route.view] else { return }
             // Any older candidate would have already missed its live presentation deadline.
@@ -171,6 +192,16 @@ final class CountUpAcquisition {
             default: break
             }
         }
+    }
+
+    func ingestRelease(_ transition: SideReleaseDetector.Transition, route: PoseRoute, arrivedAt: Double) {
+        guard let scope, route.view == .side, route.stream == transition.streamID,
+              route.connection == transition.connectionID, let side = buffers[.side],
+              let entry = releases.record(transition, arrivedAt: arrivedAt, setup: side.setup) else { return }
+        let root = history.archive.root.appendingPathComponent(scope.gameID.uuidString, isDirectory: true)
+            .appendingPathComponent("side-release-observations", isDirectory: true)
+        do { try history.archive.store(entry, at: root.appendingPathComponent(entry.id.uuidString + ".json")) }
+        catch { emit?(.sourceFailed) }
     }
 
     private func persistPose(_ view: LivePoseStream.View) {
@@ -188,12 +219,19 @@ final class CountUpAcquisition {
     /// Missing contact or direct release stays missing even when OCR has a confirmed score.
     func match(_ search: ThrowSearch, competitors: [CountUpIntegration.IndexedSlot]) throws {
         guard let scope, let emit else { return }
-        let active = buffers[search.view]
-        let release: ThrowEventMatcher.Observation?
-        if let active, case .candidate(let candidate) = Pose.release(id: search.releaseID, buffer: active,
-            evidence: search.releaseEvidence, validation: search.releaseValidation,
-            arrivalSeconds: search.releaseArrival, receiptCutoffUS: search.cutoffUS) { release = candidate }
-        else { release = nil }
+        let compatibleID = preparation?.configuration.conditions.captureCompatibilityID
+        var releaseCandidates: [ThrowEventMatcher.Observation] = []
+        if let side = buffers[.side], let compatibleID, let preparation {
+            releaseCandidates = releases.candidates(buffer: side, timing: setup.sideTiming(),
+                captureCompatibilityID: compatibleID, cutoffUS: search.cutoffUS).filter { release in
+                    guard let capture = release.capture, capture.lowerBound >= 0 else { return false }
+                    return ([search.slot] + competitors).contains { entry in
+                        guard let impact = entry.candidate.impactSearch, impact.lowerBound >= 0 else { return false }
+                        return preparation.flightTimeUS.overlaps(
+                            (impact.lowerBound - capture.upperBound)...(impact.upperBound - capture.lowerBound))
+                    }
+                }
+        }
 
         let candidate = search.slot.candidate.impactSearch.flatMap { time in
             board.inspect(frames, search: Double(time.lowerBound) / 1_000_000 ... Double(time.upperBound) / 1_000_000)
@@ -209,19 +247,26 @@ final class CountUpAcquisition {
         }
         emit(.board(.init(observations: impacts, evidence: distances, slots: [search.slot] + competitors)))
 
-        var poses = release.map { [$0] } ?? []
+        var poses = releaseCandidates
         var views: [UUID: CountUpIntegration.PoseInput] = [:]
-        if let release, let preparation {
+        if let preparation {
             let arm: TwoViewPoseFeatures.ThrowingArm = preparation.configuration.conditions.throwingArm == .left ? .left : .right
-            for (view, buffer) in buffers {
-                let proof = view == .front ? preparation.front : preparation.side
-                if case .ready(let window) = try buffer.window(id: UUID(), throwID: search.slot.candidate.id,
-                    release: release, arm: arm, rotation: setup.rotation(view),
-                    preparationUpperArmPixels: view == .front ? setup.frontUpperArmPixels : nil,
-                    featureError: proof?.independentGeometryError, receiptCutoffUS: search.cutoffUS,
-                    displayDeadlineUS: search.slot.candidate.displayDeadline) {
-                    poses.append(window.observation)
-                    views[window.observation.id] = window.input
+            for release in releaseCandidates {
+                for (view, buffer) in buffers {
+                    let proof = view == .front ? preparation.front : preparation.side
+                    let key = WindowKey(release: release.id, slot: search.slot.candidate.id, view: view)
+                    if closedWindows[key] == nil,
+                       case .ready(let window) = try buffer.window(id: UUID(), throwID: search.slot.candidate.id,
+                        release: release, arm: arm, rotation: setup.rotation(view),
+                        preparationUpperArmPixels: view == .front ? setup.frontUpperArmPixels : nil,
+                        featureError: proof?.independentGeometryError, receiptCutoffUS: search.cutoffUS,
+                        displayDeadlineUS: search.slot.candidate.displayDeadline) {
+                        closedWindows[key] = window
+                    }
+                    if let window = closedWindows[key] {
+                        poses.append(window.observation)
+                        views[window.observation.id] = window.input
+                    }
                 }
             }
         }
