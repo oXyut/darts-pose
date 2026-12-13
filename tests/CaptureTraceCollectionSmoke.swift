@@ -1,0 +1,138 @@
+import Foundation
+
+@main enum CaptureTraceCollectionSmoke {
+    typealias Gate = CaptureTraceCollectionGate
+
+    static func require(_ flag: Bool, _ label: String) throws {
+        if !flag { throw NSError(domain: label, code: 1) }
+    }
+
+    static func rejects(_ expected: Gate.Failure, _ block: () throws -> Void) throws {
+        do {
+            try block()
+            throw NSError(domain: "unexpected successful admission", code: 1)
+        } catch let actual as Gate.Failure {
+            try require(actual == expected, "wrong refusal: \(actual), expected \(expected)")
+        }
+    }
+
+    static func main() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let sourceRoot = root.appendingPathComponent("source")
+        let targetRoot = root.appendingPathComponent("mac-private-stage")
+        let sender = CaptureTraceArchive(root: sourceRoot)
+        let mac = CaptureTraceArchive(root: targetRoot)
+        let session = UUID(), take = UUID(), frontPeer = UUID(), epoch = UUID()
+        let association = Gate.Scope(session: session, take: take, peer: frontPeer, epoch: epoch, role: .front, chunkCount: 2)
+        let front = Gate.TrustedReceiver(authenticated: true, peer: frontPeer, epoch: epoch, role: .front)
+        let reconnected = Gate.TrustedReceiver(authenticated: true, peer: frontPeer, epoch: UUID(), role: .front)
+        let otherView = Gate.TrustedReceiver(authenticated: true, peer: frontPeer, epoch: epoch, role: .side)
+        let unknown = Gate.TrustedReceiver(authenticated: false, peer: frontPeer, epoch: epoch, role: .front)
+        try rejects(.noTransferConsent) {
+            _ = try Gate(scope: association, sourceTransferConsent: nil, macTransferConsent: association,
+                         receiver: front, now: 100, ttl: 20, maxResourceBytes: 4_000, maxTotalBytes: 30_000)
+        }
+        try rejects(.noTransferConsent) {
+            _ = try Gate(scope: association, sourceTransferConsent: association, macTransferConsent: nil,
+                         receiver: front, now: 100, ttl: 20, maxResourceBytes: 4_000, maxTotalBytes: 30_000)
+        }
+        func open(now: Double = 100, ttl: Double = 20) throws -> Gate {
+            try Gate(scope: association, sourceTransferConsent: association, macTransferConsent: association,
+                     receiver: front, now: now, ttl: ttl, maxResourceBytes: 4_000, maxTotalBytes: 30_000)
+        }
+        var gate = try open()
+        let capture = CaptureObservationTap.Stamp(native: .init(value: 120, scale: 600, epoch: 0), sourceHostSeconds: 10.2)
+        let point = CaptureObservationTap.Point(index: 13, x: 0.3, y: 0.4, z: 0, visibility: 0.9, presence: nil)
+        let a = CaptureTraceArchive.Chunk(schemaVersion: 1, takeID: take, index: 0, records: [
+            .began(take: take, session: session, orientation: "landscape"),
+            .frame(take: take, sequence: 0, stamp: capture, disposition: .pose([point]))])
+        let b = CaptureTraceArchive.Chunk(schemaVersion: 1, takeID: take, index: 1, records: [
+            .ended(take: take, reason: .requested, observationsIncomplete: false)])
+        try sender.append(a)
+        try sender.append(b)
+        let declared = try sender.seal(takeID: take, chunkCount: 2)
+        let encode = JSONEncoder(), decode = JSONDecoder()
+        let first = try encode.encode(a), next = try encode.encode(b), terminal = try encode.encode(declared)
+        let firstName = gate.expectedName(for: .chunk(0))
+        try rejects(.wrongPeer) { _ = try gate.admit(name: firstName, byteCount: first.count, receiver: unknown, now: 101) }
+        try rejects(.wrongPeer) { _ = try gate.admit(name: firstName, byteCount: first.count, receiver: reconnected, now: 101) }
+        try rejects(.wrongPeer) { _ = try gate.admit(name: firstName, byteCount: first.count, receiver: otherView, now: 101) }
+        try rejects(.unexpectedArtifact) { _ = try gate.admit(name: "../" + firstName, byteCount: first.count, receiver: front, now: 101) }
+        try rejects(.unexpectedArtifact) { _ = try gate.admit(name: "video.mov", byteCount: first.count, receiver: front, now: 101) }
+        try rejects(.tooLarge) { _ = try gate.admit(name: firstName, byteCount: 4_001, receiver: front, now: 101) }
+
+        // Separate fresh receive window for a different-session payload.
+        var mismatched = try open()
+        let bad = CaptureTraceArchive.Chunk(schemaVersion: 1, takeID: take, index: 0, records: [
+            .began(take: take, session: UUID(), orientation: "landscape")])
+        let badReceipt = try mismatched.admit(name: mismatched.expectedName(for: .chunk(0)),
+                                             byteCount: encode.encode(bad).count, receiver: front, now: 102)
+        try rejects(.invalidPayload) { try mismatched.validateChunk(bad, receipt: badReceipt, receiver: front, now: 102) }
+        mismatched.revoke()
+        try require(!FileManager.default.fileExists(atPath: targetRoot.path), "a rejected artifact reached staging")
+
+        let receipt = try gate.admit(name: firstName, byteCount: first.count, receiver: front, now: 103)
+        let firstChunk = try decode.decode(CaptureTraceArchive.Chunk.self, from: first)
+        try gate.validateChunk(firstChunk, receipt: receipt, receiver: front, now: 103)
+        try rejects(.writeNotConfirmed) { try gate.storedChunk(firstChunk, receipt: receipt, local: mac, receiver: front, now: 104) }
+        try mac.append(firstChunk)
+        try gate.storedChunk(firstChunk, receipt: receipt, local: mac, receiver: front, now: 104)
+        try rejects(.unexpectedArtifact) { _ = try gate.admit(name: firstName, byteCount: first.count, receiver: front, now: 104) }
+        let nextName = gate.expectedName(for: .chunk(1))
+        let secondReceipt = try gate.admit(name: nextName, byteCount: next.count, receiver: front, now: 105)
+        let secondChunk = try decode.decode(CaptureTraceArchive.Chunk.self, from: next)
+        try gate.validateChunk(secondChunk, receipt: secondReceipt, receiver: front, now: 105)
+        try mac.append(secondChunk)
+        try gate.storedChunk(secondChunk, receipt: secondReceipt, local: mac, receiver: front, now: 105)
+        let terminalName = gate.expectedName(for: .terminal)
+        let endReceipt = try gate.admit(name: terminalName, byteCount: terminal.count, receiver: front, now: 106)
+        let end = try decode.decode(CaptureTraceArchive.Commit.self, from: terminal)
+        try gate.validateTerminal(end, receipt: endReceipt, receiver: front, now: 106)
+        try rejects(.terminalMismatch) { try gate.storedTerminal(end, receipt: endReceipt, local: mac, receiver: front, now: 106) }
+        let rebuilt = try mac.seal(takeID: take, chunkCount: 2)
+        try require(rebuilt == end, "Mac reconstruction mismatch")
+        let liar = CaptureTraceArchive.Commit(schemaVersion: 1, takeID: take, chunkCount: 2, frameCount: 999,
+            indeterminateSpanCount: 0, indeterminateFrameCount: 0, endReason: .requested, observationsIncomplete: false)
+        try rejects(.terminalMismatch) { try gate.storedTerminal(liar, receipt: endReceipt, local: mac, receiver: front, now: 106) }
+        try gate.storedTerminal(end, receipt: endReceipt, local: mac, receiver: front, now: 107)
+        try require(gate.hasVerifiedReceipt, "verified Mac receipt missing")
+        var quota = try Gate(scope: association, sourceTransferConsent: association, macTransferConsent: association,
+                             receiver: front, now: 100, ttl: 20,
+                             maxResourceBytes: first.count, maxTotalBytes: first.count)
+        let entireQuota = try quota.admit(name: quota.expectedName(for: .chunk(0)), byteCount: first.count,
+                                          receiver: front, now: 103)
+        try quota.storedChunk(firstChunk, receipt: entireQuota, local: mac, receiver: front, now: 104)
+        try rejects(.tooLarge) {
+            _ = try quota.admit(name: quota.expectedName(for: .chunk(1)), byteCount: next.count, receiver: front, now: 105)
+        }
+        let inspected = try CaptureTraceInspection.read(archive: mac, takeID: take)
+        try require(inspected.sessionID == session && inspected.poseFrames == 1, "Mac replay unavailable")
+
+        var expired = try open(ttl: 2)
+        let receiptBeforeExpiry = try expired.admit(name: expired.expectedName(for: .chunk(0)),
+            byteCount: first.count, receiver: front, now: 101)
+        try rejects(.expired) {
+            try expired.validateChunk(firstChunk, receipt: receiptBeforeExpiry, receiver: front, now: 102)
+        }
+        var cancelled = try open()
+        let late = try cancelled.admit(name: cancelled.expectedName(for: .chunk(0)),
+            byteCount: first.count, receiver: front, now: 101)
+        cancelled.revoke()
+        try rejects(.permissionEnded) {
+            try cancelled.validateChunk(firstChunk, receipt: late, receiver: front, now: 102)
+        }
+        // Revocation is immediate admission control, not a filesystem receipt
+        // nor proof that a remote or independently retained copy was discarded.
+        gate.revoke()
+        try require(!gate.hasVerifiedReceipt && FileManager.default.fileExists(atPath: targetRoot.path),
+                    "revocation incorrectly reported physical deletion")
+        try FileManager.default.removeItem(at: targetRoot)
+        try require(!FileManager.default.fileExists(atPath: targetRoot.path) &&
+                   FileManager.default.fileExists(atPath: sourceRoot.path), "discard scope conjoined separate copies")
+        try rejects(.permissionEnded) {
+            _ = try gate.admit(name: firstName, byteCount: first.count, receiver: front, now: 108)
+        }
+        print("PASS: explicit matched transfer consent; short-lived authenticated take/session/role/epoch binding; artifact cap and verification; local discard distinct from revoke")
+    }
+}
