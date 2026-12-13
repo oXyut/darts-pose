@@ -2,6 +2,7 @@ import UIKit
 import AVFoundation
 import Combine
 import CoreImage
+import CryptoKit
 import Foundation
 import MediaPipeTasksVision
 
@@ -121,6 +122,7 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
     private var reassertedLayout = false
     private let output = AVCaptureVideoDataOutput()
     private var model: PoseLandmarker?
+    private var observationEstimatorRevision: String?
     private var take: Take?
     private struct ObservationRequest {
         let tap: CaptureObservationTap
@@ -138,6 +140,12 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
         capture.async {
             let allowed = self.take == nil && self.labID == nil && !self.writing
             if allowed {
+                if sink != nil, self.observationEstimatorRevision == nil,
+                   let asset = Bundle.main.url(forResource: "pose_landmarker_lite", withExtension: "task"),
+                   let bytes = try? Data(contentsOf: asset, options: .mappedIfSafe) {
+                    self.observationEstimatorRevision = "blazepose-lite-video-cpu/sha256:"
+                        + SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+                }
                 self.nextObservation = sink.map {
                     ObservationRequest(tap: CaptureObservationTap(sink: $0), recordingFinished: recordingFinished)
                 }
@@ -555,11 +563,20 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
         }
     }
 
-    private func observationStamp(_ buffer: CMSampleBuffer) -> CaptureObservationTap.Stamp {
+    private func observationStamp(_ buffer: CMSampleBuffer, includeImageBasis: Bool = false) -> CaptureObservationTap.Stamp {
         let pts = CMSampleBufferGetPresentationTimeStamp(buffer)
         let native: CaptureObservationTap.NativeTime? =
             pts.isNumeric && pts.timescale > 0 ? .init(value: pts.value, scale: pts.timescale, epoch: pts.epoch) : nil
-        return .init(native: native, sourceHostSeconds: LabClock.captureHostTime(pts,clock:session.synchronizationClock))
+        var basis: CaptureObservationTap.ImageBasis?
+        if includeImageBasis, let pixel = CMSampleBufferGetImageBuffer(buffer), let revision = observationEstimatorRevision {
+            // MPImage(sampleBuffer:) passes these very pixels to inference with .up.
+            // Do not infer physical mirror/orientation from mutable connection state.
+            basis = .init(version: 1, width: CVPixelBufferGetWidth(pixel), height: CVPixelBufferGetHeight(pixel),
+                          inputOrientation: "up", mirrored: nil, space: "mediapipe-normalized-input-xy",
+                          estimatorRevision: revision)
+        }
+        return .init(native: native, sourceHostSeconds: LabClock.captureHostTime(pts,clock:session.synchronizationClock),
+                     imageBasis: basis)
     }
 
     func captureOutput(_ output: AVCaptureOutput, didDrop sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
@@ -583,7 +600,7 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
         let callbackHost = LabClock.now
         take?.noteRawCallback(host:callbackHost)
         let tap = take == nil ? nil : captureObservationTap
-        let observation = tap?.reserve(observationStamp(sampleBuffer))
+        let observation = tap?.reserve(observationStamp(sampleBuffer, includeImageBasis: true))
         guard let model, let pixel = CMSampleBufferGetImageBuffer(sampleBuffer) else {
             tap?.resolve(observation, as: .indeterminate(.malformedCapture))
             return
