@@ -128,6 +128,8 @@ struct Studio: View {
         .background(CaptureWindowOrientationReader(changed:tracker.updateInterfaceOrientation).allowsHitTesting(false))
         .preferredColorScheme(.dark)
         .onAppear {
+            diagnostics.onDiscard = { [weak lab] lease in lab?.cancelDiagnosticsTransfer(lease) }
+            diagnostics.onEnded = { [weak lab] result in lab?.sendSealedDiagnostics(result) }
             lab.pipeline = tracker
             lab.setForeground(phase == .active)
         }
