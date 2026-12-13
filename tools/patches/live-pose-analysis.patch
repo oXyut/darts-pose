@@ -184,10 +184,11 @@
                  }
 --- a/PoseTrack/LabPeer.swift
 +++ b/PoseTrack/LabPeer.swift
-@@ -804,6 +804,22 @@
+@@ -804,6 +804,25 @@
          guard let peer else { return false }
          return send(message, to: peer)
      }
++#if POSE_LIVE_ANALYSIS
 +    var onLivePoseAnalysis: ((LivePoseStream.Packet, Double) -> Void)?
 +
 +    @discardableResult
@@ -204,13 +205,16 @@
 +        }
 +    }
 +
++#endif
++
      func sendLivePose(_ packet:LabMessage) {
          guard !isHost,let peer,let bytes=try? JSONEncoder().encode(packet),bytes.count<=2048 else { return }
          try? link.send(bytes,toPeers:[peer],with:.unreliable)
-@@ -895,6 +911,15 @@
+@@ -895,6 +914,17 @@
          }
      }
      func session(_ session: MCSession, didReceive data: Data, fromPeer p: MCPeerID) {
++#if POSE_LIVE_ANALYSIS
 +        if LivePoseStream.recognizes(data) {
 +            let arrived = LabClock.now
 +            guard !LabBuildScope.diagnostics, let packet = LivePoseStream.decode(data) else { return }
@@ -220,11 +224,21 @@
 +            }
 +            return
 +        }
++#endif
          if data.starts(with: Self.previewMagic) {
              guard data.count > Self.previewMagic.count, data.count <= Self.previewLimit + Self.previewMagic.count else { return }
              DispatchQueue.main.async {
 --- a/tools/build-mac-lab.sh
 +++ b/tools/build-mac-lab.sh
+@@ -2,7 +2,7 @@
+ set -euo pipefail
+ cd "$(dirname "$0")/.."
+ app="${1:-$PWD/DerivedData/PoseMacLab.app}"
+-flags=(-swift-version 5)
++flags=(-swift-version 5 -D POSE_LIVE_ANALYSIS)
+ plist=MacLab/Info.plist
+ case "${2:-}" in
+     "") ;;
 @@ -15,10 +15,10 @@
  esac
  mkdir -p "$app/Contents/MacOS"
@@ -276,3 +290,19 @@
  				A00000000000000000000089 /* CaptureObservationTap.swift in Sources */,
  				A00000000000000000000124 /* CaptureTraceAssembler.swift in Sources */,
  				A00000000000000000000123 /* CaptureTraceArchive.swift in Sources */,
+@@ -222,6 +230,7 @@
+ 				);
+ 				MARKETING_VERSION = 0.1.0;
+ 				PRODUCT_BUNDLE_IDENTIFIER = net.posetrack.device.threeview;
++				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) POSE_LIVE_ANALYSIS";
+ 				PRODUCT_NAME = "$(TARGET_NAME)";
+ 				SUPPORTED_PLATFORMS = iphoneos;
+ 				TARGETED_DEVICE_FAMILY = "1,2";
+@@ -249,6 +258,7 @@
+ 				);
+ 				MARKETING_VERSION = 0.1.0;
+ 				PRODUCT_BUNDLE_IDENTIFIER = net.posetrack.device.threeview;
++				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) POSE_LIVE_ANALYSIS";
+ 				PRODUCT_NAME = "$(TARGET_NAME)";
+ 				SUPPORTED_PLATFORMS = iphoneos;
+ 				TARGETED_DEVICE_FAMILY = "1,2";
