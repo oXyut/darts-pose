@@ -51,7 +51,18 @@ import Foundation
             try controller.finish(bounded, ticket: ticket, callback: identity, now: Double(index + 2))
             precondition(controller.hasVerifiedReceipt == (index == 1))
         }
+        let owner = try CaptureTraceOwner(applicationSupport: root, optedIn: true)
+        let imported = try controller.persistVerified(to: owner, slot: "iphone")
         try controller.cancel()
+        let reopened = try CaptureTraceOwner(applicationSupport: root, optedIn: true, createIfMissing: false)
+        let durable = try reopened.verifiedCommit(imported)
+        let association = try reopened.state(imported).collection
+        precondition(durable == terminal && association?.session == scope.session && association?.slot == "iphone"
+                     && association?.view == "front" && association?.receiverEpoch == identity.epoch)
+        try reopened.discard(imported)
+        let all = try reopened.retained()
+        let original = try source.verify(takeID: scope.take)
+        precondition(all.isEmpty && original == terminal)
         print("PASS: exact trace consent negotiation, artifact names and legacy message decoding")
     }
 }
