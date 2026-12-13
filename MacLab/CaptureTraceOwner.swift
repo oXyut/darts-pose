@@ -30,6 +30,13 @@ final class CaptureTraceOwner {
         fileprivate let localID: UUID
     }
 
+    struct CollectionAssociation: Codable, Equatable {
+        let session: UUID
+        let slot: String
+        let view: String
+        let receiverEpoch: UUID
+    }
+
     struct State: Codable, Equatable {
         let lease: Lease
         let end: End
@@ -38,6 +45,7 @@ final class CaptureTraceOwner {
         let observationsIncomplete: Bool?
         let sealProblem: SealProblem?
         let startedAt: Date?
+        var collection: CollectionAssociation? = nil
     }
 
     private let root: URL
@@ -111,7 +119,8 @@ final class CaptureTraceOwner {
     /// A failed or cancelled recording retains locally observed evidence.
     /// Missing or invalid trace termination is returned as unsealed, not success.
     @discardableResult
-    func end(_ outcome: End, under lease: Lease, expectedChunks: Int?, knownLoss: SealProblem? = nil) throws -> State {
+    func end(_ outcome: End, under lease: Lease, expectedChunks: Int?, knownLoss: SealProblem? = nil,
+             collection: CollectionAssociation? = nil) throws -> State {
         try locked {
             let prior = try read(lease)
             guard outcome != .open else { throw Failure.inactive }
@@ -132,8 +141,9 @@ final class CaptureTraceOwner {
             } else {
                 problem = .chunkCountUnavailable
             }
-            let result = State(lease: lease, end: outcome, persistence: seal == nil ? .unsealed : .sealed,
+            var result = State(lease: lease, end: outcome, persistence: seal == nil ? .unsealed : .sealed,
                                observationsIncomplete: seal?.observationsIncomplete, sealProblem: problem, startedAt: prior.startedAt)
+            result.collection = seal != nil ? collection : nil
             // On a real filesystem error, throw rather than saying this status was retained.
             try save(result)
             return result
@@ -172,6 +182,14 @@ final class CaptureTraceOwner {
         try locked {
             _ = try read(lease)
             return try archive(lease).chunk(takeID: lease.takeID, index: index)
+        }
+    }
+
+    func verifiedCommit(_ lease: Lease) throws -> CaptureTraceArchive.Commit {
+        try locked {
+            let current = try read(lease)
+            guard current.persistence == .sealed else { throw Failure.inactive }
+            return try archive(lease).verify(takeID: lease.takeID)
         }
     }
 
