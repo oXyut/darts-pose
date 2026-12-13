@@ -1,0 +1,278 @@
+--- a/PoseTrack/Pipeline.swift
++++ b/PoseTrack/Pipeline.swift
+@@ -122,6 +122,42 @@
+     private var reassertedLayout = false
+     private let output = AVCaptureVideoDataOutput()
+     private var model: PoseLandmarker?
++    private var livePoseTap: LivePosePipelineTap?
++
++    /// Opt in before the Count Up run is armed. The caller owns authorization and transport.
++    func setLivePoseAnalysis(_ request: LivePosePipelineTap.Request?,
++                             send: @escaping (LivePoseStream.Packet) -> Void,
++                             completed: @escaping (Bool) -> Void) {
++        capture.async {
++            if let request {
++                guard !LabBuildScope.diagnostics, self.active, self.labID == nil, self.take == nil,
++                      !self.writing, self.nextObservation == nil,
++                      self.requestedCaptureFPS == LivePoseStream.framesPerSecond,
++                      request.startSourceSeconds.isFinite, request.startSourceSeconds > LabClock.now,
++                      let asset = Bundle.main.url(forResource: "pose_landmarker_lite", withExtension: "task"),
++                      let modelBytes = try? Data(contentsOf: asset, options: .mappedIfSafe) else {
++                    DispatchQueue.main.async { completed(false) }
++                    return
++                }
++                let revision = "blazepose-lite-video-cpu/sha256:"
++                    + SHA256.hash(data: modelBytes).map { String(format: "%02x", $0) }.joined()
++                guard revision == LivePoseStream.estimatorRevision, request.startSourceSeconds > LabClock.now else {
++                    DispatchQueue.main.async { completed(false) }
++                    return
++                }
++                self.livePoseTap = LivePosePipelineTap(request: request, send: send)
++            } else {
++                self.livePoseTap = nil
++            }
++            DispatchQueue.main.async { completed(true) }
++        }
++    }
++
++    private var recordingLivePoseTap: LivePosePipelineTap? {
++        guard let livePoseTap, take != nil, labID == livePoseTap.request.recordingID,
++              captureObservationTap == nil else { return nil }
++        return livePoseTap
++    }
+     private var observationEstimatorRevision: String?
+     private var take: Take?
+     private struct ObservationRequest {
+@@ -449,6 +485,7 @@
+             if self.take != nil { self.finishCurrent(observationReason: observationReason) }
+             else if !self.writing { self.finishLab(nil) }
+             self.active = false
++            self.livePoseTap = nil
+             self.generation += 1
+             if self.session.isRunning { self.session.stopRunning() }
+             self.model = nil
+@@ -580,6 +617,7 @@
+     private func finishLab(_ url: URL?) {
+         let reply = labPreparationReply
+         let callback = labCompletion
++        if labID == livePoseTap?.request.recordingID { livePoseTap = nil }
+         if let reservation = labReservation { nextObservation?.cancelReservation(reservation) }
+         labReservation = nil
+         labPrepared?.abort(); labPrepared = nil
+@@ -652,6 +690,12 @@
+         lost += 1
+         let reason = CMGetAttachment(sampleBuffer,key:kCMSampleBufferAttachmentKey_DroppedFrameReason,attachmentModeOut:nil) as? String ?? "unknown"
+         take?.noteDrop(reason)
++        if let live = recordingLivePoseTap, !connection.isVideoMirrored,
++           let slot = live.reserve(observationStamp(sampleBuffer), callbackSeconds: LabClock.now, dropped: true) {
++            let knownDrop = reason == kCMSampleBufferDroppedFrameReason_FrameWasLate as String
++                || reason == kCMSampleBufferDroppedFrameReason_OutOfBuffers as String
++            live.offer(slot.finish(knownDrop ? .physicalDrop : .indeterminate(.unknownCaptureDiscontinuity)))
++        }
+         if take != nil, let tap = captureObservationTap {
+             let stamp = observationStamp(sampleBuffer)
+             if reason == kCMSampleBufferDroppedFrameReason_FrameWasLate as String
+@@ -699,6 +743,13 @@
+         lastCameraDimensions = (width,height)
+         let capturedTake = take
+         let host = LabClock.captureHostTime(pts,clock:session.synchronizationClock)
++        let live = !connection.isVideoMirrored ? recordingLivePoseTap : nil
++        let liveFrame = live?.reserve(.init(
++            native: .init(value: pts.value, scale: pts.timescale, epoch: pts.epoch),
++            sourceHostSeconds: host,
++            imageBasis: .init(version: 1, width: width, height: height, inputOrientation: "up",
++                mirrored: false, space: "mediapipe-normalized-input-xy",
++                estimatorRevision: LivePoseStream.estimatorRevision)), callbackSeconds: callbackHost)
+         let ticket = capturedTake?.offerVideo(sampleBuffer,pts:pts,width:width,height:height,
+                                                hostPTS:host,callbackHost:callbackHost)
+         let now = ProcessInfo.processInfo.systemUptime
+@@ -715,9 +766,10 @@
+             return
+         }
+         let ms = Int((CMTimeSubtract(pts, epoch).seconds * 1000).rounded())
+-        let step = 1000 / Double(limit)
++        let step = 1000 / Double(liveFrame == nil ? limit : LivePoseStream.framesPerSecond)
+         let due = nextPoseMS ?? Double(ms)
+-        guard ms > lastPoseMS, Double(ms) + 1 >= due else {
++        guard ms > lastPoseMS, liveFrame != nil || Double(ms) + 1 >= due else {
++            if let liveFrame { live?.offer(liveFrame.finish(.intentionalSkip)) }
+             tap?.resolve(observation, as: .intentionalSkip)
+             return
+         }
+@@ -725,6 +777,7 @@
+         nextPoseMS = due + (missed + 1) * step
+         lastPoseMS = ms
+         guard !inFlight else {
++            if let liveFrame { live?.offer(liveFrame.finish(.busySkip)) }
+             tap?.resolve(observation, as: .busySkip)
+             take?.info.pose_busy_skips += 1
+             return
+@@ -732,7 +785,9 @@
+         inFlight = true
+         let currentGeneration = generation
+         capturedTake?.info.pose_attempts += 1
++        let renderPreview = live == nil || host.map { live?.shouldRenderPreview(captureSeconds: $0) == true } == true
+         inference.async {
++            let inferenceStarted = LabClock.now
+             let start = ProcessInfo.processInfo.systemUptime
+             let outcome: Result<([Joint], CaptureObservationTap.BodyClassification?), Error> = Result {
+                 let image = try MPImage(sampleBuffer: sampleBuffer)
+@@ -746,16 +801,35 @@
+                                  visibility: v.flatMap { $0.isFinite ? $0 : nil },
+                                  presence: p.flatMap { $0.isFinite ? $0 : nil })
+                 }
+-                let classification = observation == nil ? nil :
++                let classification = observation == nil && liveFrame == nil ? nil :
+                     CaptureObservationTap.classify(rawCount: raw.count, validCount: joints.count)
+                 return (joints.count == 33 ? joints : [], classification)
+             }
++            let inferenceFinished = LabClock.now
+             let latency = (ProcessInfo.processInfo.systemUptime - start) * 1000
+-            // Render the exact buffer sent to BlazePose. No separate camera preview can mirror it.
+-            let src = CIImage(cvPixelBuffer: pixel)
+-            let scale = min(1.0, 480.0 / src.extent.width)
+-            let scaled = src.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+-            let previewImage = self.previewRenderer.createCGImage(scaled, from: scaled.extent.integral)
++            if let liveFrame {
++                let disposition: CaptureObservationTap.Disposition
++                switch outcome {
++                case .success(let (points, .pose)):
++                    disposition = .pose(points.filter { (11...16).contains($0.i) }.map {
++                        .init(index: $0.i, x: $0.x, y: $0.y, z: $0.z, visibility: $0.visibility, presence: $0.presence)
++                    })
++                case .success((_, .noBody)): disposition = .noBody
++                case .success: disposition = .invalidLandmarks
++                case .failure: disposition = .estimatorError
++                }
++                live?.offer(liveFrame.finish(disposition, inference: inferenceStarted...inferenceFinished))
++            }
++            // The ordinary preview keeps using the exact buffer sent to BlazePose.
++            let previewImage: CGImage?
++            if renderPreview {
++                let src = CIImage(cvPixelBuffer: pixel)
++                let scale = min(1.0, 480.0 / src.extent.width)
++                let scaled = src.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
++                previewImage = self.previewRenderer.createCGImage(scaled, from: scaled.extent.integral)
++            } else {
++                previewImage = nil
++            }
+             self.capture.async {
+                 self.inFlight = false
+                 guard self.active, self.generation == currentGeneration else { return }
+@@ -775,14 +849,18 @@
+                     if let capturedTake, self.take === capturedTake, let ticket {
+                         capturedTake.appendPose(points,latency:latency,ticket:ticket)
+                     }
+-                    DispatchQueue.main.async {
+-                        self.preview = previewImage.map { AlignedPreview(image: $0, joints: points,captureHostS:host) }
++                    if renderPreview {
++                        DispatchQueue.main.async {
++                            self.preview = previewImage.map { AlignedPreview(image: $0, joints: points,captureHostS:host) }
++                        }
+                     }
+                 case .failure(let error):
+                     tap?.resolve(observation, as: .estimatorError)
+                     if let capturedTake, self.take === capturedTake { capturedTake.info.pose_errors += 1 }
+-                    DispatchQueue.main.async {
+-                        self.preview = previewImage.map { AlignedPreview(image: $0, joints: [],captureHostS:host) }
++                    if renderPreview {
++                        DispatchQueue.main.async {
++                            self.preview = previewImage.map { AlignedPreview(image: $0, joints: [],captureHostS:host) }
++                        }
+                     }
+                     if self.callbacks == 0 { self.report(error) }
+                 }
+--- a/PoseTrack/LabPeer.swift
++++ b/PoseTrack/LabPeer.swift
+@@ -804,6 +804,22 @@
+         guard let peer else { return false }
+         return send(message, to: peer)
+     }
++    var onLivePoseAnalysis: ((LivePoseStream.Packet, Double) -> Void)?
++
++    @discardableResult
++    func sendLivePoseAnalysis(_ packet: LivePoseStream.Packet) -> Bool {
++        guard !LabBuildScope.diagnostics, !isHost, let peer, let bytes = LivePoseStream.encode(packet) else { return false }
++        do {
++            switch packet {
++            case .setup: try link.send(bytes, toPeers: [peer], with: .reliable)
++            case .frame: try link.send(bytes, toPeers: [peer], with: .unreliable)
++            }
++            return true
++        } catch {
++            return false
++        }
++    }
++
+     func sendLivePose(_ packet:LabMessage) {
+         guard !isHost,let peer,let bytes=try? JSONEncoder().encode(packet),bytes.count<=2048 else { return }
+         try? link.send(bytes,toPeers:[peer],with:.unreliable)
+@@ -895,6 +911,15 @@
+         }
+     }
+     func session(_ session: MCSession, didReceive data: Data, fromPeer p: MCPeerID) {
++        if LivePoseStream.recognizes(data) {
++            let arrived = LabClock.now
++            guard !LabBuildScope.diagnostics, let packet = LivePoseStream.decode(data) else { return }
++            DispatchQueue.main.async {
++                guard session === self.link, self.isHost, self.peer == p else { return }
++                self.onLivePoseAnalysis?(packet, arrived)
++            }
++            return
++        }
+         if data.starts(with: Self.previewMagic) {
+             guard data.count > Self.previewMagic.count, data.count <= Self.previewLimit + Self.previewMagic.count else { return }
+             DispatchQueue.main.async {
+--- a/tools/build-mac-lab.sh
++++ b/tools/build-mac-lab.sh
+@@ -15,10 +15,10 @@
+ esac
+ mkdir -p "$app/Contents/MacOS"
+ cp "$plist" "$app/Contents/Info.plist"
+-xcrun swiftc "${flags[@]}" -O -D POSE_TRACE_RECEIVER -parse-as-library PoseTrack/LabPeer.swift PoseTrack/CaptureObservationTap.swift MacLab/CaptureTraceArchive.swift MacLab/CaptureTraceCollectionGate.swift MacLab/CaptureTraceOwner.swift MacLab/MacRecording.swift MacLab/MacLab.swift MacLab/ThreeRun.swift MacLab/ThreeLab.swift MacLab/BoardMeasurement.swift MacLab/BoardAutoCalibration.swift MacLab/BoardVideo.swift MacLab/LiveScore.swift MacLab/LiveImpact.swift MacLab/DartVisionReview.swift MacLab/BoardReview.swift MacLab/SyncReview.swift MacLab/SyncReviewSheet.swift \
++xcrun swiftc "${flags[@]}" -O -D POSE_TRACE_RECEIVER -parse-as-library PoseTrack/LabPeer.swift PoseTrack/CaptureObservationTap.swift PoseTrack/LivePoseStream.swift MacLab/CaptureTraceArchive.swift MacLab/CaptureTraceCollectionGate.swift MacLab/CaptureTraceOwner.swift MacLab/MacRecording.swift MacLab/MacLab.swift MacLab/ThreeRun.swift MacLab/ThreeLab.swift MacLab/BoardMeasurement.swift MacLab/BoardAutoCalibration.swift MacLab/BoardVideo.swift MacLab/LiveScore.swift MacLab/LiveImpact.swift MacLab/DartVisionReview.swift MacLab/BoardReview.swift MacLab/SyncReview.swift MacLab/SyncReviewSheet.swift \
+     MacLab/ObservationArchive.swift MacLab/BoardDistanceValidation.swift MacLab/TwoViewPoseFeatures.swift \
+     MacLab/ThrowEventMatcher.swift MacLab/CountUpCore.swift MacLab/CoachingEvidence.swift \
+-    MacLab/CountUpIntegration.swift MacLab/CountUpHistory.swift MacLab/CountUpHistoryView.swift -o "$app/Contents/MacOS/PoseMacLab"
++    MacLab/CountUpIntegration.swift MacLab/LivePoseReleaseAdapter.swift MacLab/CountUpHistory.swift MacLab/CountUpHistoryView.swift -o "$app/Contents/MacOS/PoseMacLab"
+ if [[ -z "${2:-}" ]]; then
+     codesign --force --sign - "$app"
+     codesign --verify "$app"
+--- a/PoseTrack.xcodeproj/project.pbxproj
++++ b/PoseTrack.xcodeproj/project.pbxproj
+@@ -10,6 +10,8 @@
+         D03400000000000000000001 /* LocalRecordingStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = D03400000000000000000002 /* LocalRecordingStore.swift */; };
+ 		A00000000000000000000010 /* PoseTrackApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000008 /* PoseTrackApp.swift */; };
+ 		A00000000000000000000011 /* Pipeline.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000009 /* Pipeline.swift */; };
++		D02900000000000000000001 /* LivePoseStream.swift in Sources */ = {isa = PBXBuildFile; fileRef = D02900000000000000000003 /* LivePoseStream.swift */; };
++		D02900000000000000000002 /* LivePosePipelineTap.swift in Sources */ = {isa = PBXBuildFile; fileRef = D02900000000000000000004 /* LivePosePipelineTap.swift */; };
+ 		A00000000000000000000089 /* CaptureObservationTap.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000088 /* CaptureObservationTap.swift */; };
+ 		A00000000000000000000124 /* CaptureTraceAssembler.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000114 /* CaptureTraceAssembler.swift */; };
+ 		A00000000000000000000123 /* CaptureTraceArchive.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000113 /* CaptureTraceArchive.swift */; };
+@@ -29,6 +31,8 @@
+ 		A00000000000000000000006 /* PoseTrack.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = PoseTrack.app; sourceTree = BUILT_PRODUCTS_DIR; };
+ 		A00000000000000000000008 /* PoseTrackApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PoseTrackApp.swift; sourceTree = "<group>"; };
+ 		A00000000000000000000009 /* Pipeline.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Pipeline.swift; sourceTree = "<group>"; };
++		D02900000000000000000003 /* LivePoseStream.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LivePoseStream.swift; sourceTree = "<group>"; };
++		D02900000000000000000004 /* LivePosePipelineTap.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LivePosePipelineTap.swift; sourceTree = "<group>"; };
+ 		A00000000000000000000088 /* CaptureObservationTap.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CaptureObservationTap.swift; sourceTree = "<group>"; };
+ 		A00000000000000000000114 /* CaptureTraceAssembler.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "../MacLab/CaptureTraceAssembler.swift"; sourceTree = "<group>"; };
+ 		A00000000000000000000113 /* CaptureTraceArchive.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "../MacLab/CaptureTraceArchive.swift"; sourceTree = "<group>"; };
+@@ -69,6 +73,8 @@
+ 			children = (
+ 				A00000000000000000000008 /* PoseTrackApp.swift */,
+ 				A00000000000000000000009 /* Pipeline.swift */,
++				D02900000000000000000003 /* LivePoseStream.swift */,
++				D02900000000000000000004 /* LivePosePipelineTap.swift */,
+ 				A00000000000000000000088 /* CaptureObservationTap.swift */,
+ 				A00000000000000000000114 /* CaptureTraceAssembler.swift */,
+ 				A00000000000000000000113 /* CaptureTraceArchive.swift */,
+@@ -165,6 +171,8 @@
+ 			files = (
+ 				A00000000000000000000010 /* PoseTrackApp.swift in Sources */,
+ 				A00000000000000000000011 /* Pipeline.swift in Sources */,
++				D02900000000000000000001 /* LivePoseStream.swift in Sources */,
++				D02900000000000000000002 /* LivePosePipelineTap.swift in Sources */,
+ 				A00000000000000000000089 /* CaptureObservationTap.swift in Sources */,
+ 				A00000000000000000000124 /* CaptureTraceAssembler.swift in Sources */,
+ 				A00000000000000000000123 /* CaptureTraceArchive.swift in Sources */,
