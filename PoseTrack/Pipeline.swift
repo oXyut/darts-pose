@@ -169,7 +169,9 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
             nextObservation = nil
             DispatchQueue.main.async { self.diagnosticsArmed = false }
         }
-        let tap = CaptureObservationTap { pump.submit($0, reservation: reservation) }
+        let tap = CaptureObservationTap(diagnosticWindow: take?.diagnosticWindow) {
+            pump.submit($0, reservation: reservation)
+        }
         activeObservation = ObservationRequest(tap: tap, pump: pump)
         tap.begin(take: reservation?.take ?? UUID(), session: session, orientation: activeLayout.rawValue)
     }
@@ -513,11 +515,14 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
                   let (width, height) = self.lastCameraDimensions else {
                 DispatchQueue.main.async { accepted(false) }; return
             }
+            let window = makeProbePump == nil ? nil : DiagnosticCaptureWindow(start: due, duration: LabDiagnosticSourceGate.recordingSeconds)
+            guard makeProbePump == nil || window != nil else { DispatchQueue.main.async { accepted(false) }; return }
             let prepared: Take
             do {
                 prepared = try Take(root: self.root, targetFPS: self.limit, captureFPS: self.requestedCaptureFPS,
                                     cameraPosition: self.position == .front ? "front" : "back", plannedStart: due,
-                                    coordinateSpace: self.activeLayout.coordinateSpace, orientation: self.activeLayout.rawValue)
+                                    coordinateSpace: self.activeLayout.coordinateSpace, orientation: self.activeLayout.rawValue,
+                                    diagnosticWindow: window)
             } catch {
                 DispatchQueue.main.async { accepted(false) }
                 self.report(error); return
@@ -657,7 +662,7 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
         }
     }
 
-    private func observationStamp(_ buffer: CMSampleBuffer, includeImageBasis: Bool = false) -> CaptureObservationTap.Stamp {
+    private func observationStamp(_ buffer: CMSampleBuffer, host: Double?, includeImageBasis: Bool = false) -> CaptureObservationTap.Stamp {
         let pts = CMSampleBufferGetPresentationTimeStamp(buffer)
         let native: CaptureObservationTap.NativeTime? =
             pts.isNumeric && pts.timescale > 0 ? .init(value: pts.value, scale: pts.timescale, epoch: pts.epoch) : nil
@@ -669,17 +674,20 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
                           inputOrientation: "up", mirrored: nil, space: "mediapipe-normalized-input-xy",
                           estimatorRevision: revision)
         }
-        return .init(native: native, sourceHostSeconds: LabClock.captureHostTime(pts,clock:session.synchronizationClock),
+        return .init(native: native, sourceHostSeconds: host,
                      imageBasis: basis)
     }
 
     func captureOutput(_ output: AVCaptureOutput, didDrop sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
         guard active, connection === self.output.connection(with: .video) else { return }
         lost += 1
+        let tap = captureObservationTap
+        let host = LabClock.captureHostTime(sampleBuffer.presentationTimeStamp, clock: session.synchronizationClock)
+        guard take?.admitCapture(host: host, observations: tap) != false else { return }
         let reason = CMGetAttachment(sampleBuffer,key:kCMSampleBufferAttachmentKey_DroppedFrameReason,attachmentModeOut:nil) as? String ?? "unknown"
         take?.noteDrop(reason)
-        if take != nil, let tap = captureObservationTap {
-            let stamp = observationStamp(sampleBuffer)
+        if take != nil, let tap {
+            let stamp = observationStamp(sampleBuffer, host: host)
             if reason == kCMSampleBufferDroppedFrameReason_FrameWasLate as String
                 || reason == kCMSampleBufferDroppedFrameReason_OutOfBuffers as String {
                 tap.resolve(tap.reserve(stamp), as: .physicalDrop)
@@ -692,14 +700,16 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
         guard active, connection === self.output.connection(with: .video) else { return }
         let callbackHost = LabClock.now
-        take?.noteRawCallback(host:callbackHost)
+        let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+        let host = LabClock.captureHostTime(pts, clock: session.synchronizationClock)
         let tap = take == nil ? nil : captureObservationTap
-        let observation = tap?.reserve(observationStamp(sampleBuffer, includeImageBasis: true))
+        guard take?.admitCapture(host: host, observations: tap) != false else { return }
+        take?.noteRawCallback(host:callbackHost)
+        let observation = tap?.reserve(observationStamp(sampleBuffer, host: host, includeImageBasis: true))
         guard let model, let pixel = CMSampleBufferGetImageBuffer(sampleBuffer) else {
             tap?.resolve(observation, as: .indeterminate(.malformedCapture))
             return
         }
-        let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
         guard pts.isNumeric else {
             tap?.resolve(observation, as: .indeterminate(.malformedCapture))
             return
@@ -724,7 +734,6 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
         reassertedLayout = false
         lastCameraDimensions = (width,height)
         let capturedTake = take
-        let host = LabClock.captureHostTime(pts,clock:session.synchronizationClock)
         let ticket = capturedTake?.offerVideo(sampleBuffer,pts:pts,width:width,height:height,
                                                hostPTS:host,callbackHost:callbackHost)
         let now = ProcessInfo.processInfo.systemUptime

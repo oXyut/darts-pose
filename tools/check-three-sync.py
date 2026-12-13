@@ -73,6 +73,34 @@ def assess_timing(requested_start, mac_timing, clocks, mobile_runs, durations,
     return result
 
 
+def diagnostic_frame_and_presentation(bounds, durations):
+    """Report capture-time evidence independently of MOV presentation duration."""
+    result = {}
+    for device, timing in bounds.items():
+        diagnostic = timing.get("diagnostic_capture")
+        if diagnostic is None:
+            continue
+        window = diagnostic["window"]
+        start = seconds(window, "start_host_s")
+        end = seconds(window, "end_host_s_exclusive")
+        if end <= start:
+            raise ValueError("invalid diagnostic capture window")
+        first = optional_seconds(timing, "first_saved_frame_host_s")
+        last = optional_seconds(timing, "last_saved_frame_host_s")
+        duration = optional_seconds(durations, device)
+        result[device] = {
+            "capture_window_host_s": [start, end],
+            "end_exclusive": True,
+            "first_and_last_saved_frames_inside": None if first is None or last is None else start <= first <= last < end,
+            "rejected_before_start": diagnostic["rejected_before_start"],
+            "rejected_at_or_after_end": diagnostic["rejected_at_or_after_end"],
+            "rejected_unmapped": diagnostic["rejected_unmapped"],
+            "mov_presentation_duration_s": duration,
+            "mov_presentation_exceeds_capture_window": None if duration is None else duration > end - start,
+        }
+    return result
+
+
 def saved_frame_coverage(bounds, mappings, target):
     """Intervals come only from saved frame boundaries, never ACKs or media duration.
 
@@ -141,6 +169,19 @@ def self_test():
     assert assessed["mac"]["duration_within_window"] is True
     assert assessed["iphone"]["start_within_tolerance"] is True
     assert assessed["ipad"]["start_within_tolerance"] is False
+    evidence = {"window": {"start_host_s": 10, "end_host_s_exclusive": 14},
+                "rejected_before_start": 1, "rejected_at_or_after_end": 3, "rejected_unmapped": 1}
+    admitted = {"first_saved_frame_host_s": 10, "last_saved_frame_host_s": 13.99,
+                "diagnostic_capture": evidence}
+    diagnosis = diagnostic_frame_and_presentation({"mac": admitted, "iphone": runs["iphone"]["capture_timing"]},
+                                                  {"mac": 6.98})
+    assert diagnosis["mac"]["first_and_last_saved_frames_inside"] is True
+    assert diagnosis["mac"]["mov_presentation_exceeds_capture_window"] is True
+    assert diagnosis["mac"]["rejected_unmapped"] == 1 and "iphone" not in diagnosis
+    assert diagnostic_frame_and_presentation({"mac": {**admitted, "last_saved_frame_host_s": 14}}, {})[
+        "mac"]["first_and_last_saved_frames_inside"] is False
+    assert diagnostic_frame_and_presentation({"mac": {"diagnostic_capture": evidence}}, {})[
+        "mac"]["first_and_last_saved_frames_inside"] is None
     # All files can be four seconds while the three saved-frame intervals overlap for only three.
     bounds = {"mac": {"first_saved_frame_host_s": 0, "last_saved_frame_host_s": 4},
               "iphone": {"first_saved_frame_host_s": 100, "last_saved_frame_host_s": 104},
@@ -229,16 +270,18 @@ def main():
         mobile_runs = {d: read_timing_file(f"{d}-run.json") for d in ("iphone", "ipad")}
         out = align(mac_timing, request["clocks"], mobile_runs)
         mappings = {} if args.clock_mappings_json is None else json.loads(args.clock_mappings_json.read_text())
+        durations = {} if args.durations_json is None else json.loads(args.durations_json.read_text())
         if args.durations_json is not None:
             if None in (args.start_tolerance_s, args.duration_min_s, args.duration_max_s):
                 parser.error("duration assessment requires explicit start tolerance and duration bounds")
             out["timing_assessment"] = assess_timing(seconds(request, "mac_requested_start_host_s"),
-                mac_timing, request["clocks"], mobile_runs,
-                json.loads(args.durations_json.read_text()), args.start_tolerance_s,
+                mac_timing, request["clocks"], mobile_runs, durations, args.start_tolerance_s,
                 (args.duration_min_s, args.duration_max_s), mappings)
+        bounds = {"mac": mac_timing, **{d: run.get("capture_timing", {}) for d, run in mobile_runs.items()}}
+        admission = diagnostic_frame_and_presentation(bounds, durations)
+        if admission:
+            out["diagnostic_frame_and_presentation"] = admission
         if args.coverage_target is not None:
-            bounds = {"mac": mac_timing,
-                      **{d: run.get("capture_timing", {}) for d, run in mobile_runs.items()}}
             out["saved_frame_coverage"] = saved_frame_coverage(bounds, mappings, args.coverage_target)
         print(json.dumps(out, indent=2, allow_nan=False))
     except (OSError, KeyError, ValueError, TypeError) as exc:

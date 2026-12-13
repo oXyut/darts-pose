@@ -24,6 +24,7 @@ final class MacRecording {
         var finish_callback_host_s: Double?
         var saved_frames = 0
         var writer_not_ready_frames = 0
+        var diagnostic_capture: DiagnosticCaptureTiming?
     }
     enum Failure: Error { case invalidPreparation, writerFailed }
     let url: URL
@@ -36,11 +37,14 @@ final class MacRecording {
     private(set) var stopping = false
 
     init(url: URL, format: CMFormatDescription, requestedStart: Double, prepareRequested: Double,
-         cameraRunning: Double? = nil, cameraReadyFrame: Double? = nil, now: @escaping () -> Double) throws {
+         cameraRunning: Double? = nil, cameraReadyFrame: Double? = nil, diagnosticWindow: DiagnosticCaptureWindow? = nil,
+         now: @escaping () -> Double) throws {
         guard requestedStart.isFinite, prepareRequested.isFinite,
+              diagnosticWindow == nil || diagnosticWindow?.start_host_s == requestedStart,
               !FileManager.default.fileExists(atPath: url.path) else { throw Failure.invalidPreparation }
         self.url = url; self.clock = now
         evidence = Evidence(requested_start_host_s: requestedStart, prepare_requested_host_s: prepareRequested)
+        evidence.diagnostic_capture = diagnosticWindow.map { DiagnosticCaptureTiming(window: $0) }
         evidence.camera_running_return_host_s = cameraRunning
         evidence.camera_ready_frame_host_s = cameraReadyFrame
         let dimensions = CMVideoFormatDescriptionGetDimensions(format)
@@ -61,8 +65,10 @@ final class MacRecording {
         committed = true; evidence.start_requested_host_s = requested ?? now; evidence.start_command_host_s = now
     }
     @discardableResult
-    func append(_ sample: CMSampleBuffer, host: Double, callback: Double) -> Bool {
-        guard !stopping, host.isFinite, callback.isFinite else { return false }
+    func append(_ sample: CMSampleBuffer, host: Double?, callback: Double) -> Bool {
+        guard !stopping, callback.isFinite else { return false }
+        if committed, let position = evidence.diagnostic_capture?.classify(host), position != .inside { return false }
+        guard let host, host.isFinite else { return false }
         if evidence.first_camera_callback_host_s == nil { evidence.first_camera_callback_host_s = callback }
         guard committed, host >= evidence.requested_start_host_s,
               sample.presentationTimeStamp.isNumeric, writer.status == .writing else { return false }

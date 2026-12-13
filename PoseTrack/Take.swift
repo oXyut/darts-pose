@@ -27,6 +27,7 @@ struct CaptureTiming: Codable {
     var writer_queue_drops = 0
     var writer_not_ready_drops = 0
     var camera_drop_reasons = [String:Int]()
+    var diagnostic_capture: DiagnosticCaptureTiming?
 }
 
 
@@ -34,6 +35,7 @@ final class Take {
     // Mutated only on Pipeline's capture queue, then copied when finishing.
     var info: RunInfo
     private var captureTiming: CaptureTiming
+    let diagnosticWindow: DiagnosticCaptureWindow?
     private var lastRawCallback: Double?
     private var lastCapturePTS: Double?
     private var lastCaptureCallback: Double?
@@ -60,8 +62,11 @@ final class Take {
 
     init(root: URL, targetFPS: Int, captureFPS: Int, cameraPosition: String, plannedStart: Double? = nil,
          coordinateSpace: String = "normalized_unmirrored_portrait", orientation: String? = nil,
+         diagnosticWindow: DiagnosticCaptureWindow? = nil,
          writerQueue: DispatchQueue = DispatchQueue(label:"posetrack.writer",qos:.userInitiated)) throws {
         io = writerQueue
+        self.diagnosticWindow = diagnosticWindow
+        guard diagnosticWindow == nil || diagnosticWindow?.start_host_s == plannedStart else { throw TrackError.badCapture }
         let fm = FileManager.default
         try fm.createDirectory(at: root, withIntermediateDirectories: true)
         let now = Date()
@@ -81,6 +86,7 @@ final class Take {
         staging = temp
         destination = final
         captureTiming = CaptureTiming(requested_start_host_s: plannedStart)
+        captureTiming.diagnostic_capture = diagnosticWindow.map { DiagnosticCaptureTiming(window: $0) }
         info = RunInfo(camera_position: cameraPosition, start_utc: now, target_pose_fps: targetFPS, requested_capture_fps: captureFPS, width: 0, height: 0)
         info.coordinate_space = coordinateSpace
         info.capture_orientation = orientation
@@ -115,6 +121,14 @@ final class Take {
         writer = w; input = i; writerWidth = width; writerHeight = height
     }
 
+    /// Called once per delivered or dropped frame, before video, inference,
+    /// persisted drop counters or observation slots can see it.
+    func admitCapture(host: Double?, observations: CaptureObservationTap?) -> Bool {
+        guard let position = captureTiming.diagnostic_capture?.classify(host) else { return true }
+        if position == .unmapped { observations?.noteUnmappedDiagnosticTimestamp() }
+        return position == .inside
+    }
+
     func noteRawCallback(host: Double) {
         captureTiming.raw_callbacks = (captureTiming.raw_callbacks ?? 0) + 1
         if captureTiming.first_raw_callback_host_s == nil { captureTiming.first_raw_callback_host_s = host }
@@ -134,6 +148,7 @@ final class Take {
     }
 
     func offerVideo(_ sample: CMSampleBuffer, pts: CMTime, width: Int, height: Int, hostPTS: Double?, callbackHost: Double) -> FrameTicket? {
+        if let window = diagnosticWindow, window.position(of: hostPTS) != .inside { return nil }
         info.camera_frames += 1
         if captureTiming.first_camera_callback_host_s == nil { captureTiming.first_camera_callback_host_s = callbackHost }
         if let prior = lastCaptureCallback { captureTiming.max_capture_callback_gap_ms = max(captureTiming.max_capture_callback_gap_ms,(callbackHost-prior)*1000) }
@@ -204,7 +219,12 @@ final class Take {
             if let failure = self.failure { self.removeStaging(); complete(.failure(failure)); return }
             guard let writer = self.writer, let input = self.input, self.acceptedFrames > 0 else {
                 self.removeStaging()
-                complete(.failure(TrackError.noFrames)); return
+                if (baseTiming.diagnostic_capture?.rejected_unmapped ?? 0) > 0 {
+                    complete(.failure(TrackError.writer("診断フレームの捕捉時刻を変換できず、動画を保存できませんでした。")))
+                } else {
+                    complete(.failure(TrackError.noFrames))
+                }
+                return
             }
             var final = RunInfo(camera_position:base.camera_position,start_utc:base.start_utc,
                                 target_pose_fps:base.target_pose_fps,requested_capture_fps:base.requested_capture_fps,

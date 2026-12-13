@@ -465,7 +465,7 @@ final class ThreeControl: ObservableObject {
             offered.insert(slot)
         }
         let movie = folder.appendingPathComponent("mac.mov")
-        recorder.prepareRecording(at: movie, requestedStart: due) { [weak self] ok in
+        recorder.prepareRecording(at: movie, requestedStart: due, diagnosticDuration: purpose.automaticStopSeconds) { [weak self] ok in
             guard let self else { return }
             guard self.state?.id == id else { self.recorder.cancelPreparation(at: movie); return }
             if ok { self.state?.macPrepared = true }
