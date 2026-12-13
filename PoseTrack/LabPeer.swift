@@ -25,6 +25,50 @@ enum LabBuildScope {
     }
 }
 
+/// Capture-queue state for one reservation. The token distinguishes successive
+/// writer jobs even if a request ID is reused.
+struct LabWriterPreparation {
+    let token = UUID()
+    let due: Double
+    let requiresCommit: Bool
+    var deadline: Double { due - 0.25 }
+    let observationRequired: Bool
+    private var resolved = false
+    private var writerReady = false
+    private var observationReady = false
+    private var committed = false
+
+    init(due: Double, requiresCommit: Bool, observationRequired: Bool = false) {
+        self.due = due
+        self.requiresCommit = requiresCommit
+        self.observationRequired = observationRequired
+    }
+
+    mutating func finish(token: UUID, succeeded: Bool, now: Double) -> Bool {
+        guard self.token == token, !resolved else { return false }
+        resolved = true
+        writerReady = succeeded && now < deadline
+        return writerReady
+    }
+
+    mutating func confirmObservation(token: UUID, now: Double) -> Bool {
+        guard self.token == token, observationRequired, writerReady, now < deadline else { return false }
+        observationReady = true
+        return true
+    }
+
+    var canArm: Bool { writerReady && (!observationRequired || observationReady) }
+
+    mutating func commit(now: Double) -> Bool {
+        guard canArm, requiresCommit, !committed, now < due else { return false }
+        committed = true
+        return true
+    }
+
+    var canStart: Bool { canArm && (!requiresCommit || committed) }
+}
+
+
 struct LabMessage: Codable {
     var kind: String
     var id: UUID? = nil
@@ -39,6 +83,7 @@ struct LabMessage: Codable {
     var traceIndex: Int? = nil
     var tracePreparation: LabTraceConsent? = nil
     var sourceReadiness: LabSourceReadiness? = nil
+    var observationReserved: Bool? = nil
 }
 
 /// Read-only snapshot of choices made on the source. It never grants consent.
@@ -90,6 +135,18 @@ struct LabTraceConsent: Codable, Equatable {
     var isValid: Bool { (slot == "iphone" || slot == "ipad") && (view == "front" || view == "side") }
     func acceptsPrepared(_ reply: Self?, session: UUID, slot: String) -> Bool {
         isValid && self.session == session && self.slot == slot && reply == self
+    }
+}
+
+extension LabTraceConsent {
+    func acceptsReservedArm(_ reply: LabMessage, session: UUID, slot: String) -> Bool {
+        reply.kind == "armed" && reply.id == session && reply.observationReserved == true
+            && acceptsPrepared(reply.tracePreparation, session: session, slot: slot)
+    }
+
+    func acceptsReservationCancellation(_ message: LabMessage) -> Bool {
+        isValid && message.kind == "trace-reservation-cancel"
+            && message.id == session && message.tracePreparation == self
     }
 }
 
@@ -272,19 +329,33 @@ final class LabPeer: NSObject, MCSessionDelegate, MCNearbyServiceAdvertiserDeleg
     private var traceStream: TraceStreamState?
     private var traceInboxParent: URL?
     private var traceMacOwner: CaptureTraceOwner?
+    private var traceInboxReservation: (CaptureTraceOwner.Lease, CaptureTraceOwner.ReservationScope)?
     var onTraceStored: (() -> Void)?
     private var traceInboxGrant: LabTraceEnvelope?
     private var traceInboxIndex = 0
 
-    /// Called only after explicit Mac pre-recording opt-in. No UI caller in this slice.
+    /// Prepare both the staging route and an exact destination lease.
     func prepareTraceInbox(consent: LabTraceConsent, privateParent: URL, owner: CaptureTraceOwner) -> Bool {
-        guard isHost, traceStream == nil else { return false }
-        // A fresh, explicitly authorized Mac preparation replaces only an unused window.
-        tracePreparation = nil
-        guard prepareTrace(consent) else { return false }
+        guard isHost, traceStream == nil, traceInboxReservation == nil,
+              let epoch = authenticatedResourceEpoch, prepareTrace(consent) else { return false }
+        let scope = CaptureTraceOwner.ReservationScope(session: consent.session, take: consent.take, epoch: epoch)
+        do { traceInboxReservation = (try owner.reserve(scope), scope) }
+        catch { tracePreparation = nil; return false }
         traceInboxParent = privateParent
         traceMacOwner = owner
+        // Includes the scheduled start, the existing 30 s recording ceiling,
+        // and the receive interval. A silent sender cannot hold quota indefinitely.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 160) { [weak self] in
+            guard self?.traceInboxReservation?.1 == scope else { return }
+            self?.cancelTraceInbox(session: scope.session)
+        }
         return true
+    }
+
+    func cancelTraceInbox(session: UUID) {
+        guard traceInboxReservation?.1.session == session else { return }
+        do { try discardTraceReceive() }
+        catch { onError?("観測ログの受け入れ予約を解放できませんでした。") }
     }
     private let traceStreamWorker = DispatchQueue(label: "posetrack.trace.stream")
     private(set) var authenticatedTracePeerID: UUID?
@@ -341,11 +412,19 @@ final class LabPeer: NSObject, MCSessionDelegate, MCNearbyServiceAdvertiserDeleg
 
     func discardTraceReceive() throws {
         precondition(Thread.isMainThread)
-        if let traceStream { try traceStream.cancel() }
-        self.traceStream = nil
+        let stream = traceStream
+        traceStream = nil
         traceInboxGrant = nil
         traceInboxIndex = 0
         tracePreparation = nil
+        let stage = Result { try stream?.cancel() }
+        if let owner = traceMacOwner, let (lease, scope) = traceInboxReservation {
+            try owner.releaseEmpty(lease, scope: scope)
+        }
+        traceInboxReservation = nil
+        traceMacOwner = nil
+        traceInboxParent = nil
+        _ = try stage.get()
     }
 
     private func handleTraceStream(_ stream: InputStream, name: String, from p: MCPeerID, session: MCSession) {
@@ -379,10 +458,11 @@ final class LabPeer: NSObject, MCSessionDelegate, MCNearbyServiceAdvertiserDeleg
                             self.traceInboxIndex += 1
                             let final = state.controller.hasVerifiedReceipt
                             if final {
-                                guard let owner = self.traceMacOwner else {
+                                guard let owner = self.traceMacOwner, let reservation = self.traceInboxReservation else {
                                     throw CaptureTraceCollectionGate.Failure.writeNotConfirmed
                                 }
-                                _ = try state.controller.persistVerified(to: owner, slot: grant.consent.slot)
+                                _ = try state.controller.persistVerified(to: owner, slot: grant.consent.slot, reservation: reservation)
+                                self.traceInboxReservation = nil
                                 self.onTraceStored?()
                             }
                             let kind = final ? "trace-verified" : "trace-staged"
@@ -447,9 +527,16 @@ final class LabPeer: NSObject, MCSessionDelegate, MCNearbyServiceAdvertiserDeleg
     }
 
     private func receiveTraceNegotiation(_ message: LabMessage) {
-        guard secureHandshake, authenticatedResourceEpoch != nil,
-              let (consent, deadline) = tracePreparation, LabClock.now < deadline,
-              let payload = message.trace, payload.isValid, payload.consent == consent else { return }
+        guard secureHandshake, let connection = authenticatedResourceEpoch,
+              let (consent, deadline) = tracePreparation, LabClock.now < deadline else { return }
+#if os(macOS) && POSE_TRACE_RECEIVER
+        if isHost, traceInboxReservation?.1.epoch == connection,
+           consent.acceptsReservationCancellation(message) {
+            cancelTraceInbox(session: consent.session)
+            return
+        }
+#endif
+        guard let payload = message.trace, payload.isValid, payload.consent == consent else { return }
 #if os(macOS) && POSE_TRACE_RECEIVER
         if isHost, message.kind == "trace-cancel", let active = traceInboxGrant, payload.accepts(active) {
             do { try discardTraceReceive() }
@@ -459,7 +546,9 @@ final class LabPeer: NSObject, MCSessionDelegate, MCNearbyServiceAdvertiserDeleg
         guard isHost, message.kind == "trace-offer", payload.grant == nil,
               let epoch = authenticatedResourceEpoch, let source = authenticatedTracePeerID,
               let slot = CaptureTraceCollectionGate.Role(rawValue: consent.view),
-              let root = traceInboxParent else { return }
+              let root = traceInboxParent, let reservation = traceInboxReservation,
+              reservation.1.epoch == epoch, reservation.1.session == consent.session,
+              reservation.1.take == consent.take else { return }
         let binding = CaptureTraceCollectionGate.Scope(session: consent.session, take: consent.take, peer: source,
             epoch: epoch, role: slot, chunkCount: payload.chunks)
         do {
@@ -505,6 +594,9 @@ final class LabPeer: NSObject, MCSessionDelegate, MCNearbyServiceAdvertiserDeleg
 
     func cancelPreparedTraceSend() {
         precondition(Thread.isMainThread)
+        if let (consent, _) = tracePreparation {
+            _ = send(.init(kind: "trace-reservation-cancel", id: consent.session, tracePreparation: consent))
+        }
         if let offer = traceOffer { _ = send(.init(kind: "trace-cancel", trace: offer)) }
         traceSender?.stop()
         traceSender = nil; traceOffer = nil; traceGrant = nil; tracePreparation = nil
@@ -634,8 +726,6 @@ final class LabPeer: NSObject, MCSessionDelegate, MCNearbyServiceAdvertiserDeleg
         do { try discardTraceReceive() }
         catch { onError?("観測ログの一時ファイルを破棄できませんでした。") }
         authenticatedTracePeerID = nil
-        traceInboxParent = nil
-        traceMacOwner = nil
 #endif
 #if os(iOS)
         traceSender?.stop()

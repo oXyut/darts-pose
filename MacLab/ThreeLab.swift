@@ -367,8 +367,8 @@ final class ThreeControl: ObservableObject {
         guard state?.id == id else { return }
         if m.kind == "armed", offered.contains(slot) {
 #if POSE_TRACE_RECEIVER
-            if let expected = expectedTraceConsents[slot], !expected.acceptsPrepared(m.tracePreparation, session: id, slot: slot.rawValue) {
-                abort(slot.title + "の今回の観測保存許可を確認できず中止しました"); return
+            if let expected = expectedTraceConsents[slot], !expected.acceptsReservedArm(m, session: id, slot: slot.rawValue) {
+                abort(slot.title + "の今回の観測保存枠を確認できず中止しました"); return
             }
 #endif
             state?.arm(slot, id: id)
@@ -434,7 +434,7 @@ final class ThreeControl: ObservableObject {
 #else
         let diagnostics: [LabSlot: LabTraceConsent] = [:]
 #endif
-        if purpose == .observationDiagnostics && Set(diagnostics.keys) != Set(LabSlot.allCases) {
+        if macOptIn && Set(diagnostics.keys) != Set(LabSlot.allCases) {
             abort("両端末の観測ログ受け入れを準備できず、録画は開始しませんでした")
             return
         }
@@ -498,6 +498,10 @@ final class ThreeControl: ObservableObject {
     private func abort(_ reason: String) {
         guard let id = state?.id else { return }
         for slot in offered { peers[slot]?.send(.init(kind:"stop",id:id)) }
+#if POSE_TRACE_RECEIVER
+        for peer in peers.values { peer.cancelTraceInbox(session: id) }
+        expectedTraceConsents = [:]
+#endif
         if let directory { recorder.cancelPreparation(at: directory.appendingPathComponent("mac.mov")) }
         state = nil; stopping = false; recording = false; status = reason
     }

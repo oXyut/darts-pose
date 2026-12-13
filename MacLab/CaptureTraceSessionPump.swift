@@ -18,6 +18,7 @@ final class CaptureTraceSessionPump: @unchecked Sendable {
     private var finalAdmitted = false
     // State below is accessed only on queue.
     private var lease: CaptureTraceOwner.Lease?
+    private var reserved: (CaptureTraceOwner.Lease, CaptureTraceOwner.ReservationScope)?
     private var assembler: CaptureTraceAssembler?
     private var written = 0
     private var endReason: CaptureObservationTap.EndReason?
@@ -30,7 +31,29 @@ final class CaptureTraceSessionPump: @unchecked Sendable {
         self.notify = notify
     }
 
-    func submit(_ event: CaptureObservationTap.Event) {
+    /// Enqueued on the same serial boundary that accepts the first event
+    /// and appends chunks. The caller acknowledges only a successful reserve.
+    func reserve(_ scope: CaptureTraceOwner.ReservationScope, completion: @escaping (Result<Void, Error>) -> Void) {
+        queue.async {
+            let result = Result {
+                guard self.reserved == nil, self.lease == nil else { throw CaptureTraceOwner.Failure.inactive }
+                self.reserved = (try self.owner.reserve(scope), scope)
+            }
+            completion(result)
+        }
+    }
+
+    func cancelReservation(_ scope: CaptureTraceOwner.ReservationScope) {
+        queue.async {
+            guard let (lease, current) = self.reserved, current == scope else { return }
+            do {
+                try self.owner.releaseEmpty(lease, scope: scope)
+                self.reserved = nil
+            } catch { self.notify(.failed) }
+        }
+    }
+
+    func submit(_ event: CaptureObservationTap.Event, reservation: CaptureTraceOwner.ReservationScope? = nil) {
         lock.lock()
         if terminalAdmitted || finalAdmitted { lock.unlock(); return }
         if case .ended(_, let reason, _) = event {
@@ -39,7 +62,7 @@ final class CaptureTraceSessionPump: @unchecked Sendable {
             let didLose = lost
             queue.async {
                 self.endReason = reason
-                if !didLose { self.accept(event) }
+                if !didLose { self.accept(event, reservation: reservation) }
                 else { self.flushPartial() }
             }
             lock.unlock()
@@ -54,7 +77,7 @@ final class CaptureTraceSessionPump: @unchecked Sendable {
         }
         outstanding += 1
         queue.async {
-            self.accept(event)
+            self.accept(event, reservation: reservation)
             self.lock.lock(); self.outstanding -= 1; self.lock.unlock()
         }
         lock.unlock()
@@ -87,13 +110,22 @@ final class CaptureTraceSessionPump: @unchecked Sendable {
         }
     }
 
-    private func accept(_ event: CaptureObservationTap.Event) {
+    private func accept(_ event: CaptureObservationTap.Event, reservation: CaptureTraceOwner.ReservationScope?) {
         guard !writeFailed else { return }
         do {
-            if case .began(let id, _, _) = event {
+            if case .began(let id, let session, _) = event {
                 guard lease == nil else { throw CaptureTraceArchive.Failure.invalidBoundary }
-                lease = try owner.begin(takeID: id)
-                assembler = try CaptureTraceAssembler(takeID: id)
+                let assembler = try CaptureTraceAssembler(takeID: id)
+                if let (reservedLease, scope) = reserved {
+                    guard scope == reservation, scope.take == id, scope.session == session else { throw CaptureTraceOwner.Failure.wrongSession }
+                    try owner.requireReservation(reservedLease, scope: scope)
+                    lease = reservedLease
+                    reserved = nil
+                } else {
+                    guard reservation == nil else { throw CaptureTraceOwner.Failure.wrongSession }
+                    lease = try owner.begin(takeID: id)
+                }
+                self.assembler = assembler
                 notify(.recording)
             }
             guard let lease, assembler != nil else { throw CaptureTraceArchive.Failure.invalidBoundary }

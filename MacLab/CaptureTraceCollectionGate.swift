@@ -214,10 +214,20 @@ struct CaptureTracePrivateStage {
 
     var hasVerifiedReceipt: Bool { gate.hasVerifiedReceipt }
 
-    func persistVerified(to owner: CaptureTraceOwner, slot: String) throws -> CaptureTraceOwner.Lease {
+    func persistVerified(to owner: CaptureTraceOwner, slot: String,
+                         reservation: (CaptureTraceOwner.Lease, CaptureTraceOwner.ReservationScope)? = nil) throws -> CaptureTraceOwner.Lease {
         guard gate.hasVerifiedReceipt else { throw CaptureTraceCollectionGate.Failure.writeNotConfirmed }
         let expected = try archive.verify(takeID: gate.scope.take)
-        let lease = try owner.begin(takeID: gate.scope.take)
+        let lease: CaptureTraceOwner.Lease
+        if let (reserved, scope) = reservation {
+            guard scope.session == gate.scope.session, scope.take == gate.scope.take, scope.epoch == gate.scope.epoch else {
+                throw CaptureTraceOwner.Failure.wrongSession
+            }
+            try owner.requireReservation(reserved, scope: scope)
+            lease = reserved
+        } else {
+            lease = try owner.begin(takeID: gate.scope.take)
+        }
         do {
             for index in 0..<expected.chunkCount {
                 try owner.append(archive.chunk(takeID: lease.takeID, index: index), under: lease)
@@ -334,9 +344,10 @@ struct CaptureTraceReceiveController {
         }
     }
 
-    func persistVerified(to owner: CaptureTraceOwner, slot: String) throws -> CaptureTraceOwner.Lease {
+    func persistVerified(to owner: CaptureTraceOwner, slot: String,
+                         reservation: (CaptureTraceOwner.Lease, CaptureTraceOwner.ReservationScope)? = nil) throws -> CaptureTraceOwner.Lease {
         guard !stopped else { throw Failure.staleCallback }
-        return try stage.persistVerified(to: owner, slot: slot)
+        return try stage.persistVerified(to: owner, slot: slot, reservation: reservation)
     }
 
     mutating func disconnected(_ callback: Gate.TrustedReceiver) throws {

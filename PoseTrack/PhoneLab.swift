@@ -272,7 +272,7 @@ final class PhoneLab: ObservableObject {
     }
     private func handleDisconnection() {
         acceptedTrace = nil; clearTraceTransfer(); sendNextDiagnostics = false; pendingArm = nil
-        if let id = activeRun, pipeline?.recording == false { pipeline?.labStop(id:id) }
+        if let id = activeRun { pipeline?.labCancelPreparation(id: id) }
         setPreview(false)
     }
     func disconnect() {
@@ -304,23 +304,24 @@ final class PhoneLab: ObservableObject {
                 }
             }
             activeRun = id
-            var traceTake: UUID?
+            var reservation: CaptureTraceOwner.ReservationScope?
             if sendNextDiagnostics, pipeline.diagnosticsArmed, let consent = m.tracePreparation,
-               consent.session == id, consent.slot == role, peer.prepareTraceSend(consent: consent) {
+               consent.session == id, consent.slot == role, let authenticatedEpoch = peer.authenticatedResourceEpoch,
+               peer.prepareTraceSend(consent: consent) {
                 acceptedTrace = consent
-                traceTake = consent.take
+                reservation = .init(session: id, take: consent.take, epoch: authenticatedEpoch)
                 diagnosticsTransferStatus = "録画終了後にMacへ別コピーを送ります"
             }
-            if m.tracePreparation != nil && traceTake == nil {
+            if m.tracePreparation != nil && reservation == nil {
                 activeRun = nil; peer.send(.init(kind: "rejected", id: id)); return
             }
-            let preparedConsent = traceTake == nil ? nil : acceptedTrace
+            let preparedConsent = reservation == nil ? nil : acceptedTrace
             let attempt = UUID()
             runAttempt = attempt
             pendingArm = attempt
             stoppingAttempt = nil
             sendNextDiagnostics = false
-            pipeline.labStart(id: id, due: due, requiresCommit: m.kind == "start-prepare", traceTake: traceTake, accepted: { [weak self] ok in
+            pipeline.labStart(id: id, due: due, requiresCommit: m.kind == "start-prepare", reservation: reservation, accepted: { [weak self] ok in
                 guard let self, self.runAttempt == attempt, self.activeRun == id else { return }
                 let armed = ok && self.pendingArm == attempt && self.connectionEpoch == epoch && self.connected
                     && LabClock.now < due - 0.25
@@ -335,8 +336,9 @@ final class PhoneLab: ObservableObject {
                     }
                 }
                 guard self.connectionEpoch == epoch, self.connected else { return }
-                self.status = armed ? "Macから録画を予約しました" : "録画の保存準備が完了しませんでした"
-                self.peer.send(.init(kind: armed ? "armed" : "rejected", id: id, tracePreparation: armed ? preparedConsent : nil))
+                self.status = armed ? "Macから録画を予約しました" : "録画または観測ログの保存枠を準備できませんでした"
+                self.peer.send(.init(kind: armed ? "armed" : "rejected", id: id, tracePreparation: armed ? preparedConsent : nil,
+                                     observationReserved: armed && reservation != nil ? true : nil))
             }, completed: { [weak self] folder in
                 guard let self, self.runAttempt == attempt, self.activeRun == id else { return }
                 self.activeRun = nil

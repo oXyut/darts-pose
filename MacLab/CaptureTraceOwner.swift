@@ -37,6 +37,13 @@ final class CaptureTraceOwner {
         let receiverEpoch: UUID
     }
 
+    struct ReservationScope: Codable, Equatable {
+        let session: UUID
+        let take: UUID
+        let epoch: UUID
+        var attempt = UUID()
+    }
+
     struct State: Codable, Equatable {
         let lease: Lease
         let end: End
@@ -46,6 +53,8 @@ final class CaptureTraceOwner {
         let sealProblem: SealProblem?
         let startedAt: Date?
         var collection: CollectionAssociation? = nil
+        var reservation: ReservationScope? = nil
+        var reservedBytes: UInt64? = nil
     }
 
     private let root: URL
@@ -53,6 +62,9 @@ final class CaptureTraceOwner {
     private let fm = FileManager.default
     // Serialize reopened owner instances inside the same application process.
     private static let ioLock = NSLock()
+    private static var liveReservations = Set<Lease>()
+    // The bounded state and terminal commit must fit within the same take budget.
+    private static let terminalAllowance: UInt64 = 4096
 
     init(applicationSupport: URL, optedIn: Bool, policy: Policy = .init(), createIfMissing: Bool = true) throws {
         guard optedIn else { throw Failure.notOptedIn }
@@ -73,32 +85,80 @@ final class CaptureTraceOwner {
             guard try directory.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup == true
             else { throw Failure.invalidRoot }
             try retryPendingDiscards()
+            try recoverAbandonedEmptyReservations()
         }
     }
 
     /// A new unique lease is issued for explicitly enabled takes only.
     /// Existing evidence is not silently evicted to make space.
     func begin(takeID: UUID) throws -> Lease {
-        try locked {
-            let listed = try fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
-            guard listed.count < policy.maxTakes else { throw Failure.retentionLimit }
-            let lease = Lease(takeID: takeID, localID: UUID())
-            let dir = folder(lease)
-            try fm.createDirectory(at: dir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-            do {
-                try save(.init(lease: lease, end: .open, persistence: .open, observationsIncomplete: nil, sealProblem: nil, startedAt: Date()))
-            } catch {
-                try? fm.removeItem(at: dir)
-                throw error
+        try locked { try create(takeID: takeID, reservation: nil) }
+    }
+
+    /// Reserve one retained take and its entire application quota before
+    /// promising readiness. Creation, accounting and later append share ioLock.
+    func reserve(_ scope: ReservationScope) throws -> Lease {
+        try locked { try create(takeID: scope.take, reservation: scope) }
+    }
+
+    private func create(takeID: UUID, reservation: ReservationScope?) throws -> Lease {
+        let listed = try fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
+        guard listed.count < policy.maxTakes else { throw Failure.retentionLimit }
+        let lease = Lease(takeID: takeID, localID: UUID())
+        let budget = reservation.map { _ in policy.maxTakeBytes }
+        let state = State(lease: lease, end: .open, persistence: .open, observationsIncomplete: nil,
+                          sealProblem: nil, startedAt: Date(), reservation: reservation, reservedBytes: budget)
+        if let budget {
+            guard budget > Self.terminalAllowance, budget <= policy.maxTotalBytes,
+                  try accountedBytes() <= policy.maxTotalBytes - budget else { throw Failure.retentionLimit }
+        }
+        let dir = folder(lease)
+        try fm.createDirectory(at: dir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        do {
+            try save(state)
+            // An ordinary take must not consume another take's reserved bytes.
+            if budget == nil, try accountedBytes(checkOnlyWhenReserved: true) > policy.maxTotalBytes {
+                throw Failure.retentionLimit
             }
-            return lease
+        } catch {
+            try? fm.removeItem(at: dir)
+            throw error
+        }
+        if reservation != nil { Self.liveReservations.insert(lease) }
+        return lease
+    }
+
+    func requireReservation(_ lease: Lease, scope: ReservationScope) throws {
+        try locked {
+            let current = try read(lease)
+            guard current.end == .open, current.reservation == scope, current.reservedBytes != nil,
+                  Self.liveReservations.contains(lease) else {
+                throw Failure.wrongSession
+            }
+        }
+    }
+
+    /// Only an exact, still-empty reservation can be rolled back. Committed,
+    /// partial and unrelated traces remain under the normal discard policy.
+    func releaseEmpty(_ lease: Lease, scope: ReservationScope) throws {
+        try locked {
+            guard fm.fileExists(atPath: folder(lease).path) else { return }
+            let current = try read(lease)
+            guard current.end == .open, current.reservation == scope, current.reservedBytes != nil,
+                  try fm.contentsOfDirectory(atPath: folder(lease).path) == ["state.json"] else {
+                throw Failure.wrongSession
+            }
+            try fm.removeItem(at: folder(lease))
+            Self.liveReservations.remove(lease)
         }
     }
 
     func append(_ chunk: CaptureTraceArchive.Chunk, under lease: Lease) throws {
         try locked {
             let status = try read(lease)
-            guard status.end == .open else { throw Failure.inactive }
+            guard status.end == .open, status.reservation == nil || Self.liveReservations.contains(lease) else {
+                throw Failure.inactive
+            }
             guard chunk.takeID == lease.takeID else { throw Failure.wrongSession }
             let destination = archive(lease)
             // Valid duplicate delivery consumes no capacity and never rewrites.
@@ -108,10 +168,14 @@ final class CaptureTraceOwner {
             }
             let n = UInt64(try JSONEncoder().encode(chunk).count)
             let local = try encodedSize(in: folder(lease))
-            let overall = try encodedSize(in: root)
-            guard n <= policy.maxTakeBytes, local <= policy.maxTakeBytes - n,
-                  n <= policy.maxTotalBytes, overall <= policy.maxTotalBytes - n
-            else { throw Failure.retentionLimit }
+            let budget = status.reservedBytes ?? policy.maxTakeBytes
+            // Leave room for the terminal commit and final state within a reserved budget.
+            let available = budget - (status.reservedBytes == nil ? 0 : Self.terminalAllowance)
+            guard n <= available, local <= available - n else { throw Failure.retentionLimit }
+            if status.reservedBytes == nil {
+                guard n <= policy.maxTotalBytes,
+                      try accountedBytes() <= policy.maxTotalBytes - n else { throw Failure.retentionLimit }
+            }
             try destination.append(chunk)
         }
     }
@@ -146,6 +210,7 @@ final class CaptureTraceOwner {
             result.collection = seal != nil ? collection : nil
             // On a real filesystem error, throw rather than saying this status was retained.
             try save(result)
+            Self.liveReservations.remove(lease)
             return result
         }
     }
@@ -168,11 +233,13 @@ final class CaptureTraceOwner {
         try locked {
             let folders = try fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil,
                                                      options: [.skipsHiddenFiles])
-            return try folders.sorted { $0.lastPathComponent < $1.lastPathComponent }.map { dir in
+            return try folders.sorted { $0.lastPathComponent < $1.lastPathComponent }.compactMap { dir in
                 try checkDirectory(dir)
                 guard let id = UUID(uuidString: dir.lastPathComponent) else { throw Failure.invalidRoot }
                 let state = try JSONDecoder().decode(State.self, from: Data(contentsOf: dir.appendingPathComponent("state.json")))
                 guard state.lease.localID == id else { throw Failure.wrongSession }
+                if state.reservation != nil, Self.liveReservations.contains(state.lease),
+                   try fm.contentsOfDirectory(atPath: dir.path) == ["state.json"] { return nil }
                 return state
             }
         }
@@ -214,6 +281,21 @@ final class CaptureTraceOwner {
                 try checkDirectory(quarantined)
                 try fm.removeItem(at: quarantined)
             }
+            Self.liveReservations.remove(lease)
+        }
+    }
+
+    private func recoverAbandonedEmptyReservations() throws {
+        for folder in try fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil) {
+            guard UUID(uuidString: folder.lastPathComponent) != nil else { continue }
+            try checkDirectory(folder)
+            guard (try? fm.contentsOfDirectory(atPath: folder.path)) == ["state.json"] else { continue }
+            guard let data = try? Data(contentsOf: folder.appendingPathComponent("state.json")),
+                  let state = try? JSONDecoder().decode(State.self, from: data),
+                  state.lease.localID.uuidString == folder.lastPathComponent,
+                  state.end == .open, state.reservation != nil, state.reservedBytes != nil,
+                  !Self.liveReservations.contains(state.lease) else { continue }
+            try fm.removeItem(at: folder)
         }
     }
 
@@ -250,6 +332,30 @@ final class CaptureTraceOwner {
     private func checkDirectory(_ url: URL) throws {
         let detail = try url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
         guard detail.isDirectory == true, detail.isSymbolicLink != true else { throw Failure.invalidRoot }
+    }
+
+    private func accountedBytes(checkOnlyWhenReserved: Bool = false) throws -> UInt64 {
+        let entries = try fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
+        var counted = [(URL, UInt64)]()
+        for url in entries {
+            try checkDirectory(url)
+            // Quarantined data still occupies space but does not reserve growth.
+            let bytes: UInt64
+            if UUID(uuidString: url.lastPathComponent) != nil {
+                let state = try JSONDecoder().decode(State.self, from: Data(contentsOf: url.appendingPathComponent("state.json")))
+                guard state.lease.localID.uuidString == url.lastPathComponent else { throw Failure.wrongSession }
+                bytes = Self.liveReservations.contains(state.lease) ? (state.reservedBytes ?? 0) : 0
+            } else { bytes = 0 }
+            counted.append((url, bytes))
+        }
+        if checkOnlyWhenReserved && counted.allSatisfy({ $0.1 == 0 }) { return 0 }
+        var total: UInt64 = 0
+        for (url, budget) in counted {
+            let (next, overflow) = total.addingReportingOverflow(max(budget, try encodedSize(in: url)))
+            guard !overflow else { throw Failure.retentionLimit }
+            total = next
+        }
+        return total
     }
 
     private func encodedSize(in directory: URL) throws -> UInt64 {

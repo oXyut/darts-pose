@@ -26,8 +26,7 @@ final class CaptureDiagnosticsModel: ObservableObject {
                     guard let self else { return }
                     guard let pipeline = self.requestedPipeline else { self.busy = false; return }
                     self.requestedPipeline = nil
-                    pipeline.setCaptureObservationSink({ pump.submit($0) },
-                        recordingFinished: { pump.recordingFinished(success: $0) }) { accepted in
+                    pipeline.setCaptureObservationPump(pump) { accepted in
                         self.status = accepted ? "次の録画1回のみ保存します" : "録画準備中のため変更できません"
                         self.busy = false
                     }
@@ -45,7 +44,7 @@ final class CaptureDiagnosticsModel: ObservableObject {
     func disarm(_ pipeline: Pipeline) {
         guard !busy else { return }
         busy = true
-        pipeline.setCaptureObservationSink(nil) { accepted in
+        pipeline.setCaptureObservationPump(nil) { accepted in
             self.status = accepted ? "無効" : "録画準備中のため変更できません"
             self.busy = false
         }

@@ -30,33 +30,6 @@ struct CaptureTiming: Codable {
 }
 
 
-/// Capture-queue state for one reservation. The token distinguishes successive
-/// writer jobs even if a request ID is reused.
-struct LabWriterPreparation {
-    let token = UUID()
-    let due: Double
-    let requiresCommit: Bool
-    var deadline: Double { due - 0.25 }
-    private var resolved = false
-    private var ready = false
-    private var committed = false
-
-    mutating func finish(token: UUID, succeeded: Bool, now: Double) -> Bool {
-        guard self.token == token, !resolved else { return false }
-        resolved = true
-        ready = succeeded && now < deadline
-        return ready
-    }
-
-    mutating func commit(now: Double) -> Bool {
-        guard ready, requiresCommit, !committed, now < due else { return false }
-        committed = true
-        return true
-    }
-
-    var canStart: Bool { ready && (!requiresCommit || committed) }
-}
-
 final class Take {
     // Mutated only on Pipeline's capture queue, then copied when finishing.
     var info: RunInfo
