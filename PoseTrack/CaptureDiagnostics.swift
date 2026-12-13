@@ -12,6 +12,16 @@ final class CaptureDiagnosticsModel: ObservableObject {
     var onDiscard: ((CaptureTraceOwner.Lease) -> Void)?
     var onEnded: ((CaptureTraceOwner.State) -> Void)?
 
+    nonisolated func makeProbePump(onFailure: @escaping () -> Void) throws -> CaptureTraceSessionPump {
+        let owner = try CaptureTraceOwner(applicationSupport: LabBuildScope.applicationSupportDirectory, optedIn: true)
+        return CaptureTraceSessionPump(owner: owner) { [weak self] update in
+            DispatchQueue.main.async {
+                self?.show(update)
+                if update == .failed { onFailure() }
+            }
+        }
+    }
+
     func arm(_ pipeline: Pipeline) {
         guard !busy, !pipeline.diagnosticsArmed, !pipeline.recording, !pipeline.saving else { return }
         busy = true

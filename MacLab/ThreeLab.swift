@@ -34,17 +34,23 @@ final class ThreeControl: ObservableObject {
             return sourceReadiness.snapshot(slot: slot.rawValue, epoch: epoch, now: LabClock.now)?.ready == true
         }
     }
+    private var diagnosticChallenges: [LabSlot: UUID] {
+        guard LabBuildScope.diagnostics else { return [:] }
+        return Dictionary(uniqueKeysWithValues: LabSlot.allCases.compactMap { slot in
+            guard connected.contains(slot), let epoch = peers[slot]?.registeredAuthenticatedEpoch,
+                  let reply = sourceReadiness.snapshot(slot: slot.rawValue, epoch: epoch, now: LabClock.now),
+                  reply.cameraReady, !reply.busy, let challenge = reply.diagnosticChallenge else { return nil }
+            return (slot, challenge)
+        })
+    }
     func sourceReadinessDescription(_ slot: LabSlot) -> String {
         guard connected.contains(slot), let epoch = peers[slot]?.authenticatedResourceEpoch,
               let value = sourceReadiness.snapshot(slot: slot.rawValue, epoch: epoch, now: LabClock.now)
         else { return slot.title + "：端末の準備応答を待っています" }
-        if value.ready { return slot.title + "：カメラ・今回のローカル保存・Mac保存は準備済み" }
-        var missing = [String]()
-        if !value.cameraReady { missing.append("カメラ") }
-        if !value.localSave { missing.append("今回のローカル保存") }
-        if !value.macTransfer { missing.append("今回のMac保存") }
-        if value.busy { missing.append("録画・保存の完了") }
-        return slot.title + "：" + missing.joined(separator: "、") + "を端末で確認してください"
+        if !value.cameraReady { return slot.title + "：端末でカメラを開始してください" }
+        if value.busy { return slot.title + "：録画・保存の完了を待っています" }
+        if value.diagnosticChallenge != nil { return slot.title + "：準備済み" }
+        return slot.title + "：検証版を前面に表示してください。旧版は更新が必要です"
     }
     private func pollSourceReadiness() {
         defer { DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.pollSourceReadiness() } }
@@ -61,9 +67,8 @@ final class ThreeControl: ObservableObject {
     @Published private(set) var diagnosticsStatus = ""
     private var cleanedStages = false
 
-    private func prepareDiagnostics(id: UUID) -> [LabSlot: LabTraceConsent] {
-        guard saveNextDiagnostics else { return [:] }
-        saveNextDiagnostics = false
+    private func prepareDiagnostics(id: UUID, isProbe: Bool) -> [LabSlot: LabTraceConsent] {
+        if !isProbe { saveNextDiagnostics = false }
         var prepared: [LabSlot: LabTraceConsent] = [:]
         do {
             let support = LabBuildScope.applicationSupportDirectory
@@ -83,13 +88,13 @@ final class ThreeControl: ObservableObject {
                 cleanedStages = true
             }
             for slot in LabSlot.allCases {
-                let front = (slot == .tablet) == iPadFrontView
+                let front = (slot == .tablet) == (isProbe || iPadFrontView)
                 let consent = LabTraceConsent(session: id, take: UUID(), slot: slot.rawValue, view: front ? "front" : "side")
                 if peers[slot]?.prepareTraceInbox(consent: consent, privateParent: staging, owner: owner) == true {
                     prepared[slot] = consent
                 }
             }
-            diagnosticsStatus = prepared.isEmpty ? "Macの受け入れを準備できませんでした" : "端末でも許可した観測ログを終了後に保存します"
+            diagnosticsStatus = prepared.isEmpty ? "Macの受け入れを準備できませんでした" : "今回の観測ログの受け入れを準備しました"
         } catch { diagnosticsStatus = "Macの私有保存先を準備できませんでした" }
         return prepared
     }
@@ -150,7 +155,7 @@ final class ThreeControl: ObservableObject {
     }
     var canStart: Bool {
 #if POSE_TRACE_RECEIVER
-        if saveNextDiagnostics && !sourcesReady { return false }
+        if !LabBuildScope.diagnostics && saveNextDiagnostics && !sourcesReady { return false }
 #endif
         return ThreeCapturePurpose.measurement.mayStart(commonReady: commonCaptureReady,
             boardReady: boardSetup != nil && boardSetupCameraID == selectedCameraID,
@@ -160,7 +165,7 @@ final class ThreeControl: ObservableObject {
     var canStartDiagnostics: Bool {
         ThreeCapturePurpose.observationDiagnostics.mayStart(commonReady: commonCaptureReady,
             boardReady: false, diagnosticsBuild: LabBuildScope.diagnostics,
-            macObservationOptIn: saveNextDiagnostics, sourcesReady: sourcesReady)
+            macObservationOptIn: true, sourcesReady: diagnosticChallenges.count == LabSlot.allCases.count)
     }
 #endif
     var canStop: Bool { state != nil && !stopping }
@@ -391,11 +396,24 @@ final class ThreeControl: ObservableObject {
         }
     }
 
-    func begin(cameraID: String, purpose: ThreeCapturePurpose = .measurement) {
+    func begin(cameraID: String) {
+        begin(cameraID: cameraID, purpose: .measurement)
+    }
+
 #if POSE_TRACE_RECEIVER
-        let macOptIn = saveNextDiagnostics
-        let sourcesConfirmed = sourcesReady
+    func startDiagnosticProbe(cameraID: String) {
+        begin(cameraID: cameraID, purpose: .observationDiagnostics)
+    }
+#endif
+
+    private func begin(cameraID: String, purpose: ThreeCapturePurpose) {
+        let isProbe = purpose == .observationDiagnostics
+#if POSE_TRACE_RECEIVER
+        let challenges = isProbe ? diagnosticChallenges : [:]
+        let macOptIn = isProbe || (!LabBuildScope.diagnostics && saveNextDiagnostics)
+        let sourcesConfirmed = isProbe ? challenges.count == LabSlot.allCases.count : sourcesReady
 #else
+        let challenges: [LabSlot: UUID] = [:]
         let macOptIn = false
         let sourcesConfirmed = false
 #endif
@@ -405,7 +423,7 @@ final class ThreeControl: ObservableObject {
                 boardReady: boardSetup != nil && boardSetupCameraID == selectedCameraID,
                 diagnosticsBuild: LabBuildScope.diagnostics, macObservationOptIn: macOptIn,
                 sourcesReady: sourcesConfirmed) else {
-            status = "収録の準備が揃っていません。カメラ、接続、時計差、保存許可を確認してください。";return
+            status = "収録の準備が揃っていません。カメラと端末の接続・準備状態を確認してください。";return
         }
         let id = UUID(), due = LabClock.now + 4.3
         let recordingRoot = purpose.recordingRoot(documents: LabBuildScope.documentsDirectory,
@@ -429,7 +447,7 @@ final class ThreeControl: ObservableObject {
         state = .init(id:id,due:due); directory = folder; images = [:]; received = []; offered = []
         sequence = id; stopping = false; recording = false
 #if POSE_TRACE_RECEIVER
-        let diagnostics = prepareDiagnostics(id: id)
+        let diagnostics = macOptIn ? prepareDiagnostics(id: id, isProbe: isProbe) : [:]
         expectedTraceConsents = diagnostics
 #else
         let diagnostics: [LabSlot: LabTraceConsent] = [:]
@@ -440,7 +458,9 @@ final class ThreeControl: ObservableObject {
         }
         for slot in LabSlot.allCases {
             guard let clock = clocks[slot],
-                  peers[slot]?.send(.init(kind:"start-prepare",id:id,a:due+clock.remote_minus_mac_s,tracePreparation:diagnostics[slot])) == true
+                  peers[slot]?.send(.init(kind: isProbe ? "diagnostic-prepare" : "start-prepare", id: id,
+                                        a: due + clock.remote_minus_mac_s, tracePreparation: diagnostics[slot],
+                                        diagnosticChallenge: challenges[slot])) == true
             else { abort("準備指示を送れなかったため中止"); return }
             offered.insert(slot)
         }
@@ -791,21 +811,15 @@ struct ThreeLabView: View {
         .sheet(isPresented: $showDiagnosticsProbe) {
             VStack(alignment: .leading, spacing: 14) {
                 Text("観測ログの4秒検証").font(.title2.bold())
-                Text("投球せず、3台の録画を4秒で自動停止します。元の観測の保存・転送だけを確認し、距離・得点・姿勢の精度や助言は判定しません。盤面補正は使いません。")
-                Toggle("次の録画の観測ログをMacにも保存", isOn: $lab.saveNextDiagnostics)
-                    .disabled(lab.state != nil)
-                Toggle("iPadが正面、iPhoneが側面", isOn: $lab.iPadFrontView)
-                    .disabled(lab.state != nil)
-                Text("各端末で今回のローカル保存とMac保存を選んでください。選択状態を端末の応答で確認します。")
+                Text("Mac・iPad（正面）・iPhone（側面）で今回だけ4秒収録します。投球とマイクは使いません。端末の録画と観測ログは各端末とこのMacにローカル保存します。")
                 ForEach(LabSlot.allCases, id: \.rawValue) { slot in
                     Text(lab.sourceReadinessDescription(slot)).font(.footnote)
                 }
-                Text(lab.iPadFrontView ? "割当：iPad＝正面、iPhone＝側面" : "割当：iPhone＝正面、iPad＝側面")
                 if !lab.diagnosticsStatus.isEmpty { Text(lab.diagnosticsStatus) }
                 Text(lab.status)
                 HStack {
-                    Button("4秒の無投球検証を開始") {
-                        lab.begin(cameraID: selected, purpose: .observationDiagnostics)
+                    Button("4秒テストを開始") {
+                        lab.startDiagnosticProbe(cameraID: selected)
                     }.disabled(!lab.canStartDiagnostics)
                     Button("停止して回収") { lab.stop() }.disabled(!lab.canStop)
                     Button("閉じる") { showDiagnosticsProbe = false }.disabled(lab.state != nil)
@@ -853,12 +867,14 @@ struct ThreeLabView: View {
                 HStack {
                     Spacer()
 #if POSE_TRACE_RECEIVER
-                    Toggle("次の録画の観測ログをMacにも保存", isOn: $lab.saveNextDiagnostics)
-                        .disabled(lab.state != nil)
-                    if lab.saveNextDiagnostics {
-                        Toggle("iPadが正面、iPhoneが側面", isOn: $lab.iPadFrontView)
-                        Text("オフにするとiPhoneが正面、iPadが側面です。端末側でも次の録画での転送を有効にしてください。")
-                            .font(.caption)
+                    if !LabBuildScope.diagnostics {
+                        Toggle("次の録画の観測ログをMacにも保存", isOn: $lab.saveNextDiagnostics)
+                            .disabled(lab.state != nil)
+                        if lab.saveNextDiagnostics {
+                            Toggle("iPadが正面、iPhoneが側面", isOn: $lab.iPadFrontView)
+                            Text("端末側でも次の録画での転送を有効にしてください。")
+                                .font(.caption)
+                        }
                     }
                     if !lab.diagnosticsStatus.isEmpty {
                         Text(lab.diagnosticsStatus).font(.caption)
