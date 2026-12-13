@@ -57,3 +57,47 @@ struct ThreeRun {
         fullyConfirmed && macSaved && LabSlot.allCases.allSatisfy { $0.files.isSubset(of: files) }
     }
 }
+
+/// Recording purpose is explicit; a log probe must not imply calibrated measurements.
+enum ThreeCapturePurpose: String {
+    case measurement
+    case observationDiagnostics
+
+    var automaticStopSeconds: Double? { self == .observationDiagnostics ? 4 : nil }
+
+    func recordingRoot(documents: URL, applicationSupport: URL) -> URL {
+        switch self {
+        case .measurement: return documents.appendingPathComponent("PoseTrack-Lab-3", isDirectory: true)
+        case .observationDiagnostics: return applicationSupport.appendingPathComponent("ProbeRecordings", isDirectory: true)
+        }
+    }
+
+    func mayStart(commonReady: Bool, boardReady: Bool,
+                  diagnosticsBuild: Bool, macObservationOptIn: Bool, sourceSettingsConfirmed: Bool = false) -> Bool {
+        guard commonReady else { return false }
+        switch self {
+        case .measurement: return boardReady
+        case .observationDiagnostics: return diagnosticsBuild && macObservationOptIn && sourceSettingsConfirmed
+        }
+    }
+}
+
+/// Private output for a diagnostic probe; never consult the normal recording archive.
+enum DiagnosticsProbeStorage {
+    static func prepare(root: URL) throws {
+        guard root.isFileURL else { throw CocoaError(.fileWriteUnsupportedScheme) }
+        let fm = FileManager.default
+        var root = root
+        try fm.createDirectory(at: root, withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700])
+        let values = try root.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+        let attributes = try fm.attributesOfItem(atPath: root.path)
+        guard values.isDirectory == true, values.isSymbolicLink != true,
+              let mode = attributes[.posixPermissions] as? NSNumber,
+              mode.intValue & 0o077 == 0 else { throw CocoaError(.fileWriteNoPermission) }
+        var excluded = URLResourceValues(); excluded.isExcludedFromBackup = true
+        try root.setResourceValues(excluded)
+        guard try root.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup == true
+        else { throw CocoaError(.fileWriteUnknown) }
+    }
+}

@@ -24,6 +24,7 @@ final class ThreeControl: ObservableObject {
     @Published private(set) var received = Set<String>()
 #if POSE_TRACE_RECEIVER
     @Published var saveNextDiagnostics = false
+    @Published var diagnosticSourceSettingsConfirmed = false
     @Published var iPadFrontView = true
     @Published private(set) var diagnosticsCopies: [CaptureTraceOwner.State] = []
     @Published private(set) var diagnosticsStatus = ""
@@ -108,10 +109,26 @@ final class ThreeControl: ObservableObject {
         let mac_requested_start_host_s: Double
         let clocks: [String: Estimate]
         let board_camera: String
-        let board_calibration: BoardSetupSnapshot
+        let board_calibration: BoardSetupSnapshot?
+        let capture_purpose: String?
+        let diagnostic_duration_s: Double?
     }
 
-    var canStart: Bool { state == nil && cameraReady && awaitingMac == nil && clocks.count == 2 && connected.count == 2 && boardSetup != nil && boardSetupCameraID == selectedCameraID }
+    private var commonCaptureReady: Bool {
+        state == nil && cameraReady && awaitingMac == nil && clocks.count == 2 && connected.count == 2
+    }
+    var canStart: Bool {
+        ThreeCapturePurpose.measurement.mayStart(commonReady: commonCaptureReady,
+            boardReady: boardSetup != nil && boardSetupCameraID == selectedCameraID,
+            diagnosticsBuild: LabBuildScope.diagnostics, macObservationOptIn: false)
+    }
+#if POSE_TRACE_RECEIVER
+    var canStartDiagnostics: Bool {
+        ThreeCapturePurpose.observationDiagnostics.mayStart(commonReady: commonCaptureReady,
+            boardReady: false, diagnosticsBuild: LabBuildScope.diagnostics,
+            macObservationOptIn: saveNextDiagnostics, sourceSettingsConfirmed: diagnosticSourceSettingsConfirmed)
+    }
+#endif
     var canStop: Bool { state != nil && !stopping }
 
     init() {
@@ -136,6 +153,9 @@ final class ThreeControl: ObservableObject {
                         }
                     }
                 } else {
+#if POSE_TRACE_RECEIVER
+                    self.diagnosticSourceSettingsConfirmed = false
+#endif
                     self.codes.removeValue(forKey: slot)
                     if self.state != nil { self.stop() }
                     self.status = slot.title + "との接続が切れました。端末の保存は独立しています。"
@@ -318,17 +338,35 @@ final class ThreeControl: ObservableObject {
         }
     }
 
-    func begin(cameraID: String) {
-        guard canStart,cameraID == selectedCameraID,let boardSetup else {
-            status = "盤面カメラを準備して補正を確認し、両端末を接続してください。";return
+    func begin(cameraID: String, purpose: ThreeCapturePurpose = .measurement) {
+#if POSE_TRACE_RECEIVER
+        let macOptIn = saveNextDiagnostics
+        let sourcesConfirmed = diagnosticSourceSettingsConfirmed
+#else
+        let macOptIn = false
+        let sourcesConfirmed = false
+#endif
+        guard cameraID == selectedCameraID,
+              purpose.mayStart(commonReady: commonCaptureReady,
+                boardReady: boardSetup != nil && boardSetupCameraID == selectedCameraID,
+                diagnosticsBuild: LabBuildScope.diagnostics, macObservationOptIn: macOptIn,
+                sourceSettingsConfirmed: sourcesConfirmed) else {
+            status = "収録の準備が揃っていません。カメラ、接続、時計差、保存許可を確認してください。";return
         }
         let id = UUID(), due = LabClock.now + 4.3
-        let folder = LabBuildScope.documentsDirectory.appendingPathComponent("PoseTrack-Lab-3").appendingPathComponent(id.uuidString)
+        let recordingRoot = purpose.recordingRoot(documents: LabBuildScope.documentsDirectory,
+            applicationSupport: LabBuildScope.applicationSupportDirectory)
+        let folder = recordingRoot.appendingPathComponent(id.uuidString)
         let manifest = Manifest(session_id:id,mac_requested_start_host_s:due,
             clocks: Dictionary(uniqueKeysWithValues:clocks.map { ($0.key.rawValue,$0.value) }),
             board_camera: devices.first(where: { $0.uniqueID == cameraID })?.localizedName ?? "selected",
-            board_calibration:boardSetup)
+            board_calibration: purpose == .measurement ? boardSetup : nil,
+            capture_purpose: purpose == .measurement ? nil : purpose.rawValue,
+            diagnostic_duration_s: purpose.automaticStopSeconds)
         do {
+            if purpose == .observationDiagnostics {
+                try DiagnosticsProbeStorage.prepare(root: recordingRoot)
+            }
             try FileManager.default.createDirectory(at:folder,withIntermediateDirectories:true,attributes:[.posixPermissions:0o700])
             let encoder = JSONEncoder(); encoder.outputFormatting = [.prettyPrinted,.sortedKeys]
             try encoder.encode(manifest).write(to:folder.appendingPathComponent("three-sync-request.json"),options:.atomic)
@@ -338,9 +376,14 @@ final class ThreeControl: ObservableObject {
         sequence = id; stopping = false; recording = false
 #if POSE_TRACE_RECEIVER
         let diagnostics = prepareDiagnostics(id: id)
+        if purpose == .observationDiagnostics { diagnosticSourceSettingsConfirmed = false }
 #else
         let diagnostics: [LabSlot: LabTraceConsent] = [:]
 #endif
+        if purpose == .observationDiagnostics && Set(diagnostics.keys) != Set(LabSlot.allCases) {
+            abort("両端末の観測ログ受け入れを準備できず、録画は開始しませんでした")
+            return
+        }
         for slot in LabSlot.allCases {
             guard let clock = clocks[slot],
                   peers[slot]?.send(.init(kind:"start-prepare",id:id,a:due+clock.remote_minus_mac_s,tracePreparation:diagnostics[slot])) == true
@@ -367,7 +410,13 @@ final class ThreeControl: ObservableObject {
             let movie = folder.appendingPathComponent("mac.mov")
             self.awaitingMac = movie
             self.recorder.start(at:movie)
-            self.status = "3台を収録中 · 最長30秒"
+            self.status = purpose == .observationDiagnostics ? "観測ログの診断収録中 · 4秒で自動停止" : "3台を収録中 · 最長30秒"
+        }
+        if let duration = purpose.automaticStopSeconds {
+            DispatchQueue.main.asyncAfter(deadline: .now() + max(0, due - LabClock.now) + duration) {
+                guard self.state?.id == id, self.recording, !self.stopping else { return }
+                self.stop()
+            }
         }
         DispatchQueue.main.asyncAfter(deadline:.now()+96) {
             guard self.sequence == id, self.state?.id == id else { return }
@@ -432,6 +481,7 @@ struct ThreeLabView: View {
     @State private var selected = ""
     @State private var showBoard = false
     @State private var showCalibration = false
+    @State private var showDiagnosticsProbe = false
     @State private var showAISettings = false
     @State private var aiKeyInput = ""
     @State private var jevInput = ""
@@ -600,6 +650,12 @@ struct ThreeLabView: View {
                 Button(lab.boardSetup == nil ? "盤面を補正…" : "盤面を補正し直す…") { openCalibration() }
                     .disabled(!lab.canCalibrate(selected))
                 Button("盤面計測…") { showBoard = true }
+#if POSE_TRACE_RECEIVER
+                if LabBuildScope.diagnostics {
+                    Button("観測ログの4秒検証…") { showDiagnosticsProbe = true }
+                        .disabled(!lab.cameraReady || lab.state != nil)
+                }
+#endif
                 if let directory = lab.directory {
                     Button("収録フォルダ") { NSWorkspace.shared.open(directory) }
                     Text("\(lab.received.count) / 6")
@@ -613,7 +669,7 @@ struct ThreeLabView: View {
         }.padding(24)
         .onChange(of:selected) { _,_ in lab.invalidateBoardSetup() }
         .onChange(of:lab.cameraReady) { _,ready in
-            if ready,!showBoard,!showCalibration,lab.canCalibrate(selected) { openCalibration() }
+            if ready,!LabBuildScope.diagnostics,!showBoard,!showCalibration,lab.canCalibrate(selected) { openCalibration() }
         }
         .task { await loadSavedAIKey();await loadJevKey() }
         .sheet(isPresented:$showAISettings,onDismiss:{ aiKeyInput="";jevInput="" }) {
@@ -665,6 +721,39 @@ struct ThreeLabView: View {
                  Button("キャンセル",role:.cancel) { }
              }
         }
+#if POSE_TRACE_RECEIVER
+        .sheet(isPresented: $showDiagnosticsProbe) {
+            VStack(alignment: .leading, spacing: 14) {
+                Text("観測ログの4秒検証").font(.title2.bold())
+                Text("投球せず、3台の録画を4秒で自動停止します。元の観測の保存・転送だけを確認し、距離・得点・姿勢の精度や助言は判定しません。盤面補正は使いません。")
+                Toggle("次の録画の観測ログをMacにも保存", isOn: $lab.saveNextDiagnostics)
+                    .disabled(lab.state != nil)
+                Toggle("iPadが正面、iPhoneが側面", isOn: $lab.iPadFrontView)
+                    .disabled(lab.state != nil)
+                Text("両端末でも、次の1回のローカル保存と、このMacへの保存を有効にしてください。端末側の設定は各画面で確認します。")
+                Toggle("両端末の次回ローカル保存とMac保存を確認した", isOn: $lab.diagnosticSourceSettingsConfirmed)
+                    .disabled(lab.state != nil)
+                Text(lab.iPadFrontView ? "割当：iPad＝正面、iPhone＝側面" : "割当：iPhone＝正面、iPad＝側面")
+                if !lab.diagnosticsStatus.isEmpty { Text(lab.diagnosticsStatus) }
+                Text(lab.status)
+                HStack {
+                    Button("4秒の無投球検証を開始") {
+                        lab.begin(cameraID: selected, purpose: .observationDiagnostics)
+                    }.disabled(!lab.canStartDiagnostics)
+                    Button("停止して回収") { lab.stop() }.disabled(!lab.canStop)
+                    Button("閉じる") { showDiagnosticsProbe = false }.disabled(lab.state != nil)
+                }
+                Menu("Macの観測ログ") {
+                    if lab.diagnosticsCopies.isEmpty { Text("保存されたコピーはありません") }
+                    ForEach(lab.diagnosticsCopies, id: \.lease) { copy in
+                        Button("Macのコピーを削除：\(copy.lease.takeID.uuidString.prefix(8))", role: .destructive) {
+                            lab.discardDiagnosticsCopy(copy)
+                        }.disabled(lab.state != nil)
+                    }
+                }.onAppear { lab.loadDiagnosticsCopies() }
+            }.padding(24).frame(width: 660)
+        }
+#endif
         .sheet(isPresented:$showCalibration,onDismiss:{ lab.recorder.boardFeed.setActive(false) }) {
             VStack {
                 HStack {
