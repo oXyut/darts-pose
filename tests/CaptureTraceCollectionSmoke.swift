@@ -59,7 +59,7 @@ import Foundation
         try fm.createDirectory(at: privateParent, withIntermediateDirectories: true,
                                attributes: [.posixPermissions: 0o700])
         let privateGrant = try open()
-        let privatePath = privateParent.appendingPathComponent(privateGrant.grant.uuidString)
+        let privatePath = CaptureTracePrivateStage.pendingDirectory(privateGrant.grant, in: privateParent)
         var staged = try CaptureTracePrivateStage(gate: privateGrant, privateParent: privateParent)
         let resource = privateGrant.expectedName(for: .chunk(0))
         try rejects(.wrongPeer) { try staged.store(first, name: resource, receiver: reconnected, now: 101) }
@@ -73,13 +73,46 @@ import Foundation
         try rejects(.permissionEnded) { try staged.store(first, name: resource, receiver: front, now: 104) }
         try require(!staged.hasVerifiedReceipt && !fm.fileExists(atPath: privatePath.path), "cancel left a receipt or private stage")
         let invalidGrant = try open()
-        let invalidPath = privateParent.appendingPathComponent(invalidGrant.grant.uuidString)
+        let invalidPath = CaptureTracePrivateStage.pendingDirectory(invalidGrant.grant, in: privateParent)
         var invalidStage = try CaptureTracePrivateStage(gate: invalidGrant, privateParent: privateParent)
         do {
             try invalidStage.store(Data("bad json".utf8), name: invalidGrant.expectedName(for: .chunk(0)), receiver: front, now: 101)
             throw NSError(domain: "accepted invalid JSON", code: 1)
         } catch is DecodingError {}
         try require(!invalidStage.hasVerifiedReceipt && !fm.fileExists(atPath: invalidPath.path), "invalid bytes remained staged")
+        var control = try CaptureTraceReceiveController(slot: .front, receiver: front, scope: association,
+            sourceOptIn: association, macOptIn: association, parent: privateParent,
+            now: 100, ttl: 20, resourceBudget: 4_000, totalBudget: 30_000)
+        let controlName = "pt-local-trace-\(control.grant.uuidString)-chunk-0.json"
+        try rejects(.tooLarge) {
+            _ = try control.begin(name: controlName, advertisedLength: 4_001, callback: front, now: 101)
+        }
+        let ticket = try control.begin(name: controlName, advertisedLength: first.count, callback: front, now: 101)
+        do {
+            try control.finish(first, ticket: ticket, callback: reconnected, now: 102)
+            throw NSError(domain: "accepted stale controller callback", code: 1)
+        } catch CaptureTraceReceiveController.Failure.staleCallback {}
+        try control.disconnected(reconnected)
+        try control.finish(first, ticket: ticket, callback: front, now: 102)
+        let storedPath = CaptureTracePrivateStage.pendingDirectory(control.grant, in: privateParent)
+        let stored = try CaptureTraceArchive(root: storedPath).chunk(takeID: take, index: 0)
+        try require(stored == a, "reopened pending copy differs before cleanup")
+        let second = try control.begin(name: "pt-local-trace-\(control.grant.uuidString)-chunk-1.json",
+                                       advertisedLength: next.count, callback: front, now: 103)
+        try control.disconnected(front)
+        do {
+            try control.finish(next, ticket: second, callback: front, now: 104)
+            throw NSError(domain: "accepted completion after disconnect", code: 1)
+        } catch CaptureTraceReceiveController.Failure.staleCallback {}
+        try require(!fm.fileExists(atPath: storedPath.path), "disconnect retained unpublished copy")
+        // Simulate orphaned bytes left by a killed process; restart never restores consent.
+        let orphan = CaptureTracePrivateStage.pendingDirectory(UUID(), in: privateParent)
+        try CaptureTraceArchive(root: orphan).append(a)
+        let unrelated = privateParent.appendingPathComponent("published-or-unrelated")
+        try fm.createDirectory(at: unrelated, withIntermediateDirectories: false)
+        let removed = try CaptureTracePrivateStage.discardUnpublishedAfterRestart(in: privateParent)
+        try require(removed == 1 && !fm.fileExists(atPath: orphan.path) && fm.fileExists(atPath: unrelated.path),
+                    "restart did not remove only unpublished grant")
         let firstName = gate.expectedName(for: .chunk(0))
         try rejects(.wrongPeer) { _ = try gate.admit(name: firstName, byteCount: first.count, receiver: unknown, now: 101) }
         try rejects(.wrongPeer) { _ = try gate.admit(name: firstName, byteCount: first.count, receiver: reconnected, now: 101) }
