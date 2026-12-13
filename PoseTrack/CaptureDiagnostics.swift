@@ -18,7 +18,7 @@ final class CaptureDiagnosticsModel: ObservableObject {
         requestedPipeline = pipeline
         maintenance.async { [weak self] in
             do {
-                let owner = try CaptureTraceOwner(applicationSupport: .applicationSupportDirectory, optedIn: true)
+                let owner = try CaptureTraceOwner(applicationSupport: LabBuildScope.applicationSupportDirectory, optedIn: true)
                 let pump = CaptureTraceSessionPump(owner: owner) { [weak self] update in
                     DispatchQueue.main.async { self?.show(update) }
                 }
@@ -54,7 +54,7 @@ final class CaptureDiagnosticsModel: ObservableObject {
     func reload() {
         maintenance.async {
             do {
-                let owner = try CaptureTraceOwner(applicationSupport: .applicationSupportDirectory,
+                let owner = try CaptureTraceOwner(applicationSupport: LabBuildScope.applicationSupportDirectory,
                                                   optedIn: true, createIfMissing: false)
                 let takes = try owner.retained().sorted { ($0.startedAt ?? .distantPast) > ($1.startedAt ?? .distantPast) }
                 DispatchQueue.main.async { self.takes = takes }
@@ -72,7 +72,7 @@ final class CaptureDiagnosticsModel: ObservableObject {
         busy = true
         maintenance.async {
             do {
-                let owner = try CaptureTraceOwner(applicationSupport: .applicationSupportDirectory,
+                let owner = try CaptureTraceOwner(applicationSupport: LabBuildScope.applicationSupportDirectory,
                                                   optedIn: true, createIfMissing: false)
                 try owner.discard(take.lease)
                 DispatchQueue.main.async {

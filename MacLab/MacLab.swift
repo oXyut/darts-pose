@@ -201,7 +201,7 @@ final class Control: ObservableObject {
     func begin() {
         guard canStart, let offset, let best = results.min(by:{$0.1 < $1.1}) else { return }
         let id = UUID(), due = LabClock.now + 3
-        let folder = URL.documentsDirectory.appendingPathComponent("PoseTrack-Lab",isDirectory:true)
+        let folder = LabBuildScope.documentsDirectory.appendingPathComponent("PoseTrack-Lab",isDirectory:true)
             .appendingPathComponent(id.uuidString,isDirectory:true)
         do {
             try FileManager.default.createDirectory(at:folder,withIntermediateDirectories:true,attributes:[.posixPermissions:0o700])
@@ -306,7 +306,7 @@ struct PoseMacLab: App {
         panel.prompt = "同期再生"
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
-        panel.directoryURL = URL.documentsDirectory.appendingPathComponent("PoseTrack-Lab", isDirectory: true)
+        panel.directoryURL = LabBuildScope.documentsDirectory.appendingPathComponent("PoseTrack-Lab", isDirectory: true)
         if panel.runModal() == .OK, let folder = panel.url {
             selectedReview = ReviewSelection(folder: folder)
         }

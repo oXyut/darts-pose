@@ -34,7 +34,7 @@ final class ThreeControl: ObservableObject {
         saveNextDiagnostics = false
         var prepared: [LabSlot: LabTraceConsent] = [:]
         do {
-            let support = URL.applicationSupportDirectory
+            let support = LabBuildScope.applicationSupportDirectory
             let owner = try CaptureTraceOwner(applicationSupport: support, optedIn: true)
             var staging = support.appendingPathComponent("PoseTrackTraceInbox", isDirectory: true)
             try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true,
@@ -64,7 +64,7 @@ final class ThreeControl: ObservableObject {
 
     func loadDiagnosticsCopies() {
         do {
-            let owner = try CaptureTraceOwner(applicationSupport: .applicationSupportDirectory, optedIn: true, createIfMissing: false)
+            let owner = try CaptureTraceOwner(applicationSupport: LabBuildScope.applicationSupportDirectory, optedIn: true, createIfMissing: false)
             diagnosticsCopies = try owner.retained().filter { $0.persistence == .sealed }
         } catch CaptureTraceOwner.Failure.missingSession {
             diagnosticsCopies = []
@@ -74,7 +74,7 @@ final class ThreeControl: ObservableObject {
     func discardDiagnosticsCopy(_ state: CaptureTraceOwner.State) {
         guard self.state == nil else { return }
         do {
-            let owner = try CaptureTraceOwner(applicationSupport: .applicationSupportDirectory, optedIn: true, createIfMissing: false)
+            let owner = try CaptureTraceOwner(applicationSupport: LabBuildScope.applicationSupportDirectory, optedIn: true, createIfMissing: false)
             try owner.discard(state.lease)
             diagnosticsStatus = "Macのコピーを削除しました。端末のコピーは残ります"
             loadDiagnosticsCopies()
@@ -323,7 +323,7 @@ final class ThreeControl: ObservableObject {
             status = "盤面カメラを準備して補正を確認し、両端末を接続してください。";return
         }
         let id = UUID(), due = LabClock.now + 4.3
-        let folder = URL.documentsDirectory.appendingPathComponent("PoseTrack-Lab-3").appendingPathComponent(id.uuidString)
+        let folder = LabBuildScope.documentsDirectory.appendingPathComponent("PoseTrack-Lab-3").appendingPathComponent(id.uuidString)
         let manifest = Manifest(session_id:id,mac_requested_start_host_s:due,
             clocks: Dictionary(uniqueKeysWithValues:clocks.map { ($0.key.rawValue,$0.value) }),
             board_camera: devices.first(where: { $0.uniqueID == cameraID })?.localizedName ?? "selected",
@@ -530,10 +530,10 @@ struct ThreeLabView: View {
     var body: some View {
         VStack(alignment:.leading,spacing:14) {
             HStack {
-                Text("Mac × iPhone × iPad").font(.largeTitle.bold())
+                Text(LabBuildScope.diagnostics ? "PoseTrack Diagnostics" : "Mac × iPhone × iPad").font(.largeTitle.bold())
                 Spacer()
                 Button(jevEnabled ? "AI設定…（Jev Box有効）" : aiEnabled ? "AI設定…（有効）" : "AI設定…") { showAISettings=true }
-                    .disabled(lab.state != nil)
+                    .disabled(lab.state != nil || !LabBuildScope.allowsExternalAI)
             }
             Text("盤面1台＋フォーム2台。動画・骨格は停止後に回収。").foregroundStyle(.secondary)
             HStack {

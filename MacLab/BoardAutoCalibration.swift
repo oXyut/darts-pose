@@ -40,7 +40,7 @@ enum BoardAutoCalibration {
     struct Probe {
         let dx,dy,v:Double
     }
-    static var directory: URL { URL.applicationSupportDirectory
+    static var directory: URL { LabBuildScope.applicationSupportDirectory
         .appendingPathComponent("PoseTrack",isDirectory:true)
         .appendingPathComponent("BoardReference",isDirectory:true) }
 

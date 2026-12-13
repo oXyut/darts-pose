@@ -4,6 +4,27 @@ import Foundation
 import MultipeerConnectivity
 import Security
 
+/// The diagnostics build has its own files, peer discovery and Keychain namespace.
+/// Selecting this at compile time keeps the normal build's paths unchanged.
+enum LabBuildScope {
+#if POSE_DIAGNOSTICS_BUILD
+    static let diagnostics = true
+    static let service = "pose-diag-lab"
+#else
+    static let diagnostics = false
+    static let service = "pose-sync-lab"
+#endif
+    static var allowsExternalAI: Bool { !diagnostics }
+    static func directory(in base: URL) -> URL {
+        diagnostics ? base.appendingPathComponent("PoseTrackDiagnostics", isDirectory: true) : base
+    }
+    static var documentsDirectory: URL { directory(in: .documentsDirectory) }
+    static var applicationSupportDirectory: URL { directory(in: .applicationSupportDirectory) }
+    static func keychainService(_ normal: String) -> String {
+        diagnostics ? normal + ".diagnostics" : normal
+    }
+}
+
 struct LabMessage: Codable {
     var kind: String
     var id: UUID? = nil
@@ -79,7 +100,7 @@ enum LabClock {
 
 // One high-entropy credential per local app and remote role. Never put it in discovery or logs.
 enum LabTrust {
-    private static let service = "net.posetrack.threeview.remembered-peer"
+    private static let service = LabBuildScope.keychainService("net.posetrack.threeview.remembered-peer")
 
     private static func query(_ account: String) -> [String: Any] {
         [kSecClass as String:kSecClassGenericPassword, kSecAttrService as String:service,
@@ -143,7 +164,7 @@ enum LabResourceRoute {
 }
 
 final class LabPeer: NSObject, MCSessionDelegate, MCNearbyServiceAdvertiserDelegate, MCNearbyServiceBrowserDelegate {
-    private let service = "pose-sync-lab"
+    private let service = LabBuildScope.service
     private var identity = MCPeerID(displayName: "PoseLab-" + UUID().uuidString)
     private lazy var link = MCSession(peer: identity, securityIdentity: nil, encryptionPreference: .required)
     private var advertiser: MCNearbyServiceAdvertiser?

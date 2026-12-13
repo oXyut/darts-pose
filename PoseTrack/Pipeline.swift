@@ -175,7 +175,7 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
     private var callbacks = 0
     private var lost = 0
     private var statsStart = ProcessInfo.processInfo.systemUptime
-    private let root = URL.documentsDirectory.appendingPathComponent("PoseTrack", isDirectory: true)
+    private let root = LabBuildScope.documentsDirectory.appendingPathComponent("PoseTrack", isDirectory: true)
 
     override init() {
         super.init()

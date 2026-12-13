@@ -26,7 +26,7 @@ final class PhoneLab: ObservableObject {
         let lease = state.lease
         traceReadQueue.async {
             let output = Result {
-                let owner = try CaptureTraceOwner(applicationSupport: .applicationSupportDirectory,
+                let owner = try CaptureTraceOwner(applicationSupport: LabBuildScope.applicationSupportDirectory,
                                                   optedIn: true, createIfMissing: false)
                 return (owner, try owner.verifiedCommit(lease))
             }

@@ -96,7 +96,7 @@ struct Studio: View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("PoseTrack").font(.title2.bold())
+                    Text(LabBuildScope.diagnostics ? "PoseTrack Diagnostics" : "PoseTrack").font(.title2.bold())
                     Text("BLAZEPOSE · DEVICE LAB").font(.caption2.monospaced()).foregroundStyle(.mint)
                 }
                 Spacer()
