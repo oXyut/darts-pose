@@ -27,6 +27,87 @@ def align(mac_timing, clocks, mobile_runs):
     return {"clock_basis": "pre_capture_probe", "measured_sync_error_s": None, "devices": estimates}
 
 
+def assess_timing(requested_start, mac_timing, clocks, mobile_runs, durations,
+                  start_tolerance, duration_window, established_mappings=None):
+    """Metadata only. Start offset and saved duration have independent results."""
+    low, high = duration_window
+    if not all(math.isfinite(v) for v in (requested_start, start_tolerance, low, high)) or not (start_tolerance >= 0 and 0 <= low <= high):
+        raise ValueError("invalid acceptance window")
+    result = {}
+    for device in ("mac", "iphone", "ipad"):
+        timing = mac_timing if device == "mac" else mobile_runs[device]["capture_timing"]
+        first = seconds(timing, "first_saved_frame_host_s") if "first_saved_frame_host_s" in timing else None
+        offset = 0 if device == "mac" else seconds(clocks[device], "remote_minus_mac_s")
+        estimate = None if first is None else first - offset - requested_start
+        mapping = (established_mappings or {}).get(device, {})
+        known = device == "mac" or (mapping.get("established") is True and
+                all(k in mapping for k in ("source_minus_common_s", "uncertainty_s")))
+        uncertainty = 0
+        if device != "mac" and known:
+            offset, uncertainty = (seconds(mapping, k) for k in ("source_minus_common_s", "uncertainty_s"))
+            if uncertainty < 0:
+                raise ValueError("invalid clock bound")
+        delta = None if first is None or not known else first - offset - requested_start
+        duration = seconds(durations, device) if device in durations else None
+        result[device] = {
+            "estimated_start_delta_s": estimate,
+            "start_delta_s": delta,
+            "clock_mapping_established": known,
+            "start_within_tolerance": None if delta is None else abs(delta) + uncertainty <= start_tolerance,
+            "saved_duration_s": duration,
+            "duration_within_window": None if duration is None else low <= duration <= high,
+        }
+    return result
+
+
+def saved_frame_coverage(bounds, mappings, target):
+    """Intervals come only from saved frame boundaries, never ACKs or media duration.
+
+    An established mapping has an explicit source-minus-common offset and an
+    uncertainty bound. Its provenance must be checked by the caller; RTT alone
+    is not a proven uncertainty bound. Missing mappings/boundaries stay unknown.
+    """
+    start, end = target
+    if not all(math.isfinite(v) for v in target) or not start < end:
+        raise ValueError("invalid target window")
+    tracks = {}
+    for device in ("mac", "iphone", "ipad"):
+        timing, mapping = bounds.get(device, {}), mappings.get(device, {})
+        unknown = {"mapped_saved_interval_s": None, "guaranteed_saved_interval_s": None,
+                   "covers_target": None}
+        if mapping.get("established") is not True or not all(k in mapping for k in ("source_minus_common_s", "uncertainty_s")):
+            tracks[device] = dict(unknown, reason="clock_mapping_unknown")
+            continue
+        if not all(k in timing for k in ("first_saved_frame_host_s", "last_saved_frame_host_s")):
+            tracks[device] = dict(unknown, reason="saved_boundary_unknown")
+            continue
+        offset, uncertainty = (seconds(mapping, k) for k in ("source_minus_common_s", "uncertainty_s"))
+        first, last = (seconds(timing, k) for k in ("first_saved_frame_host_s", "last_saved_frame_host_s"))
+        if uncertainty < 0 or last < first:
+            raise ValueError("invalid clock bound or saved frame order")
+        interval = [first - offset, last - offset]
+        a, b = interval[0] + uncertainty, interval[1] - uncertainty
+        guaranteed = [a, b] if a <= b else None
+        tracks[device] = {"mapped_saved_interval_s": interval,
+                          "guaranteed_saved_interval_s": guaranteed,
+                          "covers_target": guaranteed is not None and guaranteed[0] <= start and guaranteed[1] >= end}
+    known = all(t["mapped_saved_interval_s"] is not None for t in tracks.values())
+    def intersection(key):
+        if not known or any(t[key] is None for t in tracks.values()):
+            return None
+        a = max(t[key][0] for t in tracks.values())
+        b = min(t[key][1] for t in tracks.values())
+        return [a, b] if a <= b else None
+    common, guaranteed = intersection("mapped_saved_interval_s"), intersection("guaranteed_saved_interval_s")
+    return {"target_window_s": list(target), "tracks": tracks,
+            "all_clock_mappings_and_boundaries_known": known,
+            "common_interval_s": common,
+            "common_span_s": None if not known else (0 if common is None else common[1] - common[0]),
+            "guaranteed_common_interval_s": guaranteed,
+            "conditional_on_supplied_clock_bounds": True,
+            "target_satisfied": None if not known else all(t["covers_target"] for t in tracks.values())}
+
+
 def self_test():
     mac = {"first_saved_frame_host_s": 10}
     clocks = {"iphone": {"remote_minus_mac_s": 100, "best_rtt_s": .01},
@@ -36,7 +117,42 @@ def self_test():
     out = align(mac, clocks, runs)
     assert [value["video_zero_on_mac_s"] for value in out["devices"].values()] == [-1, .2]
     assert out["measured_sync_error_s"] is None
+    known_start_maps = {d: {"established": True, "source_minus_common_s": o, "uncertainty_s": 0}
+                        for d, o in (("iphone", 100), ("ipad", -5))}
+    assessed = assess_timing(9, mac, clocks, runs, {"mac": 3, "iphone": 4, "ipad": 3.8}, .05, (3, 5), known_start_maps)
+    unestablished = assess_timing(9, mac, clocks, runs, {"iphone": 4}, .05, (3, 5))
+    assert unestablished["iphone"]["start_within_tolerance"] is None
+    assert unestablished["iphone"]["duration_within_window"] is True
+    assert assessed["mac"]["start_within_tolerance"] is False
+    assert assessed["mac"]["duration_within_window"] is True
+    assert assessed["iphone"]["start_within_tolerance"] is True
+    assert assessed["ipad"]["start_within_tolerance"] is False
+    # All files can be four seconds while the three saved-frame intervals overlap for only three.
+    bounds = {"mac": {"first_saved_frame_host_s": 0, "last_saved_frame_host_s": 4},
+              "iphone": {"first_saved_frame_host_s": 100, "last_saved_frame_host_s": 104},
+              "ipad": {"first_saved_frame_host_s": -9, "last_saved_frame_host_s": -5}}
+    maps = {d: {"established": True, "source_minus_common_s": o, "uncertainty_s": 0}
+            for d, o in (("mac", 0), ("iphone", 100), ("ipad", -10))}
+    coverage = saved_frame_coverage(bounds, maps, (0, 4))
+    assert [t["mapped_saved_interval_s"] for t in coverage["tracks"].values()] == [[0, 4], [0, 4], [1, 5]]
+    assert all(t["mapped_saved_interval_s"][1] - t["mapped_saved_interval_s"][0] == 4 for t in coverage["tracks"].values())
+    assert coverage["common_interval_s"] == [1, 4] and coverage["common_span_s"] == 3
+    assert coverage["target_satisfied"] is False
+    unknown_maps = {k: v for k, v in maps.items() if k != "ipad"}
+    assert saved_frame_coverage(bounds, unknown_maps, (0, 4))["target_satisfied"] is None
+    assert saved_frame_coverage(bounds, unknown_maps, (0, 4))["common_span_s"] is None
+    missing_last = {**bounds, "ipad": {"first_saved_frame_host_s": -9}}
+    assert saved_frame_coverage(missing_last, maps, (0, 4))["target_satisfied"] is None
+    wider_uncertainty = {k: {**v, "uncertainty_s": 1} for k, v in maps.items()}
+    assert saved_frame_coverage(bounds, wider_uncertainty, (1, 4))["target_satisfied"] is False
+    invalid_established = {k: {**v, "established": "false"} for k, v in maps.items()}
+    assert saved_frame_coverage(bounds, invalid_established, (0, 4))["target_satisfied"] is None
+    empty_guarantee = {k: {**v, "uncertainty_s": 3} for k, v in maps.items()}
+    assert saved_frame_coverage(bounds, empty_guarantee, (0, 4))["guaranteed_common_interval_s"] is None
+    print("Three-coverage: 4/4/4-second tracks, 3-second common span; missing mapping/boundary stays unknown; explicit clock bounds")
     runs["ipad"]["capture_timing"].clear()
+    unknown = assess_timing(9, mac, clocks, runs, {}, .05, (3, 5))
+    assert unknown["ipad"]["start_delta_s"] is None and unknown["ipad"]["duration_within_window"] is None
     try:
         align(mac, clocks, runs)
     except KeyError:
@@ -49,6 +165,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("folder", type=Path, nargs="?")
     parser.add_argument("--self-test", action="store_true")
+    parser.add_argument("--durations-json", type=Path, help="Local metadata-only JSON: mac/iphone/ipad durations in seconds")
+    parser.add_argument("--start-tolerance-s", type=float)
+    parser.add_argument("--duration-min-s", type=float)
+    parser.add_argument("--duration-max-s", type=float)
+    parser.add_argument("--clock-mappings-json", type=Path, help="Established source-minus-common clock mappings and explicit uncertainty bounds")
+    parser.add_argument("--coverage-target", type=float, nargs=2, metavar=("START", "END"))
     args = parser.parse_args()
     if args.self_test:
         self_test()
@@ -61,8 +183,26 @@ def main():
         request = read("three-sync-request.json")
         if request["schema_version"] not in (1, 2):
             raise ValueError("unsupported manifest version")
-        out = align(read("mac-timing.json"), request["clocks"],
-                    {device: read(f"{device}-run.json") for device in ("iphone", "ipad")})
+        try:
+            out = align(read("mac-timing.json"), request["clocks"],
+                        {device: read(f"{device}-run.json") for device in ("iphone", "ipad")})
+        except (KeyError, ValueError, TypeError):
+            if args.coverage_target is None:
+                raise
+            out = {"alignment_status": "unknown", "measured_sync_error_s": None}
+        mappings = {} if args.clock_mappings_json is None else json.loads(args.clock_mappings_json.read_text())
+        if args.durations_json is not None:
+            if None in (args.start_tolerance_s, args.duration_min_s, args.duration_max_s):
+                parser.error("duration assessment requires explicit start tolerance and duration bounds")
+            out["timing_assessment"] = assess_timing(seconds(request, "mac_requested_start_host_s"),
+                read("mac-timing.json"), request["clocks"],
+                {device: read(f"{device}-run.json") for device in ("iphone", "ipad")},
+                json.loads(args.durations_json.read_text()), args.start_tolerance_s,
+                (args.duration_min_s, args.duration_max_s), mappings)
+        if args.coverage_target is not None:
+            bounds = {"mac": read("mac-timing.json"),
+                      **{d: read(f"{d}-run.json")["capture_timing"] for d in ("iphone", "ipad")}}
+            out["saved_frame_coverage"] = saved_frame_coverage(bounds, mappings, args.coverage_target)
         print(json.dumps(out, indent=2, allow_nan=False))
     except (OSError, KeyError, ValueError, TypeError) as exc:
         parser.exit(1, f"Cannot align captures: {exc}\n")

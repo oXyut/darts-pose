@@ -197,6 +197,16 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
             .sorted { $0.lastPathComponent > $1.lastPathComponent }
     }
 
+    func discardRun(_ run: URL) {
+        capture.async {
+            guard self.take == nil, self.labPrepared == nil, !self.writing else { return }
+            do {
+                try LocalRecordingStore.discard(run, under: self.root)
+                DispatchQueue.main.async { self.refresh() }
+            } catch { self.report(error) }
+        }
+    }
+
     private func report(_ error: Error) {
         DispatchQueue.main.async { self.error = error.localizedDescription }
     }
@@ -479,6 +489,7 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
             guard self.active, self.take == nil, !self.writing, self.labID == nil, wait.isFinite, wait >= 0.25, wait <= 5 else {
                 DispatchQueue.main.async { accepted(false) }; return
             }
+            guard traceTake == nil || self.nextObservation != nil else { DispatchQueue.main.async { accepted(false) }; return }
             guard let (w,h) = self.lastCameraDimensions else { DispatchQueue.main.async { accepted(false) }; return }
             do {
                 let prepared = try Take(root:self.root,targetFPS:self.limit,captureFPS:self.requestedCaptureFPS,

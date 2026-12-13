@@ -87,6 +87,8 @@ struct Studio: View {
     @Environment(\.scenePhase) private var phase
     @Environment(\.verticalSizeClass) private var verticalSizeClass
     @State private var showRuns = false
+    @State private var pendingRunDeletion: URL?
+    @State private var showRunDeletion = false
     @State private var showDiagnostics = false
     @StateObject private var diagnostics = CaptureDiagnosticsModel()
     @State private var showLab = false
@@ -247,10 +249,17 @@ struct Studio: View {
                         ShareLink(item: run.appendingPathComponent("video.mov")) { Label("動画", systemImage: "film") }
                         ShareLink(item: run.appendingPathComponent("landmarks.ndjson")) { Label("関節座標", systemImage: "point.3.connected.trianglepath.dotted") }
                         ShareLink(item: run.appendingPathComponent("run.json")) { Label("計測情報", systemImage: "list.bullet.rectangle") }
+                        Button("この録画を削除", role: .destructive) { pendingRunDeletion = run; showRunDeletion = true }
+                            .disabled(tracker.recording || tracker.saving)
                     }
                 }
             }.navigationTitle("記録")
                 .toolbar { Button("閉じる") { showRuns = false } }
+                .confirmationDialog("この録画の動画と計測情報を端末から削除しますか？", isPresented: $showRunDeletion,
+                                    titleVisibility: .visible, presenting: pendingRunDeletion) { run in
+                    Button("この録画を削除", role: .destructive) { tracker.discardRun(run); pendingRunDeletion = nil }
+                    Button("キャンセル", role: .cancel) { pendingRunDeletion = nil }
+                } message: { _ in Text("ローカル観測ログとMacのコピーは別に残ります。") }
         }
     }
 }

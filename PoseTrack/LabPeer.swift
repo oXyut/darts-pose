@@ -38,6 +38,48 @@ struct LabMessage: Codable {
     var trace: LabTraceEnvelope? = nil
     var traceIndex: Int? = nil
     var tracePreparation: LabTraceConsent? = nil
+    var sourceReadiness: LabSourceReadiness? = nil
+}
+
+/// Read-only snapshot of choices made on the source. It never grants consent.
+struct LabSourceReadiness: Codable, Equatable {
+    let version: Int
+    let slot: String
+    let cameraReady: Bool
+    let localSave: Bool
+    let macTransfer: Bool
+    let busy: Bool
+    var ready: Bool { version == 1 && ["iphone", "ipad"].contains(slot) && cameraReady && localSave && macTransfer && !busy }
+    func permits(_ consent: LabTraceConsent, session: UUID, slot: String) -> Bool {
+        ready && self.slot == slot && consent.isValid && consent.session == session && consent.slot == slot
+    }
+}
+
+/// Mac-local freshness and authenticated connection binding. The nonce is
+/// single-use and a previous connection's reply cannot enable the next take.
+struct LabSourceReadinessGate {
+    private struct Request { let nonce: UUID; let epoch: UUID; let sent: Double }
+    private struct Reply { let value: LabSourceReadiness; let epoch: UUID; let received: Double }
+    private var requests: [String: Request] = [:]
+    private var replies: [String: Reply] = [:]
+    static let lifetime: Double = 3
+    mutating func query(slot: String, epoch: UUID, now: Double) -> UUID {
+        let nonce = UUID(); requests[slot] = .init(nonce: nonce, epoch: epoch, sent: now); return nonce
+    }
+    @discardableResult
+    mutating func accept(_ value: LabSourceReadiness, nonce: UUID, slot: String, epoch: UUID, now: Double) -> Bool {
+        guard value.version == 1, value.slot == slot, let request = requests[slot],
+              request.nonce == nonce, request.epoch == epoch, now.isFinite, request.sent.isFinite,
+              now >= request.sent, now - request.sent <= Self.lifetime else { return false }
+        requests.removeValue(forKey: slot)
+        replies[slot] = .init(value: value, epoch: epoch, received: now); return true
+    }
+    func snapshot(slot: String, epoch: UUID, now: Double) -> LabSourceReadiness? {
+        guard let reply = replies[slot], reply.epoch == epoch, now.isFinite,
+              now >= reply.received, now - reply.received <= Self.lifetime else { return nil }
+        return reply.value
+    }
+    mutating func invalidate(_ slot: String) { requests.removeValue(forKey: slot); replies.removeValue(forKey: slot) }
 }
 
 struct LabTraceConsent: Codable, Equatable {
@@ -46,6 +88,9 @@ struct LabTraceConsent: Codable, Equatable {
     let slot: String
     let view: String
     var isValid: Bool { (slot == "iphone" || slot == "ipad") && (view == "front" || view == "side") }
+    func acceptsPrepared(_ reply: Self?, session: UUID, slot: String) -> Bool {
+        isValid && self.session == session && self.slot == slot && reply == self
+    }
 }
 
 struct LabTraceEnvelope: Codable, Equatable {
@@ -153,6 +198,10 @@ enum LabTrust {
             sharedInfo:Data(("pose-remember-v1|" + scope + "|" + nonce.uuidString).utf8),outputByteCount:32)
         return key.withUnsafeBytes { $0.map { String(format:"%02X",$0) }.joined() }
     }
+}
+
+enum LabMessageRoute {
+    static func isTraceNegotiation(_ kind: String) -> Bool { kind.hasPrefix("trace-") }
 }
 
 enum LabResourceRoute {
@@ -731,7 +780,7 @@ final class LabPeer: NSObject, MCSessionDelegate, MCNearbyServiceAdvertiserDeleg
                 return
             }
             guard self.peer == p else { return }
-            if m.kind.hasPrefix("trace-") { self.receiveTraceNegotiation(m); return }
+            if LabMessageRoute.isTraceNegotiation(m.kind) { self.receiveTraceNegotiation(m); return }
             self.onMessage?(m)
         }
     }

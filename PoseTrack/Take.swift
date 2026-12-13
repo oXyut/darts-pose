@@ -10,6 +10,9 @@ final class FrameTicket {
 struct CaptureTiming: Codable {
     var requested_start_host_s: Double?
     var first_saved_frame_host_s: Double?
+    var last_saved_frame_host_s: Double?
+    var first_saved_frame_native_s: Double?
+    var last_saved_frame_native_s: Double?
     var first_camera_callback_host_s: Double?
     var first_raw_callback_host_s: Double?
     var raw_callbacks: Int? = 0
@@ -159,10 +162,13 @@ final class Take {
         if firstPTS == nil {
             firstPTS = pts
             writerTiming.first_saved_frame_host_s = hostPTS
+            writerTiming.first_saved_frame_native_s = pts.seconds
             writerTiming.first_append_wall_ms = elapsed
         }
         if let prior = lastPTS { writerTiming.max_saved_pts_gap_ms = max(writerTiming.max_saved_pts_gap_ms,CMTimeSubtract(pts,prior).seconds*1000) }
         lastPTS = pts
+        writerTiming.last_saved_frame_host_s = hostPTS
+        writerTiming.last_saved_frame_native_s = pts.seconds
         let ms = Int((CMTimeSubtract(pts,firstPTS!).seconds*1000).rounded())
         ticket.videoMS = ms
         lastVideoMS = ms
@@ -203,6 +209,9 @@ final class Take {
             final.capture_orientation = base.capture_orientation
             var timing = baseTiming
             timing.first_saved_frame_host_s = self.writerTiming.first_saved_frame_host_s
+            timing.last_saved_frame_host_s = self.writerTiming.last_saved_frame_host_s
+            timing.first_saved_frame_native_s = self.writerTiming.first_saved_frame_native_s
+            timing.last_saved_frame_native_s = self.writerTiming.last_saved_frame_native_s
             timing.writer_prepare_wall_ms = self.writerTiming.writer_prepare_wall_ms
             timing.first_append_wall_ms = self.writerTiming.first_append_wall_ms
             timing.max_append_wall_ms = self.writerTiming.max_append_wall_ms

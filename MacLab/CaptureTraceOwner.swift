@@ -201,8 +201,13 @@ final class CaptureTraceOwner {
             let old = folder(lease)
             let quarantined = root.appendingPathComponent(".discard-" + lease.localID.uuidString, isDirectory: true)
             if fm.fileExists(atPath: old.path) {
-                // Known lease paths may be discarded even if state.json is corrupt.
+                // A valid neighboring record must never be selected with a forged/stale take ID.
                 try checkDirectory(old)
+                if let data = try? Data(contentsOf: old.appendingPathComponent("state.json")),
+                   let state = try? JSONDecoder().decode(State.self, from: data), state.lease != lease {
+                    throw Failure.wrongSession
+                }
+                // Known lease paths may still be discarded if their metadata is corrupt.
                 try fm.moveItem(at: old, to: quarantined)
             }
             if fm.fileExists(atPath: quarantined.path) {

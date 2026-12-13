@@ -66,6 +66,7 @@ import Foundation
         precondition(obj["video_frames"] as! Int == 4)
         precondition(obj["pose_rows"] as! Int == 4)
         precondition(timing["writer_queue_drops"] as! Int == 2)
+        precondition(abs((timing["last_saved_frame_host_s"] as! Double)-100.165) < 0.000001)
         precondition(timing["raw_callbacks"] as! Int == 7)
         precondition(timing["orientation_rejected_callbacks"] as! Int == 1)
         for key in ["max_raw_callback_gap_ms","max_capture_pts_gap_ms","max_capture_callback_gap_ms"] {
@@ -142,6 +143,8 @@ import Foundation
         precondition(obj["video_frames"] as! Int == 4)
         precondition(obj["pose_rows"] as! Int == 4)
         precondition(clock["first_saved_frame_host_s"] as! Double == 100)
+        precondition(abs((clock["last_saved_frame_host_s"] as! Double)-107.366) < 0.000001)
+        precondition(abs((clock["last_saved_frame_native_s"] as! Double)-7.366) < 0.000001)
         precondition(abs((clock["max_saved_pts_gap_ms"] as! Double)-7300) < 0.1)
         precondition(abs((clock["max_capture_pts_gap_ms"] as! Double)-7300) < 0.1)
         precondition((clock["max_capture_callback_gap_ms"] as! Double) < 100)

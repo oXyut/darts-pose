@@ -21,6 +21,7 @@ struct ThreeRun {
     private(set) var committed = false
     private(set) var confirmed = Set<LabSlot>()
     var macSaved = false
+    var macPrepared = false
 
     mutating func arm(_ slot: LabSlot, id: UUID) {
         guard id == self.id, !committed else { return }
@@ -29,7 +30,7 @@ struct ThreeRun {
 
     mutating func commit(now: Double, connected: Set<LabSlot>) -> Bool {
         let all = Set(LabSlot.allCases)
-        guard !committed, armed == all, connected == all,
+        guard macPrepared, !committed, armed == all, connected == all,
               now.isFinite, due - now >= 0.35 else { return false }
         committed = true
         return true
@@ -73,11 +74,11 @@ enum ThreeCapturePurpose: String {
     }
 
     func mayStart(commonReady: Bool, boardReady: Bool,
-                  diagnosticsBuild: Bool, macObservationOptIn: Bool, sourceSettingsConfirmed: Bool = false) -> Bool {
-        guard commonReady else { return false }
+                  diagnosticsBuild: Bool, macObservationOptIn: Bool, sourcesReady: Bool = false) -> Bool {
+        guard commonReady, (!macObservationOptIn || sourcesReady) else { return false }
         switch self {
         case .measurement: return boardReady
-        case .observationDiagnostics: return diagnosticsBuild && macObservationOptIn && sourceSettingsConfirmed
+        case .observationDiagnostics: return diagnosticsBuild && macObservationOptIn && sourcesReady
         }
     }
 }

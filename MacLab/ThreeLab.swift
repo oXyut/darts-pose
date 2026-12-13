@@ -24,7 +24,38 @@ final class ThreeControl: ObservableObject {
     @Published private(set) var received = Set<String>()
 #if POSE_TRACE_RECEIVER
     @Published var saveNextDiagnostics = false
-    @Published var diagnosticSourceSettingsConfirmed = false
+    @Published private(set) var readinessGeneration = 0
+    private var sourceReadiness = LabSourceReadinessGate()
+    private var expectedTraceConsents: [LabSlot: LabTraceConsent] = [:]
+
+    private var sourcesReady: Bool {
+        LabSlot.allCases.allSatisfy { slot in
+            guard connected.contains(slot), let epoch = peers[slot]?.authenticatedResourceEpoch else { return false }
+            return sourceReadiness.snapshot(slot: slot.rawValue, epoch: epoch, now: LabClock.now)?.ready == true
+        }
+    }
+    func sourceReadinessDescription(_ slot: LabSlot) -> String {
+        guard connected.contains(slot), let epoch = peers[slot]?.authenticatedResourceEpoch,
+              let value = sourceReadiness.snapshot(slot: slot.rawValue, epoch: epoch, now: LabClock.now)
+        else { return slot.title + "：端末の準備応答を待っています" }
+        if value.ready { return slot.title + "：カメラ・今回のローカル保存・Mac保存は準備済み" }
+        var missing = [String]()
+        if !value.cameraReady { missing.append("カメラ") }
+        if !value.localSave { missing.append("今回のローカル保存") }
+        if !value.macTransfer { missing.append("今回のMac保存") }
+        if value.busy { missing.append("録画・保存の完了") }
+        return slot.title + "：" + missing.joined(separator: "、") + "を端末で確認してください"
+    }
+    private func pollSourceReadiness() {
+        defer { DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.pollSourceReadiness() } }
+        readinessGeneration += 1
+        guard state == nil else { return }
+        for slot in connected {
+            guard let peer = peers[slot], let epoch = peer.authenticatedResourceEpoch else { continue }
+            let nonce = sourceReadiness.query(slot: slot.rawValue, epoch: epoch, now: LabClock.now)
+            peer.send(.init(kind: "source-readiness-query", id: nonce))
+        }
+    }
     @Published var iPadFrontView = true
     @Published private(set) var diagnosticsCopies: [CaptureTraceOwner.State] = []
     @Published private(set) var diagnosticsStatus = ""
@@ -118,7 +149,10 @@ final class ThreeControl: ObservableObject {
         state == nil && cameraReady && awaitingMac == nil && clocks.count == 2 && connected.count == 2
     }
     var canStart: Bool {
-        ThreeCapturePurpose.measurement.mayStart(commonReady: commonCaptureReady,
+#if POSE_TRACE_RECEIVER
+        if saveNextDiagnostics && !sourcesReady { return false }
+#endif
+        return ThreeCapturePurpose.measurement.mayStart(commonReady: commonCaptureReady,
             boardReady: boardSetup != nil && boardSetupCameraID == selectedCameraID,
             diagnosticsBuild: LabBuildScope.diagnostics, macObservationOptIn: false)
     }
@@ -126,7 +160,7 @@ final class ThreeControl: ObservableObject {
     var canStartDiagnostics: Bool {
         ThreeCapturePurpose.observationDiagnostics.mayStart(commonReady: commonCaptureReady,
             boardReady: false, diagnosticsBuild: LabBuildScope.diagnostics,
-            macObservationOptIn: saveNextDiagnostics, sourceSettingsConfirmed: diagnosticSourceSettingsConfirmed)
+            macObservationOptIn: saveNextDiagnostics, sourcesReady: sourcesReady)
     }
 #endif
     var canStop: Bool { state != nil && !stopping }
@@ -154,7 +188,7 @@ final class ThreeControl: ObservableObject {
                     }
                 } else {
 #if POSE_TRACE_RECEIVER
-                    self.diagnosticSourceSettingsConfirmed = false
+                    self.sourceReadiness.invalidate(slot.rawValue)
 #endif
                     self.codes.removeValue(forKey: slot)
                     if self.state != nil { self.stop() }
@@ -199,6 +233,9 @@ final class ThreeControl: ObservableObject {
             if ok { self.completeIfReady() }
             else { self.stop(); self.status = "Mac保存に失敗。モバイルの保存済みデータは残ります。" }
         }
+#if POSE_TRACE_RECEIVER
+        pollSourceReadiness()
+#endif
     }
 
     func refreshDevices() { devices = MacRecorder.availableDevices() }
@@ -318,8 +355,24 @@ final class ThreeControl: ObservableObject {
             }
             return
         }
+#if POSE_TRACE_RECEIVER
+        if m.kind == "source-readiness", state == nil, let value = m.sourceReadiness,
+           let epoch = peers[slot]?.authenticatedResourceEpoch {
+            if sourceReadiness.accept(value, nonce: id, slot: slot.rawValue, epoch: epoch, now: LabClock.now) {
+                readinessGeneration += 1
+            }
+            return
+        }
+#endif
         guard state?.id == id else { return }
-        if m.kind == "armed", offered.contains(slot) { state?.arm(slot, id:id) }
+        if m.kind == "armed", offered.contains(slot) {
+#if POSE_TRACE_RECEIVER
+            if let expected = expectedTraceConsents[slot], !expected.acceptsPrepared(m.tracePreparation, session: id, slot: slot.rawValue) {
+                abort(slot.title + "の今回の観測保存許可を確認できず中止しました"); return
+            }
+#endif
+            state?.arm(slot, id: id)
+        }
         if m.kind == "committed" { state?.confirm(slot, id:id) }
         if m.kind == "rejected" || m.kind == "failed" {
             if !recording { abort("準備できない端末があるため開始しませんでした") }
@@ -341,16 +394,17 @@ final class ThreeControl: ObservableObject {
     func begin(cameraID: String, purpose: ThreeCapturePurpose = .measurement) {
 #if POSE_TRACE_RECEIVER
         let macOptIn = saveNextDiagnostics
-        let sourcesConfirmed = diagnosticSourceSettingsConfirmed
+        let sourcesConfirmed = sourcesReady
 #else
         let macOptIn = false
         let sourcesConfirmed = false
 #endif
         guard cameraID == selectedCameraID,
+              (!macOptIn || sourcesConfirmed),
               purpose.mayStart(commonReady: commonCaptureReady,
                 boardReady: boardSetup != nil && boardSetupCameraID == selectedCameraID,
                 diagnosticsBuild: LabBuildScope.diagnostics, macObservationOptIn: macOptIn,
-                sourceSettingsConfirmed: sourcesConfirmed) else {
+                sourcesReady: sourcesConfirmed) else {
             status = "収録の準備が揃っていません。カメラ、接続、時計差、保存許可を確認してください。";return
         }
         let id = UUID(), due = LabClock.now + 4.3
@@ -376,7 +430,7 @@ final class ThreeControl: ObservableObject {
         sequence = id; stopping = false; recording = false
 #if POSE_TRACE_RECEIVER
         let diagnostics = prepareDiagnostics(id: id)
-        if purpose == .observationDiagnostics { diagnosticSourceSettingsConfirmed = false }
+        expectedTraceConsents = diagnostics
 #else
         let diagnostics: [LabSlot: LabTraceConsent] = [:]
 #endif
@@ -390,11 +444,18 @@ final class ThreeControl: ObservableObject {
             else { abort("準備指示を送れなかったため中止"); return }
             offered.insert(slot)
         }
-        status = "iPhoneとiPadの収録準備を待っています"
+        let movie = folder.appendingPathComponent("mac.mov")
+        recorder.prepareRecording(at: movie, requestedStart: due) { [weak self] ok in
+            guard let self else { return }
+            guard self.state?.id == id else { self.recorder.cancelPreparation(at: movie); return }
+            if ok { self.state?.macPrepared = true }
+            else { self.abort("Macの保存準備ができないため開始しませんでした") }
+        }
+        status = "Macと両端末の収録準備を待っています"
         DispatchQueue.main.asyncAfter(deadline:.now()+max(0,due-LabClock.now-0.8)) {
             guard self.state?.id == id, !self.stopping else { return }
             guard self.state?.commit(now:LabClock.now,connected:self.connected) == true else {
-                self.abort("両端末の準備が揃わなかったため収録しませんでした"); return
+                self.abort("Macまたは端末の準備が揃わなかったため収録しませんでした"); return
             }
             for slot in LabSlot.allCases {
                 guard self.peers[slot]?.send(.init(kind:"start-commit",id:id)) == true else {
@@ -437,6 +498,7 @@ final class ThreeControl: ObservableObject {
     private func abort(_ reason: String) {
         guard let id = state?.id else { return }
         for slot in offered { peers[slot]?.send(.init(kind:"stop",id:id)) }
+        if let directory { recorder.cancelPreparation(at: directory.appendingPathComponent("mac.mov")) }
         state = nil; stopping = false; recording = false; status = reason
     }
 
@@ -730,9 +792,10 @@ struct ThreeLabView: View {
                     .disabled(lab.state != nil)
                 Toggle("iPadが正面、iPhoneが側面", isOn: $lab.iPadFrontView)
                     .disabled(lab.state != nil)
-                Text("両端末でも、次の1回のローカル保存と、このMacへの保存を有効にしてください。端末側の設定は各画面で確認します。")
-                Toggle("両端末の次回ローカル保存とMac保存を確認した", isOn: $lab.diagnosticSourceSettingsConfirmed)
-                    .disabled(lab.state != nil)
+                Text("各端末で今回のローカル保存とMac保存を選んでください。選択状態を端末の応答で確認します。")
+                ForEach(LabSlot.allCases, id: \.rawValue) { slot in
+                    Text(lab.sourceReadinessDescription(slot)).font(.footnote)
+                }
                 Text(lab.iPadFrontView ? "割当：iPad＝正面、iPhone＝側面" : "割当：iPhone＝正面、iPad＝側面")
                 if !lab.diagnosticsStatus.isEmpty { Text(lab.diagnosticsStatus) }
                 Text(lab.status)

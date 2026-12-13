@@ -7,6 +7,7 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+        D03400000000000000000001 /* LocalRecordingStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = D03400000000000000000002 /* LocalRecordingStore.swift */; };
 		A00000000000000000000010 /* PoseTrackApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000008 /* PoseTrackApp.swift */; };
 		A00000000000000000000011 /* Pipeline.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000009 /* Pipeline.swift */; };
 		A00000000000000000000089 /* CaptureObservationTap.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000088 /* CaptureObservationTap.swift */; };
@@ -24,6 +25,7 @@
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
+        D03400000000000000000002 /* LocalRecordingStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalRecordingStore.swift; sourceTree = "<group>"; };
 		A00000000000000000000006 /* PoseTrack.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = PoseTrack.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		A00000000000000000000008 /* PoseTrackApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PoseTrackApp.swift; sourceTree = "<group>"; };
 		A00000000000000000000009 /* Pipeline.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Pipeline.swift; sourceTree = "<group>"; };
@@ -71,6 +73,7 @@
 				A00000000000000000000114 /* CaptureTraceAssembler.swift */,
 				A00000000000000000000113 /* CaptureTraceArchive.swift */,
 				A00000000000000000000112 /* CaptureTraceOwner.swift */,
+                D03400000000000000000002 /* LocalRecordingStore.swift */,
 				A00000000000000000000111 /* CaptureTraceSessionPump.swift */,
 				A00000000000000000000110 /* CaptureDiagnostics.swift */,
 				A0000000000000000000000A /* Take.swift */,
@@ -166,6 +169,7 @@
 				A00000000000000000000124 /* CaptureTraceAssembler.swift in Sources */,
 				A00000000000000000000123 /* CaptureTraceArchive.swift in Sources */,
 				A00000000000000000000122 /* CaptureTraceOwner.swift in Sources */,
+                D03400000000000000000001 /* LocalRecordingStore.swift in Sources */,
 				A00000000000000000000121 /* CaptureTraceSessionPump.swift in Sources */,
 				A00000000000000000000120 /* CaptureDiagnostics.swift in Sources */,
 				A00000000000000000000012 /* Take.swift in Sources */,

@@ -87,7 +87,8 @@ final class PhoneLab: ObservableObject {
     private var autoEnabled = true
     private var retryTicket = UUID()
     private let account = "mobile.mac"
-    private var activeRun: UUID?
+    @Published private var activeRun: UUID?
+    var preparingRecording: Bool { activeRun != nil }
     private var lastTransfer: UUID?
     private var role: String { UIDevice.current.userInterfaceIdiom == .pad ? "ipad" : "iphone" }
     weak var pipeline: Pipeline? {
@@ -253,9 +254,21 @@ final class PhoneLab: ObservableObject {
             let receipt = LabClock.now
             guard let t0 = m.a else { return }
             peer.send(.init(kind: "pong", id: id, a: t0, b: receipt, c: LabClock.now))
+        case "source-readiness-query":
+            peer.send(.init(kind: "source-readiness", id: id, sourceReadiness: .init(version: 1, slot: role,
+                cameraReady: pipeline.ready, localSave: pipeline.diagnosticsArmed,
+                macTransfer: sendNextDiagnostics, busy: pipeline.recording || pipeline.saving || activeRun != nil)))
         case "start", "start-prepare":
             guard let due = m.a, activeRun == nil else { peer.send(.init(kind:"rejected",id:id)); return }
             let epoch = connectionEpoch
+            if let consent = m.tracePreparation {
+                let current = LabSourceReadiness(version: 1, slot: role, cameraReady: pipeline.ready,
+                    localSave: pipeline.diagnosticsArmed, macTransfer: sendNextDiagnostics,
+                    busy: pipeline.recording || pipeline.saving)
+                guard current.permits(consent, session: id, slot: role) else {
+                    peer.send(.init(kind: "rejected", id: id)); return
+                }
+            }
             activeRun = id
             var traceTake: UUID?
             if sendNextDiagnostics, pipeline.diagnosticsArmed, let consent = m.tracePreparation,
@@ -264,13 +277,17 @@ final class PhoneLab: ObservableObject {
                 traceTake = consent.take
                 diagnosticsTransferStatus = "録画終了後にMacへ別コピーを送ります"
             }
+            if m.tracePreparation != nil && traceTake == nil {
+                activeRun = nil; peer.send(.init(kind: "rejected", id: id)); return
+            }
+            let preparedConsent = traceTake == nil ? nil : acceptedTrace
             sendNextDiagnostics = false
             pipeline.labStart(id: id, due: due, requiresCommit: m.kind == "start-prepare", traceTake: traceTake, accepted: { [weak self] ok in
                 guard let self else { return }
                 if !ok { self.activeRun = nil }
                 guard self.connectionEpoch == epoch else { if ok { pipeline.labStop(id:id) }; return }
                 self.status = ok ? "Macから録画を予約しました" : "録画を予約できません。カメラの準備状態を確認してください。"
-                self.peer.send(.init(kind: ok ? "armed" : "rejected", id: id))
+                self.peer.send(.init(kind: ok ? "armed" : "rejected", id: id, tracePreparation: ok ? preparedConsent : nil))
             }, completed: { [weak self] folder in
                 guard let self else { return }
                 self.activeRun = nil
@@ -329,7 +346,7 @@ struct PhoneLabView: View {
                         .font(.footnote).foregroundStyle(.secondary)
                     Button(lab.searching ? "検索を中止" : "切断",role:.destructive) { lab.disconnect() }.disabled(!lab.searching && !lab.connected)
                     Toggle("次の録画の観測ログをこのMacにも保存", isOn: $lab.sendNextDiagnostics)
-                        .disabled(!lab.connected || !pipeline.diagnosticsArmed || pipeline.recording || pipeline.saving)
+                        .disabled(!lab.connected || !pipeline.diagnosticsArmed || pipeline.recording || pipeline.saving || lab.preparingRecording)
                     Text("端末側のローカル保存も有効にしてください。Macで受け入れを許可した次の録画だけが対象です。両方のコピーは別々に削除します。")
                         .font(.footnote)
                     if !lab.diagnosticsTransferStatus.isEmpty { Text(lab.diagnosticsTransferStatus).font(.footnote) }
