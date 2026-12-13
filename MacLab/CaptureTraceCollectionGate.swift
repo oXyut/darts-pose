@@ -214,6 +214,27 @@ struct CaptureTracePrivateStage {
 
     var hasVerifiedReceipt: Bool { gate.hasVerifiedReceipt }
 
+    func persistVerified(to owner: CaptureTraceOwner, slot: String) throws -> CaptureTraceOwner.Lease {
+        guard gate.hasVerifiedReceipt else { throw CaptureTraceCollectionGate.Failure.writeNotConfirmed }
+        let expected = try archive.verify(takeID: gate.scope.take)
+        let lease = try owner.begin(takeID: gate.scope.take)
+        do {
+            for index in 0..<expected.chunkCount {
+                try owner.append(archive.chunk(takeID: lease.takeID, index: index), under: lease)
+            }
+            let association = CaptureTraceOwner.CollectionAssociation(session: gate.scope.session, slot: slot,
+                view: gate.scope.role.rawValue, receiverEpoch: gate.scope.epoch)
+            _ = try owner.end(.finished, under: lease, expectedChunks: expected.chunkCount, collection: association)
+            guard try owner.verifiedCommit(lease) == expected else {
+                throw CaptureTraceCollectionGate.Failure.terminalMismatch
+            }
+            return lease
+        } catch {
+            try owner.discard(lease)
+            throw error
+        }
+    }
+
     func preflight(name: String, bytes: Int, receiver: CaptureTraceCollectionGate.TrustedReceiver,
                    now: Double) throws {
         var probe = gate
@@ -311,6 +332,11 @@ struct CaptureTraceReceiveController {
             try cancel()
             throw error
         }
+    }
+
+    func persistVerified(to owner: CaptureTraceOwner, slot: String) throws -> CaptureTraceOwner.Lease {
+        guard !stopped else { throw Failure.staleCallback }
+        return try stage.persistVerified(to: owner, slot: slot)
     }
 
     mutating func disconnected(_ callback: Gate.TrustedReceiver) throws {
