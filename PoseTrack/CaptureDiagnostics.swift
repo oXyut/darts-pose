@@ -9,6 +9,8 @@ final class CaptureDiagnosticsModel: ObservableObject {
     @Published private(set) var busy = false
     private let maintenance = DispatchQueue(label: "PoseTrack.LocalTraceMaintenance", qos: .utility)
     private weak var requestedPipeline: Pipeline?
+    var onDiscard: ((CaptureTraceOwner.Lease) -> Void)?
+    var onEnded: ((CaptureTraceOwner.State) -> Void)?
 
     func arm(_ pipeline: Pipeline) {
         guard !busy, !pipeline.diagnosticsArmed, !pipeline.recording, !pipeline.saving else { return }
@@ -66,6 +68,7 @@ final class CaptureDiagnosticsModel: ObservableObject {
 
     func discard(_ take: CaptureTraceOwner.State) {
         guard !busy else { return }
+        onDiscard?(take.lease)
         busy = true
         maintenance.async {
             do {
@@ -98,6 +101,7 @@ final class CaptureDiagnosticsModel: ObservableObject {
         case .ended(let result):
             status = Self.label(result)
             warning = result.persistence != .sealed ? status : nil
+            onEnded?(result)
             reload()
         case .failed:
             status = "診断の保存結果を確認できません"
@@ -142,7 +146,7 @@ struct CaptureDiagnosticsSheet: View {
         NavigationStack {
             Form {
                 Section("次の録画") {
-                    Text("有効にした次の1回だけ、関節座標・撮影時刻・欠測の理由をこの端末内に保存します。録画や音声の取得範囲は変えません。Macへの転送・共有・バックアップには含めません。")
+                    Text("有効にした次の1回だけ、関節座標・撮影時刻・欠測の理由をこの端末内に保存します。録画や音声の取得範囲は変えません。この設定だけではMacへの転送は行いません。バックアップの対象外です。")
                     if pipeline.diagnosticsArmed {
                         Button("次の録画では保存しない") { model.disarm(pipeline) }
                     } else {
