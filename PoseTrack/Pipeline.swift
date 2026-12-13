@@ -122,6 +122,18 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
     private let output = AVCaptureVideoDataOutput()
     private var model: PoseLandmarker?
     private var take: Take?
+    private var captureObservationTap: CaptureObservationTap?
+
+    // Opt-in only. No production caller opens a sink. The sink must return
+    // promptly and must not perform disk writes on the capture queue.
+    func setCaptureObservationSink(_ sink: ((CaptureObservationTap.Event) -> Void)?,
+                                   completed: @escaping (Bool) -> Void) {
+        capture.async {
+            let allowed = self.take == nil && self.labID == nil && !self.writing
+            if allowed { self.captureObservationTap = sink.map { CaptureObservationTap(sink: $0) } }
+            DispatchQueue.main.async { completed(allowed) }
+        }
+    }
     private var camera: AVCaptureDevice?
     private var active = false
     private var writing = false
@@ -145,7 +157,7 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
     }
 
     @objc private func cameraInterrupted(_ notification: Notification) {
-        report(TrackError.interrupted); suspend()
+        report(TrackError.interrupted); suspend(observationReason: .interrupted)
     }
 
     func refresh() {
@@ -387,9 +399,12 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
         }
     }
 
-    func suspend() {
+    func suspend() { suspend(observationReason: .suspended) }
+
+    private func suspend(observationReason: CaptureObservationTap.EndReason) {
         capture.async {
-            if self.take != nil { self.finishCurrent() } else if !self.writing { self.finishLab(nil) }
+            if self.take != nil { self.finishCurrent(observationReason: observationReason) }
+            else if !self.writing { self.finishLab(nil) }
             self.active = false
             self.generation += 1
             if self.session.isRunning { self.session.stopRunning() }
@@ -451,9 +466,10 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
                 }
                 self.labPrepared = nil
                 self.take = prepared
+                self.captureObservationTap?.begin(take: UUID(), session: id, orientation: self.activeLayout.rawValue)
                 DispatchQueue.main.async { self.recording = true }
                 self.capture.asyncAfter(deadline: .now() + 30) {
-                    if self.labID == id { self.finishCurrent() }
+                    if self.labID == id { self.finishCurrent(observationReason: .durationLimit) }
                 }
             }
             DispatchQueue.main.async { accepted(true) }
@@ -481,6 +497,7 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
             do {
                 self.take = try Take(root: self.root, targetFPS: self.limit, captureFPS: self.requestedCaptureFPS, cameraPosition: self.position == .front ? "front" : "back",
                                      coordinateSpace:self.activeLayout.coordinateSpace,orientation:self.activeLayout.rawValue)
+                self.captureObservationTap?.begin(take: UUID(), orientation: self.activeLayout.rawValue)
                 DispatchQueue.main.async { self.recording = true }
             } catch { self.report(error) }
         }
@@ -488,8 +505,9 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
 
     func endRecording() { capture.async { self.finishCurrent() } }
 
-    private func finishCurrent() {
+    private func finishCurrent(observationReason: CaptureObservationTap.EndReason = .requested) {
         guard let take else { return }
+        captureObservationTap?.end(observationReason)
         self.take = nil
         writing = true
         DispatchQueue.main.async { self.recording = false; self.saving = true }
@@ -509,24 +527,49 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
         }
     }
 
+    private func observationStamp(_ buffer: CMSampleBuffer) -> CaptureObservationTap.Stamp {
+        let pts = CMSampleBufferGetPresentationTimeStamp(buffer)
+        let native: CaptureObservationTap.NativeTime? =
+            pts.isNumeric && pts.timescale > 0 ? .init(value: pts.value, scale: pts.timescale, epoch: pts.epoch) : nil
+        return .init(native: native, sourceHostSeconds: LabClock.captureHostTime(pts,clock:session.synchronizationClock))
+    }
+
     func captureOutput(_ output: AVCaptureOutput, didDrop sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
         guard active, connection === self.output.connection(with: .video) else { return }
         lost += 1
         let reason = CMGetAttachment(sampleBuffer,key:kCMSampleBufferAttachmentKey_DroppedFrameReason,attachmentModeOut:nil) as? String ?? "unknown"
         take?.noteDrop(reason)
+        if take != nil, let tap = captureObservationTap {
+            let stamp = observationStamp(sampleBuffer)
+            if reason == kCMSampleBufferDroppedFrameReason_FrameWasLate as String
+                || reason == kCMSampleBufferDroppedFrameReason_OutOfBuffers as String {
+                tap.resolve(tap.reserve(stamp), as: .physicalDrop)
+            } else {
+                tap.markUncertain(stamp, .unknownCaptureDiscontinuity)
+            }
+        }
     }
 
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
         guard active, connection === self.output.connection(with: .video) else { return }
         let callbackHost = LabClock.now
         take?.noteRawCallback(host:callbackHost)
-        guard let model, let pixel = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        let tap = take == nil ? nil : captureObservationTap
+        let observation = tap?.reserve(observationStamp(sampleBuffer))
+        guard let model, let pixel = CMSampleBufferGetImageBuffer(sampleBuffer) else {
+            tap?.resolve(observation, as: .indeterminate(.malformedCapture))
+            return
+        }
         let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
-        guard pts.isNumeric else { return }
+        guard pts.isNumeric else {
+            tap?.resolve(observation, as: .indeterminate(.malformedCapture))
+            return
+        }
         count += 1
         let width = CVPixelBufferGetWidth(pixel), height = CVPixelBufferGetHeight(pixel)
         // Reject queued buffers with dimensions inconsistent with this capture orientation.
         if !activeLayout.matches(width:width,height:height) {
+            tap?.resolve(observation, as: .indeterminate(.orientationRejected))
             take?.noteOrientationRejection()
             if !reassertedLayout {
                 reassertedLayout = true
@@ -554,15 +597,22 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
             count = 0; callbacks = 0; lost = 0; statsStart = now
         }
         if epoch == nil { epoch = pts }
-        guard let epoch else { return }
+        guard let epoch else {
+            tap?.resolve(observation, as: .indeterminate(.malformedCapture))
+            return
+        }
         let ms = Int((CMTimeSubtract(pts, epoch).seconds * 1000).rounded())
         let step = 1000 / Double(limit)
         let due = nextPoseMS ?? Double(ms)
-        guard ms > lastPoseMS, Double(ms) + 1 >= due else { return }
+        guard ms > lastPoseMS, Double(ms) + 1 >= due else {
+            tap?.resolve(observation, as: .intentionalSkip)
+            return
+        }
         let missed = max(0, floor((Double(ms) - due + 1) / step))
         nextPoseMS = due + (missed + 1) * step
         lastPoseMS = ms
         guard !inFlight else {
+            tap?.resolve(observation, as: .busySkip)
             take?.info.pose_busy_skips += 1
             return
         }
@@ -571,10 +621,11 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
         capturedTake?.info.pose_attempts += 1
         inference.async {
             let start = ProcessInfo.processInfo.systemUptime
-            let outcome: Result<[Joint], Error> = Result {
+            let outcome: Result<([Joint], CaptureObservationTap.BodyClassification?), Error> = Result {
                 let image = try MPImage(sampleBuffer: sampleBuffer)
                 let detected = try model.detect(videoFrame: image, timestampInMilliseconds: ms)
-                let joints: [Joint] = (detected.landmarks.first ?? []).enumerated().compactMap { i, j in
+                let raw = detected.landmarks.first ?? []
+                let joints: [Joint] = raw.enumerated().compactMap { i, j in
                     guard j.x.isFinite, j.y.isFinite, j.z.isFinite else { return nil }
                     let v = j.visibility?.floatValue
                     let p = j.presence?.floatValue
@@ -582,7 +633,9 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
                                  visibility: v.flatMap { $0.isFinite ? $0 : nil },
                                  presence: p.flatMap { $0.isFinite ? $0 : nil })
                 }
-                return joints.count == 33 ? joints : []
+                let classification = observation == nil ? nil :
+                    CaptureObservationTap.classify(rawCount: raw.count, validCount: joints.count)
+                return (joints.count == 33 ? joints : [], classification)
             }
             let latency = (ProcessInfo.processInfo.systemUptime - start) * 1000
             // Render the exact buffer sent to BlazePose. No separate camera preview can mirror it.
@@ -595,7 +648,16 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
                 guard self.active, self.generation == currentGeneration else { return }
                 self.latestLatency = latency
                 switch outcome {
-                case .success(let points):
+                case .success(let (points, classification)):
+                    switch classification {
+                    case .pose:
+                        tap?.resolve(observation, as: .pose(points.map {
+                            .init(index: $0.i, x: $0.x, y: $0.y, z: $0.z, visibility: $0.visibility, presence: $0.presence)
+                        }))
+                    case .noBody: tap?.resolve(observation, as: .noBody)
+                    case .invalidLandmarks: tap?.resolve(observation, as: .invalidLandmarks)
+                    case nil: break
+                    }
                     self.callbacks += 1
                     if let capturedTake, self.take === capturedTake, let ticket {
                         capturedTake.appendPose(points,latency:latency,ticket:ticket)
@@ -604,6 +666,7 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
                         self.preview = previewImage.map { AlignedPreview(image: $0, joints: points,captureHostS:host) }
                     }
                 case .failure(let error):
+                    tap?.resolve(observation, as: .estimatorError)
                     if let capturedTake, self.take === capturedTake { capturedTake.info.pose_errors += 1 }
                     DispatchQueue.main.async {
                         self.preview = previewImage.map { AlignedPreview(image: $0, joints: [],captureHostS:host) }
