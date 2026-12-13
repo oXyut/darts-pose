@@ -52,16 +52,20 @@ final class MacRecorder: NSObject {
             }
         }
     }
-    func prepareRecording(at url: URL, requestedStart: Double, completion: @escaping (Bool) -> Void) {
+    func prepareRecording(at url: URL, requestedStart: Double, diagnosticDuration: Double? = nil, completion: @escaping (Bool) -> Void) {
         let requested = LabClock.now
         queue.async {
             let ok: Bool
             do {
                 guard self.camera.isRunning, self.recording == nil, let format = self.format,
                       let last = self.lastSampleHost, LabClock.now - last < 1 else { throw MacRecording.Failure.invalidPreparation }
+                let diagnosticMovie = diagnosticDuration
+                    .flatMap { DiagnosticCaptureWindow(start: requestedStart, duration: $0) }
+                    .flatMap { DiagnosticMovieLimit(window: $0, captureClock: self.camera.synchronizationClock) }
+                guard diagnosticDuration == nil || diagnosticMovie != nil else { throw MacRecording.Failure.invalidPreparation }
                 self.recording = try MacRecording(url: url, format: format, requestedStart: requestedStart,
                     prepareRequested: requested, cameraRunning: self.cameraRunningReturn,
-                    cameraReadyFrame: self.cameraReadyFrame, now: { LabClock.now })
+                    cameraReadyFrame: self.cameraReadyFrame, diagnosticMovie: diagnosticMovie, now: { LabClock.now })
                 ok = true
             } catch { ok = false }
             DispatchQueue.main.async { completion(ok) }
@@ -86,8 +90,11 @@ final class MacRecorder: NSObject {
         }
     }
     private func sample(_ sample: CMSampleBuffer) {
-        guard let host = LabClock.captureHostTime(sample.presentationTimeStamp, clock: camera.synchronizationClock),
-              let format = sample.formatDescription else { return }
+        guard let host = LabClock.captureHostTime(sample.presentationTimeStamp, clock: camera.synchronizationClock) else {
+            recording?.append(sample, host: nil, callback: LabClock.now)
+            return
+        }
+        guard let format = sample.formatDescription else { return }
         self.format = format; lastSampleHost = host
         if !readySent { readySent = true; cameraReadyFrame = host; ready(true) }
         recording?.append(sample, host: host, callback: LabClock.now)

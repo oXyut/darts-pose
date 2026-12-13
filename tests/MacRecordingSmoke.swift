@@ -1,13 +1,13 @@
 import AVFoundation
 import Foundation
 @main enum MacRecordingSmoke {
- static func sample(_ seconds:Double) throws -> CMSampleBuffer {
+ static func sample(_ seconds:Double, duration:Double = 1.0/30) throws -> CMSampleBuffer {
   var pixel:CVPixelBuffer?;precondition(CVPixelBufferCreate(nil,320,240,kCVPixelFormatType_32BGRA,nil,&pixel)==kCVReturnSuccess)
   CVPixelBufferLockBaseAddress(pixel!,[])
   memset(CVPixelBufferGetBaseAddress(pixel!),0,CVPixelBufferGetDataSize(pixel!))
   CVPixelBufferUnlockBaseAddress(pixel!,[])
   var format:CMVideoFormatDescription?;precondition(CMVideoFormatDescriptionCreateForImageBuffer(allocator:nil,imageBuffer:pixel!,formatDescriptionOut:&format)==noErr)
-  var info=CMSampleTimingInfo(duration:CMTime(value:1,timescale:30),presentationTimeStamp:CMTime(seconds:seconds,preferredTimescale:60000),decodeTimeStamp:.invalid)
+  var info=CMSampleTimingInfo(duration:CMTime(seconds:duration,preferredTimescale:60000),presentationTimeStamp:CMTime(seconds:seconds,preferredTimescale:60000),decodeTimeStamp:.invalid)
   var sample:CMSampleBuffer?;precondition(CMSampleBufferCreateReadyWithImageBuffer(allocator:nil,imageBuffer:pixel!,formatDescription:format!,sampleTiming:&info,sampleBufferOut:&sample)==noErr)
   return sample!
  }
@@ -61,6 +61,94 @@ import Foundation
   precondition(!unknown.startWithin(0.05) && !unknown.durationWithin(3...5))
   let cancel=try MacRecording(url:root.appendingPathComponent("cancel.mov"),format:frame.formatDescription!,requestedStart:20,prepareRequested:19,now:{19.1})
   cancel.cancelPreparation();precondition(!fm.fileExists(atPath:cancel.url.path))
+  try await diagnosticDeadline(root)
   print("PASS: synthetic native-PTS writer; prepare-before-commit; actual first frame retained; stop; cancellation; start and duration assessed separately")
  }
+
+ static func diagnosticDeadline(_ root: URL) async throws {
+  let zero = 10.0
+  let format = try sample(100).formatDescription!
+  let window = DiagnosticCaptureWindow(start: zero, duration: 4)!
+  let mapped = DiagnosticMovieLimit(window: window, captureClock: CMClockGetHostTimeClock())
+  precondition(mapped?.nativeDeadline.seconds == 14)
+  precondition(DiagnosticMovieLimit(window: window, captureClock: nil) == nil)
+  precondition(DiagnosticMovieLimit(window: window, nativeDeadline: .invalid) == nil)
+  let limit = DiagnosticMovieLimit(window: window, nativeDeadline: CMTime(value: 104, timescale: 1))!
+  let tolerance = 1.0 / Double(DiagnosticMovieLimit.timescale)
+  let firstSample = CMTime(value: 100, timescale: 1)
+  let lastSample = CMTime(value: 102, timescale: 1)
+  let tick = CMTime(value: 1, timescale: DiagnosticMovieLimit.timescale)
+  precondition(limit.end(first: firstSample, last: lastSample, lastDuration: .invalid) == lastSample + tick)
+  precondition(limit.end(first: firstSample, last: limit.nativeDeadline, lastDuration: tick) == nil)
+  let scenarios: [(name: String, diagnostic: Bool, first: Double, last: Double, duration: Double)] = [
+   ("bounded", true, 0, 3.99, 4),
+   ("late-start", true, 0.75, 3.99, 3.25),
+   ("sparse-tail", true, 0.75, 2.71, 2.16),
+   ("normal", false, 0, 3.99, 0)
+  ]
+  for (name, diagnostic, first, last, duration) in scenarios {
+   let url = root.appendingPathComponent(name).appendingPathExtension("mov")
+   let writer = try MacRecording(url: url, format: format, requestedStart: zero, prepareRequested: 9,
+                                 diagnosticMovie: diagnostic ? limit : nil, now: { 9.1 })
+   writer.commit(now: 9.9)
+   // Host timestamps come from the capture clock. Every callback arrives late.
+   for (offset, inside) in [(-0.01, false), (first, true), (1.27, true), (last, true), (4, false), (5, false), (6.9, false)] {
+    let sample = try sample(100 + offset, duration: 0.2)
+    let expected = diagnostic ? inside : offset >= 0
+    if expected {
+     var attempts = 0
+     while !writer.append(sample, host: zero + offset, callback: 16.95) {
+      attempts += 1
+      precondition(attempts < 200)
+      try await Task.sleep(nanoseconds: 5_000_000)
+     }
+    } else {
+     precondition(!writer.append(sample, host: zero + offset, callback: 16.95))
+    }
+   }
+   let unmapped = try sample(107)
+   precondition(!writer.append(unmapped, host: nil, callback: 16.95))
+   let done = DispatchSemaphore(value: 0)
+   writer.stop(now: 17) { done.signal() }
+   precondition(done.wait(timeout: .now() + 10) == .success)
+   precondition(writer.writer.status == .completed)
+   let asset = AVURLAsset(url: url)
+   let tracks = try await asset.loadTracks(withMediaType: .video)
+   let reader = try AVAssetReader(asset: asset)
+   let output = AVAssetReaderTrackOutput(track: tracks[0], outputSettings: nil)
+   reader.add(output)
+   precondition(reader.startReading())
+   var pts = [Double]()
+   while let sample = output.copyNextSampleBuffer() {
+    let count = CMSampleBufferGetNumSamples(sample)
+    for index in 0..<count {
+     var timing = CMSampleTimingInfo()
+     precondition(CMSampleBufferGetSampleTimingInfo(sample, at: index, timingInfoOut: &timing) == noErr)
+     pts.append(timing.presentationTimeStamp.seconds)
+    }
+   }
+   precondition(reader.status == .completed)
+   precondition(pts.count == (diagnostic ? 3 : 6))
+   let firstPTS = pts.min()!
+   let lastPTS = pts.max()!
+   precondition(abs(firstPTS) <= tolerance)
+   precondition(abs(lastPTS - (diagnostic ? last - first : 6.9)) <= tolerance)
+   let videoRange = try await tracks[0].load(.timeRange)
+   let presentation = try await asset.load(.duration).seconds
+   if diagnostic {
+    let timing = writer.evidence.diagnostic_capture!
+    precondition(timing.rejected_before_start == 1 && timing.rejected_at_or_after_end == 3 && timing.rejected_unmapped == 1)
+    precondition(writer.evidence.first_saved_frame_host_s == zero + first && writer.evidence.last_saved_frame_host_s == zero + last)
+    precondition(writer.evidence.first_saved_frame_native_s == 100 + first && writer.evidence.stop_executed_host_s == 17)
+    precondition(abs(timing.movie_session_end_native_s! - (100 + first + duration)) <= tolerance)
+    precondition(abs(videoRange.start.seconds) <= tolerance && abs(videoRange.end.seconds - duration) <= tolerance)
+    precondition(abs(presentation - duration) <= tolerance && presentation <= 4 - first + tolerance,
+                 "MOV \(name): expected \(duration) s, got \(presentation) s")
+    print("PASS: Mac \(name) at +7 s: MOV PTS \(firstPTS)...\(lastPTS), duration \(presentation) s; saved host offsets \(first)...\(last) s")
+   } else {
+    precondition(writer.evidence.diagnostic_capture == nil && presentation > 4)
+   }
+  }
+ }
+
 }

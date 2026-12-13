@@ -45,6 +45,21 @@ import Foundation
             preconditionFailure("Mac overcommitted byte allowance")
         } catch CaptureTraceOwner.Failure.retentionLimit {}
 
+        // Readiness does not create an observation lease. The exact start
+        // command accepted from the registered Mac supplies the reservation.
+        var phoneGate = LabDiagnosticSourceGate()
+        var tabletGate = LabDiagnosticSourceGate()
+        let eligible = LabDiagnosticSourceGate.Conditions(diagnosticsBuild: true, foreground: true, cameraReady: true, idle: true)
+        let phoneChallenge = phoneGate.challenge(epoch: phoneEpoch, conditions: eligible, now: 7)!
+        let tabletChallenge = tabletGate.challenge(epoch: tabletEpoch, conditions: eligible, now: 7)!
+        let inactivePhone = try phoneOwner.retained()
+        precondition(inactivePhone.isEmpty)
+        let phoneRequest = LabMessage(kind: "diagnostic-prepare", id: session, a: 10,
+                                      tracePreparation: firstConsent, diagnosticChallenge: phoneChallenge)
+        let tabletRequest = LabMessage(kind: "diagnostic-prepare", id: session, a: 10,
+                                       tracePreparation: tabletConsent, diagnosticChallenge: tabletChallenge)
+        precondition(phoneGate.claim(phoneRequest, epoch: phoneEpoch, slot: "iphone", conditions: eligible, now: 8) == firstConsent)
+        precondition(tabletGate.claim(tabletRequest, epoch: tabletEpoch, slot: "ipad", conditions: eligible, now: 8) == tabletConsent)
         var run = ThreeRun(id: session, due: 10)
         run.macPrepared = true
         var phonePreparation = LabWriterPreparation(due: 10, requiresCommit: true, observationRequired: true)

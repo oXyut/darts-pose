@@ -117,6 +117,9 @@ final class PhoneLab: ObservableObject {
     @Published private var activeRun: UUID?
     private var runAttempt: UUID?
     private var pendingArm: UUID?
+    private var probeGate = LabDiagnosticSourceGate()
+    private var activeProbe = false
+    weak var diagnostics: CaptureDiagnosticsModel?
     private var stoppingAttempt: UUID?
     var preparingRecording: Bool { activeRun != nil }
     private var lastTransfer: UUID?
@@ -227,6 +230,14 @@ final class PhoneLab: ObservableObject {
     }
     func setForeground(_ active:Bool) {
         foreground=active
+        if !active {
+            probeGate.invalidateChallenges()
+            if activeProbe, let id = activeRun {
+                pendingArm = nil
+                stoppingAttempt = runAttempt
+                pipeline?.labStop(id: id)
+            }
+        }
         retryTicket=UUID()
         if active {
             autoEnabled=true
@@ -275,9 +286,19 @@ final class PhoneLab: ObservableObject {
             self.scheduleRetry()
         }
     }
+    private func probeConditions(_ pipeline: Pipeline) -> LabDiagnosticSourceGate.Conditions {
+        .init(diagnosticsBuild: LabBuildScope.diagnostics, foreground: foreground,
+              cameraReady: pipeline.ready, idle: activeRun == nil && !pipeline.recording
+                && !pipeline.saving && transfer.job == nil && acceptedTrace == nil && diagnostics != nil)
+    }
+
     private func handleDisconnection() {
         acceptedTrace = nil; clearTraceTransfer(); sendNextDiagnostics = false; pendingArm = nil
-        if let id = activeRun { pipeline?.labCancelPreparation(id: id) }
+        probeGate.invalidateChallenges()
+        if let id = activeRun {
+            if activeProbe { pipeline?.labStop(id: id) }
+            else { pipeline?.labCancelPreparation(id: id) }
+        }
         setPreview(false)
     }
     func disconnect() {
@@ -294,43 +315,66 @@ final class PhoneLab: ObservableObject {
             guard let t0 = m.a else { return }
             peer.send(.init(kind: "pong", id: id, a: t0, b: receipt, c: LabClock.now))
         case "source-readiness-query":
+            let challenge = probeGate.challenge(epoch: peer.registeredAuthenticatedEpoch,
+                                                conditions: probeConditions(pipeline), now: LabClock.now)
             peer.send(.init(kind: "source-readiness", id: id, sourceReadiness: .init(version: 1, slot: role,
                 cameraReady: pipeline.ready, localSave: pipeline.diagnosticsArmed,
-                macTransfer: sendNextDiagnostics, busy: pipeline.recording || pipeline.saving || activeRun != nil)))
-        case "start", "start-prepare":
-            guard let due = m.a, activeRun == nil,
-                  m.recordingMode != .countUp || (m.kind == "start-prepare" && m.tracePreparation == nil && !LabBuildScope.diagnostics)
-            else { peer.send(.init(kind:"rejected",id:id)); return }
+                macTransfer: sendNextDiagnostics, busy: pipeline.recording || pipeline.saving || activeRun != nil
+                    || transfer.job != nil || (LabBuildScope.diagnostics && acceptedTrace != nil),
+                diagnosticChallenge: challenge)))
+        case "start", "start-prepare", "diagnostic-prepare":
+            guard let due = m.a, activeRun == nil else { peer.send(.init(kind: "rejected", id: id)); return }
+            let isProbe = m.kind == "diagnostic-prepare"
+            if m.recordingMode == .countUp,
+               m.kind != "start-prepare" || m.tracePreparation != nil || m.diagnosticChallenge != nil || LabBuildScope.diagnostics {
+                peer.send(.init(kind: "rejected", id: id)); return
+            }
             let epoch = connectionEpoch
-            if let consent = m.tracePreparation {
+            var reservation: CaptureTraceOwner.ReservationScope?
+            var makeProbePump: (() throws -> CaptureTraceSessionPump)?
+            if isProbe {
+                guard let registeredEpoch = peer.registeredAuthenticatedEpoch, let diagnostics,
+                      let consent = probeGate.claim(m, epoch: registeredEpoch, slot: role,
+                                                   conditions: probeConditions(pipeline), now: LabClock.now),
+                      peer.prepareTraceSend(consent: consent) else {
+                    peer.send(.init(kind: "rejected", id: id)); return
+                }
+                acceptedTrace = consent
+                reservation = .init(session: id, take: consent.take, epoch: registeredEpoch)
+                makeProbePump = { [weak self, weak diagnostics] in
+                    guard let diagnostics else { throw CaptureTraceOwner.Failure.inactive }
+                    return try diagnostics.makeProbePump { [weak self] in
+                        guard let self, self.connectionEpoch == epoch, self.acceptedTrace == consent else { return }
+                        self.acceptedTrace = nil
+                        self.clearTraceTransfer()
+                    }
+                }
+            } else if let consent = m.tracePreparation {
                 let current = LabSourceReadiness(version: 1, slot: role, cameraReady: pipeline.ready,
                     localSave: pipeline.diagnosticsArmed, macTransfer: sendNextDiagnostics,
                     busy: pipeline.recording || pipeline.saving)
-                guard transfer.job == nil, current.permits(consent, session: id, slot: role) else {
+                guard !LabBuildScope.diagnostics, m.diagnosticChallenge == nil, transfer.job == nil,
+                      current.permits(consent, session: id, slot: role), let authenticatedEpoch = peer.authenticatedResourceEpoch,
+                      peer.prepareTraceSend(consent: consent) else {
                     peer.send(.init(kind: "rejected", id: id)); return
                 }
-            }
-            activeRun = id
-            var reservation: CaptureTraceOwner.ReservationScope?
-            if sendNextDiagnostics, pipeline.diagnosticsArmed, let consent = m.tracePreparation,
-               consent.session == id, consent.slot == role, let authenticatedEpoch = peer.authenticatedResourceEpoch,
-               peer.prepareTraceSend(consent: consent) {
                 acceptedTrace = consent
                 reservation = .init(session: id, take: consent.take, epoch: authenticatedEpoch)
-                diagnosticsTransferStatus = "録画終了後にMacへ別コピーを送ります"
+            } else if m.diagnosticChallenge != nil {
+                peer.send(.init(kind: "rejected", id: id)); return
             }
-            if m.tracePreparation != nil && reservation == nil {
-                activeRun = nil; peer.send(.init(kind: "rejected", id: id)); return
-            }
+            if reservation != nil { diagnosticsTransferStatus = "録画終了後にMacへ別コピーを送ります" }
+            activeRun = id
+            activeProbe = isProbe
             let preparedConsent = reservation == nil ? nil : acceptedTrace
             let attempt = UUID()
             runAttempt = attempt
             pendingArm = attempt
             stoppingAttempt = nil
-            sendNextDiagnostics = false
+            if !isProbe { sendNextDiagnostics = false }
             let prepareRecording = {
-                pipeline.labStart(id: id, due: due, requiresCommit: m.kind == "start-prepare", reservation: reservation,
-                              mode: m.recordingMode, accepted: { [weak self] ok in
+                pipeline.labStart(id: id, due: due, requiresCommit: m.kind != "start", reservation: reservation,
+                                  makeProbePump: makeProbePump, mode: m.recordingMode, accepted: { [weak self] ok in
                     guard let self, self.runAttempt == attempt, self.activeRun == id else { return }
                     let armed = ok && self.pendingArm == attempt && self.connectionEpoch == epoch && self.connected
                         && LabClock.now < due - 0.25
@@ -338,6 +382,7 @@ final class PhoneLab: ObservableObject {
                     if !armed {
                         if ok { pipeline.labStop(id: id) }
                         self.activeRun = nil
+                        self.activeProbe = false
                         self.runAttempt = nil
                         if let preparedConsent, self.acceptedTrace == preparedConsent {
                             self.acceptedTrace = nil
@@ -352,6 +397,7 @@ final class PhoneLab: ObservableObject {
                 }, completed: { [weak self] folder in
                     guard let self, self.runAttempt == attempt, self.activeRun == id else { return }
                     self.activeRun = nil
+                    self.activeProbe = false
                     self.runAttempt = nil
                     if folder == nil, let preparedConsent, self.acceptedTrace == preparedConsent {
                         self.acceptedTrace = nil
@@ -454,10 +500,15 @@ struct PhoneLabView: View {
                     Text("低フレームレートの構図確認用です。録画・保存中は一時停止します。")
                         .font(.footnote).foregroundStyle(.secondary)
                     Button(lab.searching ? "検索を中止" : "切断",role:.destructive) { lab.disconnect() }.disabled(!lab.searching && !lab.connected)
-                    Toggle("次の録画の観測ログをこのMacにも保存", isOn: $lab.sendNextDiagnostics)
-                        .disabled(!lab.connected || !pipeline.diagnosticsArmed || pipeline.recording || pipeline.saving || lab.preparingRecording)
-                    Text("端末側のローカル保存も有効にしてください。Macで受け入れを許可した次の録画だけが対象です。両方のコピーは別々に削除します。")
-                        .font(.footnote)
+                    if LabBuildScope.diagnostics {
+                        Text("この端末を準備したら、登録済みのMacで「4秒テストを開始」を選べます。選んだ1回だけ、録画と観測ログを端末とMacに保存します。")
+                            .font(.footnote)
+                    } else {
+                        Toggle("次の録画の観測ログをこのMacにも保存", isOn: $lab.sendNextDiagnostics)
+                            .disabled(!lab.connected || !pipeline.diagnosticsArmed || pipeline.recording || pipeline.saving || lab.preparingRecording)
+                        Text("端末側のローカル保存も有効にしてください。Macで受け入れを許可した次の録画だけが対象です。")
+                            .font(.footnote)
+                    }
                     if !lab.diagnosticsTransferStatus.isEmpty { Text(lab.diagnosticsTransferStatus).font(.footnote) }
                     Text(lab.status)
                 }

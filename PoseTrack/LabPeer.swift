@@ -99,6 +99,7 @@ struct LabMessage: Codable {
     var analysisView: String? = nil
     var analysisStream: UUID? = nil
     var analysisConnection: UUID? = nil
+    var diagnosticChallenge: UUID? = nil
 }
 
 /// Read-only snapshot of choices made on the source. It never grants consent.
@@ -109,10 +110,66 @@ struct LabSourceReadiness: Codable, Equatable {
     let localSave: Bool
     let macTransfer: Bool
     let busy: Bool
+    var diagnosticChallenge: UUID? = nil
     var ready: Bool { version == 1 && ["iphone", "ipad"].contains(slot) && cameraReady && localSave && macTransfer && !busy }
     func permits(_ consent: LabTraceConsent, session: UUID, slot: String) -> Bool {
         ready && self.slot == slot && consent.isValid && consent.session == session && consent.slot == slot
     }
+}
+
+/// Readiness can only offer a short-lived nonce. Only a matching, explicit
+/// diagnostic prepare message can consume it and authorize one recording.
+struct LabDiagnosticSourceGate {
+    static let requestLifetime: Double = 3
+    static let recordingSeconds: Double = 4
+    private static let maxOffers = 8
+    private static let replayWindow: Double = 180
+    private static let maxRecentSessions = 1024
+
+    struct Conditions {
+        let diagnosticsBuild: Bool
+        let foreground: Bool
+        let cameraReady: Bool
+        let idle: Bool
+        var eligible: Bool { diagnosticsBuild && foreground && cameraReady && idle }
+    }
+
+    private var epoch: UUID?
+    private var challenges: [UUID: Double] = [:]
+    private var consumed: [UUID: Double] = [:]
+
+    mutating func challenge(epoch: UUID?, conditions: Conditions, now: Double) -> UUID? {
+        guard let epoch, conditions.eligible, now.isFinite else {
+            challenges.removeAll(); return nil
+        }
+        if self.epoch != epoch {
+            self.epoch = epoch
+            challenges.removeAll()
+        }
+        consumed = consumed.filter { now - $0.value < Self.replayWindow }
+        challenges = challenges.filter { now >= $0.value && now - $0.value < Self.requestLifetime }
+        guard challenges.count < Self.maxOffers, consumed.count < Self.maxRecentSessions else { return nil }
+        let nonce = UUID()
+        challenges[nonce] = now
+        return nonce
+    }
+
+    mutating func claim(_ message: LabMessage, epoch: UUID?, slot: String,
+                        conditions: Conditions, now: Double) -> LabTraceConsent? {
+        guard conditions.eligible, let epoch, epoch == self.epoch,
+              message.kind == "diagnostic-prepare", let session = message.id,
+              consumed[session] == nil, consumed.count < Self.maxRecentSessions,
+              let due = message.a, now.isFinite, due - now > 0.25, due - now <= 5,
+              let nonce = message.diagnosticChallenge, let issued = challenges[nonce],
+              now >= issued, now - issued < Self.requestLifetime,
+              let consent = message.tracePreparation, consent.isValid, consent.session == session,
+              consent.slot == slot else { return nil }
+        challenges.removeAll()
+        consumed[session] = now
+        return consent
+    }
+
+    mutating func invalidateChallenges() { challenges.removeAll() }
 }
 
 /// Mac-local freshness and authenticated connection binding. The nonce is
@@ -388,6 +445,10 @@ final class LabPeer: NSObject, MCSessionDelegate, MCNearbyServiceAdvertiserDeleg
     static let previewLimit = 48 * 1024
     // Called synchronously on the main thread while the temporary resource is still valid.
     private(set) var authenticatedResourceEpoch: UUID?
+    var registeredAuthenticatedEpoch: UUID? {
+        guard secureHandshake, account != nil, peer != nil else { return nil }
+        return authenticatedResourceEpoch
+    }
     var onFile: ((String, URL) -> Void)?
     private var isHost = false
     private var tracePreparation: (LabTraceConsent, Double)?

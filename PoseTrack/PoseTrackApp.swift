@@ -133,6 +133,7 @@ struct Studio: View {
             diagnostics.onDiscard = { [weak lab] lease in lab?.cancelDiagnosticsTransfer(lease) }
             diagnostics.onEnded = { [weak lab] result in lab?.sendSealedDiagnostics(result) }
             lab.pipeline = tracker
+            lab.diagnostics = diagnostics
             lab.setForeground(phase == .active)
         }
         .onChange(of: phase) { _, next in

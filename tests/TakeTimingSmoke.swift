@@ -21,8 +21,110 @@ import Foundation
     static func main() throws {
         try writerPreparation()
         try sourceGap()
+        try diagnosticDeadline()
         try writerBackpressure()
         try landscapeRecording()
+    }
+
+    static func diagnosticDeadline() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let queue = DispatchQueue(label: "test.diagnostic-deadline")
+        let window = DiagnosticCaptureWindow(start: 100, duration: 4)!
+        let limit = DiagnosticMovieLimit(window: window, nativeDeadline: CMTime(value: 5, timescale: 1))!
+        let take = try Take(root: root, targetFPS: 30, captureFPS: 30, cameraPosition: "back",
+                            plannedStart: 100, diagnosticMovie: limit, writerQueue: queue)
+        var events = [CaptureObservationTap.Event]()
+        let tap = CaptureObservationTap(diagnosticWindow: window) { events.append($0) }
+        tap.begin(take: UUID(), orientation: "synthetic")
+        func stamp(_ host: Double?) -> CaptureObservationTap.Stamp {
+            .init(native: host.map { .init(value: Int64(($0 * 1000).rounded()), scale: 1000, epoch: 0) },
+                  sourceHostSeconds: host)
+        }
+        func deliver(_ host: Double?, ms: Int, shouldEnter: Bool) throws {
+            let sample = try frame(at: ms)
+            // Use the same source admission and actual video writer as Pipeline.
+            let accepted = take.admitCapture(host: host, observations: tap)
+            precondition(accepted == shouldEnter)
+            if accepted {
+                take.noteRawCallback(host: 106.99)
+                let ticket = take.offerVideo(sample, pts: sample.presentationTimeStamp, width: 64, height: 96,
+                                             hostPTS: host, callbackHost: 106.99)
+                precondition(ticket != nil)
+                tap.resolve(tap.reserve(stamp(host)), as: .noBody)
+                queue.sync {}
+            } else {
+                // Exercise both writer and tap guards even if their caller forgets its own gate.
+                precondition(take.offerVideo(sample, pts: sample.presentationTimeStamp, width: 64, height: 96,
+                                             hostPTS: host, callbackHost: 106.99) == nil)
+                precondition(tap.reserve(stamp(host)) == nil)
+                tap.markUncertain(stamp(host), .unknownCaptureDiscontinuity)
+            }
+        }
+        func drop(_ host: Double?, physical: Bool = true) {
+            guard take.admitCapture(host: host, observations: tap) else { return }
+            take.noteDrop("synthetic")
+            if physical { tap.resolve(tap.reserve(stamp(host)), as: .physicalDrop) }
+            else { tap.markUncertain(stamp(host), .unknownCaptureDiscontinuity) }
+        }
+        try deliver(99.999, ms: 999, shouldEnter: false)
+        try deliver(100.6, ms: 1600, shouldEnter: true)
+        drop(101)
+        drop(102, physical: false)
+        try deliver(103.99, ms: 4990, shouldEnter: true)
+        drop(104)
+        try deliver(104, ms: 5000, shouldEnter: false)
+        try deliver(106.95, ms: 7950, shouldEnter: false)
+        try deliver(nil, ms: 7990, shouldEnter: false)
+        drop(nil)
+        // The stop callback is held until +7 s in the synthetic timeline.
+        tap.end(.requested)
+        var frames: [Double] = [], spans: [Double] = []
+        var incomplete = false
+        for event in events {
+            switch event {
+            case .frame(_, _, let timing, _): frames.append(timing.sourceHostSeconds!)
+            case .indeterminateSpan(_, _, let timing, _): spans.append(timing.sourceHostSeconds!)
+            case .ended(_, _, let value): incomplete = value
+            default: break
+            }
+        }
+        precondition(frames == [100.6, 101, 103.99] && spans == [102] && incomplete)
+        let done = DispatchSemaphore(value: 0)
+        var result: Result<URL, Error>?
+        take.finish { result = $0; done.signal() }
+        precondition(done.wait(timeout: .now() + 10) == .success)
+        let folder = try result!.get()
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let meta = try decoder.decode(RunInfo.self, from: Data(contentsOf: folder.appendingPathComponent("run.json")))
+        let timing = meta.capture_timing!
+        precondition(meta.video_frames == 2 && meta.camera_dropped == 2 && timing.raw_callbacks == 2)
+        precondition(timing.first_saved_frame_native_s == 1.6 && timing.last_saved_frame_native_s == 4.99)
+        precondition(timing.first_saved_frame_host_s == 100.6 && timing.last_saved_frame_host_s == 103.99)
+        let diagnostic = timing.diagnostic_capture!
+        precondition(diagnostic.rejected_before_start == 1 && diagnostic.rejected_at_or_after_end == 3 && diagnostic.rejected_unmapped == 2)
+        let asset = AVURLAsset(url: folder.appendingPathComponent("video.mov"))
+        let track = asset.tracks(withMediaType: .video).first!
+        let reader = try AVAssetReader(asset: asset)
+        let output = AVAssetReaderTrackOutput(track: track, outputSettings: nil)
+        reader.add(output)
+        precondition(reader.startReading())
+        var pts = [Double]()
+        while let sample = output.copyNextSampleBuffer() {
+            for index in 0..<CMSampleBufferGetNumSamples(sample) {
+                var timing = CMSampleTimingInfo()
+                precondition(CMSampleBufferGetSampleTimingInfo(sample, at: index, timingInfoOut: &timing) == noErr)
+                pts.append(timing.presentationTimeStamp.seconds)
+            }
+        }
+        let tolerance = 1.0 / Double(DiagnosticMovieLimit.timescale)
+        precondition(reader.status == .completed && pts.count == 2)
+        precondition(abs(pts.min()!) <= tolerance && abs(pts.max()! - 3.39) <= tolerance)
+        precondition(diagnostic.movie_session_end_native_s == 5)
+        precondition(abs(track.timeRange.start.seconds) <= tolerance && abs(track.timeRange.end.seconds - 3.4) <= tolerance)
+        precondition(abs(asset.duration.seconds - 3.4) <= tolerance)
+        print("PASS: iOS at +7 s: MOV PTS \(pts.min()!)...\(pts.max()!), duration \(asset.duration.seconds) s; saved host offsets 0.6...3.99 s, known drop and span retained")
     }
 
     static func writerPreparation() throws {
@@ -197,6 +299,7 @@ import Foundation
         let clock = obj["capture_timing"] as! [String:Any]
         precondition(obj["video_frames"] as! Int == 4)
         precondition(obj["pose_rows"] as! Int == 4)
+        precondition(clock["diagnostic_capture"] == nil && obj["last_video_ms"] as! Int == 7366)
         precondition(clock["first_saved_frame_host_s"] as! Double == 100)
         precondition(abs((clock["last_saved_frame_host_s"] as! Double)-107.366) < 0.000001)
         precondition(abs((clock["last_saved_frame_native_s"] as! Double)-7.366) < 0.000001)
