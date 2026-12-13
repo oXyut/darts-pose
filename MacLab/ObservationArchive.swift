@@ -34,6 +34,10 @@ struct ObservationArchive {
         let presence: Double?
     }
     enum FrameStatus: String, Codable { case observed, notCaptured, estimatorFailed }
+    enum SourceDisposition: String, Codable {
+        case pose, noBody, deliberateSkip, busySkip, estimatorError, physicalDrop
+    }
+
     struct Frame: Codable, Equatable {
         let sequence: Int64
         let captureSourceSeconds: Double?
@@ -42,6 +46,8 @@ struct ObservationArchive {
         let clockID: UUID?
         let status: FrameStatus
         let joints: [Joint]
+        // Older schema-1 batches lack this field. Preserve their coarse status.
+        var sourceDisposition: SourceDisposition? = nil
     }
     enum CandidateKind: String, Codable { case boardCenter, boardTip, release, impact, scoreRead, roundBoundary }
     struct Candidate: Codable, Equatable {
@@ -131,7 +137,14 @@ struct ObservationArchive {
                         f.captureSourceSeconds.map(\.isFinite) ?? true,
                         f.clockID.map({ clockIDs.contains($0) && f.captureSourceSeconds != nil }) ?? true,
                         Set(f.joints.map(\.index)).count == f.joints.count else { return false }
-                  return f.status == .observed || f.joints.isEmpty
+                  switch f.sourceDisposition {
+                  case .pose: return f.status == .observed && !f.joints.isEmpty && f.sourcePTS != nil
+                  case .noBody, .deliberateSkip, .busySkip:
+                      return f.status == .observed && f.joints.isEmpty && f.sourcePTS != nil
+                  case .estimatorError: return f.status == .estimatorFailed && f.joints.isEmpty && f.sourcePTS != nil
+                  case .physicalDrop: return f.status == .notCaptured && f.joints.isEmpty
+                  case nil: return f.status == .observed || f.joints.isEmpty
+                  }
               }), Set(b.candidates.map(\.id)).count == b.candidates.count,
               b.candidates.allSatisfy({ c in
                   guard frames.contains(c.frameSequence),
