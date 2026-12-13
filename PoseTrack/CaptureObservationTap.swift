@@ -3,36 +3,36 @@ import Foundation
 /// Capture-side event stream. It is opt-in, performs no I/O, and runs on
 /// the caller's serial capture queue. A take boundary is not a disk receipt.
 final class CaptureObservationTap {
-    struct NativeTime: Equatable {
+    struct NativeTime: Codable, Equatable {
         let value: Int64
         let scale: Int32
         let epoch: Int64
     }
 
-    struct Stamp: Equatable {
+    struct Stamp: Codable, Equatable {
         let native: NativeTime?
         let sourceHostSeconds: Double?
     }
 
-    struct Point: Equatable {
+    struct Point: Codable, Equatable {
         let index: Int
         let x, y, z: Float
         let visibility, presence: Float?
     }
 
-    enum Disposition: Equatable {
+    enum Disposition: Codable, Equatable {
         case pose([Point]), noBody, invalidLandmarks, intentionalSkip, busySkip, estimatorError, physicalDrop
         case indeterminate(Indeterminate)
     }
 
-    enum Indeterminate: Equatable {
+    enum Indeterminate: Codable, Equatable {
         case malformedCapture, orientationRejected, unfinishedEstimation
         case unknownCaptureDiscontinuity, readAheadCapacity
     }
 
-    enum EndReason: Equatable { case requested, durationLimit, suspended, interrupted }
+    enum EndReason: Codable, Equatable { case requested, durationLimit, suspended, interrupted }
 
-    enum Event: Equatable {
+    enum Event: Codable, Equatable {
         case began(take: UUID, session: UUID?, orientation: String)
         case frame(take: UUID, sequence: Int64, stamp: Stamp, disposition: Disposition)
         /// Does not imply a count; no placeholder frame or PTS is synthesized.
@@ -112,7 +112,7 @@ final class CaptureObservationTap {
             incomplete = true
         }
         drain()
-        sink(.ended(take: take, reason: reason, observationsIncomplete: incomplete))
+        sink(.ended(take: take, reason: reason, observationsIncomplete: incomplete || issued == 0))
         self.take = nil
     }
 
