@@ -22,6 +22,65 @@ final class ThreeControl: ObservableObject {
     private var boardSetupCameraID:String?
     @Published private(set) var status = "盤面カメラと2台の端末を準備してください"
     @Published private(set) var received = Set<String>()
+#if POSE_TRACE_RECEIVER
+    @Published var saveNextDiagnostics = false
+    @Published var iPadFrontView = true
+    @Published private(set) var diagnosticsCopies: [CaptureTraceOwner.State] = []
+    @Published private(set) var diagnosticsStatus = ""
+    private var cleanedStages = false
+
+    private func prepareDiagnostics(id: UUID) -> [LabSlot: LabTraceConsent] {
+        guard saveNextDiagnostics else { return [:] }
+        saveNextDiagnostics = false
+        var prepared: [LabSlot: LabTraceConsent] = [:]
+        do {
+            let support = URL.applicationSupportDirectory
+            let owner = try CaptureTraceOwner(applicationSupport: support, optedIn: true)
+            var staging = support.appendingPathComponent("PoseTrackTraceInbox", isDirectory: true)
+            try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true,
+                                                    attributes: [.posixPermissions: 0o700])
+            let root = try staging.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+            guard root.isDirectory == true, root.isSymbolicLink != true else { throw CaptureTraceOwner.Failure.invalidRoot }
+            var excluded = URLResourceValues()
+            excluded.isExcludedFromBackup = true
+            try staging.setResourceValues(excluded)
+            guard try staging.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup == true
+            else { throw CaptureTraceOwner.Failure.invalidRoot }
+            if !cleanedStages {
+                _ = try CaptureTracePrivateStage.discardUnpublishedAfterRestart(in: staging)
+                cleanedStages = true
+            }
+            for slot in LabSlot.allCases {
+                let front = (slot == .tablet) == iPadFrontView
+                let consent = LabTraceConsent(session: id, take: UUID(), slot: slot.rawValue, view: front ? "front" : "side")
+                if peers[slot]?.prepareTraceInbox(consent: consent, privateParent: staging, owner: owner) == true {
+                    prepared[slot] = consent
+                }
+            }
+            diagnosticsStatus = prepared.isEmpty ? "Macの受け入れを準備できませんでした" : "端末でも許可した観測ログを終了後に保存します"
+        } catch { diagnosticsStatus = "Macの私有保存先を準備できませんでした" }
+        return prepared
+    }
+
+    func loadDiagnosticsCopies() {
+        do {
+            let owner = try CaptureTraceOwner(applicationSupport: .applicationSupportDirectory, optedIn: true, createIfMissing: false)
+            diagnosticsCopies = try owner.retained().filter { $0.persistence == .sealed }
+        } catch CaptureTraceOwner.Failure.missingSession {
+            diagnosticsCopies = []
+        } catch { diagnosticsStatus = "Macの保存済み観測ログを確認できませんでした" }
+    }
+
+    func discardDiagnosticsCopy(_ state: CaptureTraceOwner.State) {
+        guard self.state == nil else { return }
+        do {
+            let owner = try CaptureTraceOwner(applicationSupport: .applicationSupportDirectory, optedIn: true, createIfMissing: false)
+            try owner.discard(state.lease)
+            diagnosticsStatus = "Macのコピーを削除しました。端末のコピーは残ります"
+            loadDiagnosticsCopies()
+        } catch { diagnosticsStatus = "Macのコピーを削除できませんでした" }
+    }
+#endif
     private(set) var devices = [AVCaptureDevice]()
     let recorder = MacRecorder()
     private let peers = Dictionary(uniqueKeysWithValues: LabSlot.allCases.map { ($0, LabPeer()) })
@@ -86,6 +145,12 @@ final class ThreeControl: ObservableObject {
             peer.onMessage = { [weak self] in self?.message($0, from: slot) }
             peer.onPreview = { [weak self] in self?.picture($0, from: slot) }
             peer.onFile = { [weak self] in self?.file($0, at: $1, from: slot) }
+#if POSE_TRACE_RECEIVER
+            peer.onTraceStored = { [weak self] in
+                self?.diagnosticsStatus = slot.title + "の観測ログをMacに保存しました"
+                self?.loadDiagnosticsCopies()
+            }
+#endif
             peer.onError = { [weak self] in self?.status = slot.title + "： " + $0 }
         }
         trustReader.async { [weak self] in
@@ -271,9 +336,14 @@ final class ThreeControl: ObservableObject {
         liveSamples=[:];livePoseReceipts=0;liveOrigin=due
         state = .init(id:id,due:due); directory = folder; images = [:]; received = []; offered = []
         sequence = id; stopping = false; recording = false
+#if POSE_TRACE_RECEIVER
+        let diagnostics = prepareDiagnostics(id: id)
+#else
+        let diagnostics: [LabSlot: LabTraceConsent] = [:]
+#endif
         for slot in LabSlot.allCases {
             guard let clock = clocks[slot],
-                  peers[slot]?.send(.init(kind:"start-prepare",id:id,a:due+clock.remote_minus_mac_s)) == true
+                  peers[slot]?.send(.init(kind:"start-prepare",id:id,a:due+clock.remote_minus_mac_s,tracePreparation:diagnostics[slot])) == true
             else { abort("準備指示を送れなかったため中止"); return }
             offered.insert(slot)
         }
@@ -626,6 +696,26 @@ struct ThreeLabView: View {
             VStack {
                 HStack {
                     Spacer()
+#if POSE_TRACE_RECEIVER
+                    Toggle("次の録画の観測ログをMacにも保存", isOn: $lab.saveNextDiagnostics)
+                        .disabled(lab.state != nil)
+                    if lab.saveNextDiagnostics {
+                        Toggle("iPadが正面、iPhoneが側面", isOn: $lab.iPadFrontView)
+                        Text("オフにするとiPhoneが正面、iPadが側面です。端末側でも次の録画での転送を有効にしてください。")
+                            .font(.caption)
+                    }
+                    if !lab.diagnosticsStatus.isEmpty {
+                        Text(lab.diagnosticsStatus).font(.caption)
+                    }
+                    Menu("Macの観測ログ") {
+                        if lab.diagnosticsCopies.isEmpty { Text("保存されたコピーはありません") }
+                        ForEach(lab.diagnosticsCopies, id: \.lease) { copy in
+                            Button("Macのコピーを削除：\(copy.lease.takeID.uuidString.prefix(8))", role: .destructive) {
+                                lab.discardDiagnosticsCopy(copy)
+                            }.disabled(lab.state != nil)
+                        }
+                    }.onAppear { lab.loadDiagnosticsCopies() }
+#endif
                     Button("3台の録画を開始") {
                         guard boardReview.impactStartIssue==nil else { return }
                         lab.begin(cameraID:selected)
