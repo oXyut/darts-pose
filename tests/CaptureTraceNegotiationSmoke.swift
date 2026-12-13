@@ -130,6 +130,95 @@ import Foundation
         print("PASS: retained count and byte reservation precede armed; tablet failure prevents three-device commit; old epoch and expired preparation cannot arm or cancel the retry")
     }
 
+    private static func verifyFailedInboxClaim(in root: URL) throws {
+        let fm = FileManager.default
+        let budget: UInt64 = 16_384
+        let owner = try CaptureTraceOwner(applicationSupport: root, optedIn: true,
+            policy: .init(maxTakes: 3, maxTakeBytes: budget, maxTotalBytes: budget * 3))
+        let saved = try owner.begin(takeID: UUID())
+        let chunk = CaptureTraceArchive.Chunk(schemaVersion: 1, takeID: saved.takeID, index: 0,
+            records: [.began(take: saved.takeID, session: nil, orientation: "synthetic"),
+                      .ended(take: saved.takeID, reason: .requested, observationsIncomplete: true)])
+        try owner.append(chunk, under: saved)
+        _ = try owner.end(.finished, under: saved, expectedChunks: 1)
+        let savedCommit = try owner.verifiedCommit(saved)
+
+        let session = UUID(), phoneEpoch = UUID(), tabletEpoch = UUID()
+        let receiver = CaptureTraceCollectionGate.TrustedReceiver(authenticated: true, peer: UUID(), epoch: phoneEpoch, role: .side)
+        let phone = LabTraceConsent(session: session, take: UUID(), slot: "iphone", view: "side")
+        let tablet = LabTraceConsent(session: session, take: UUID(), slot: "ipad", view: "front")
+        let tabletScope = CaptureTraceOwner.ReservationScope(session: session, take: tablet.take, epoch: tabletEpoch)
+        let tabletLease = try owner.reserve(tabletScope)
+        let parentIsFile = root.appendingPathComponent("files-cannot-contain-a-stage")
+        try Data([1]).write(to: parentIsFile)
+        let failed = try CaptureTraceInbox(consent: phone, epoch: phoneEpoch, parent: parentIsFile, owner: owner)
+        let offer = LabTraceEnvelope(version: 1, negotiation: UUID(), consent: phone, chunks: 1, grant: nil)
+        let otherOffer = LabTraceEnvelope(version: 1, negotiation: UUID(), consent: tablet, chunks: 1, grant: nil)
+        let wrongEpoch = CaptureTraceCollectionGate.TrustedReceiver(authenticated: true, peer: receiver.peer,
+                                                                    epoch: UUID(), role: receiver.role)
+        let ignoredOffer = try failed.claim(otherOffer, receiver: receiver, now: 1)
+        let ignoredEpoch = try failed.claim(offer, receiver: wrongEpoch, now: 1)
+        precondition(ignoredOffer == nil && ignoredEpoch == nil)
+
+        let retryConsent = LabTraceConsent(session: UUID(), take: UUID(), slot: "iphone", view: "side")
+        let stage = root.appendingPathComponent("stage")
+        try fm.createDirectory(at: stage, withIntermediateDirectories: false)
+        do {
+            _ = try CaptureTraceInbox(consent: retryConsent, epoch: phoneEpoch, parent: stage, owner: owner)
+            preconditionFailure("stale offer or epoch freed a live reservation")
+        } catch CaptureTraceOwner.Failure.retentionLimit {}
+
+        do {
+            _ = try failed.claim(offer, receiver: receiver, now: 2)
+            preconditionFailure("stage creation in a file succeeded")
+        } catch let error as NSError {
+            precondition(error.domain == NSCocoaErrorDomain)
+        }
+        // No clock advancement or timer is needed after mkdir fails.
+        let retry = try CaptureTraceInbox(consent: retryConsent, epoch: phoneEpoch, parent: stage, owner: owner)
+        let ignoredRetry = try retry.claim(offer, receiver: receiver, now: 2)
+        precondition(ignoredRetry == nil)
+        try failed.releaseEmpty() // A delayed cleanup must not release the retry or tablet lease.
+        try owner.requireReservation(tabletLease, scope: tabletScope)
+        let retryOffer = LabTraceEnvelope(version: 1, negotiation: UUID(), consent: retryConsent, chunks: 1, grant: nil)
+        guard var current = try retry.claim(retryOffer, receiver: receiver, now: 2) else {
+            preconditionFailure("retry could not claim its own reservation")
+        }
+        let reply = LabTraceEnvelope(version: 1, negotiation: retryOffer.negotiation,
+                                     consent: retryConsent, chunks: 1, grant: current.grant)
+        precondition(!retryOffer.acceptsRejection(offer, activeGrant: nil))
+        precondition(!retryOffer.acceptsRejection(offer, activeGrant: reply))
+        precondition(retryOffer.acceptsRejection(reply, activeGrant: reply))
+        let wanted = String(reply.streamName(index: 0, bytes: 1)!.split(separator: ":")[0])
+        let stale = "pt-local-trace-" + UUID().uuidString + "-chunk-0.json"
+        precondition(current.expectsArtifact(wanted) && !current.expectsArtifact(stale))
+        do {
+            _ = try current.begin(name: wanted, advertisedLength: 4 * 1024 * 1024 + 1, callback: receiver, now: 3)
+            preconditionFailure("over-budget claim succeeded")
+        } catch CaptureTraceCollectionGate.Failure.tooLarge {}
+        try current.cancel()
+        try retry.releaseEmpty()
+
+        let last = try CaptureTraceInbox(consent: retryConsent, epoch: phoneEpoch, parent: stage, owner: owner)
+        guard var receiverWithBadBody = try last.claim(retryOffer, receiver: receiver, now: 3) else {
+            preconditionFailure("size rejection did not relinquish the slot")
+        }
+        let artifact = "pt-local-trace-\(receiverWithBadBody.grant.uuidString)-chunk-0.json"
+        let ticket = try receiverWithBadBody.begin(name: artifact, advertisedLength: 1, callback: receiver, now: 4)
+        do {
+            try receiverWithBadBody.finish(Data([1]), ticket: ticket, callback: receiver, now: 4)
+            preconditionFailure("invalid artifact was accepted")
+        } catch is DecodingError {}
+        try last.releaseEmpty()
+        let reused = try CaptureTraceInbox(consent: retryConsent, epoch: phoneEpoch, parent: stage, owner: owner)
+        try reused.releaseEmpty()
+        try owner.requireReservation(tabletLease, scope: tabletScope)
+        let unchanged = try owner.verifiedCommit(saved)
+        precondition(unchanged == savedCommit)
+        try owner.releaseEmpty(tabletLease, scope: tabletScope)
+        print("PASS: failed stage creation releases its empty slot immediately; stale offers, other peer and sealed copy preserved; receive failures permit retry")
+    }
+
     static func main() throws {
         let scope = LabTraceConsent(session: UUID(), take: UUID(), slot: "iphone", view: "front")
         let nonce = UUID(), grant = UUID()
@@ -152,6 +241,7 @@ import Foundation
         defer { try? FileManager.default.removeItem(at: root) }
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
         try verifyStartReservation(in: root.appendingPathComponent("reservation-test"))
+        try verifyFailedInboxClaim(in: root.appendingPathComponent("claim-test"))
         let owner = try CaptureTraceOwner(applicationSupport: root, optedIn: true,
             policy: .init(maxTakes: 1, maxTakeBytes: 16_384, maxTotalBytes: 16_384))
         let staged = root.appendingPathComponent("stage")
@@ -166,13 +256,10 @@ import Foundation
         try source.append(chunk)
         let terminal = try source.seal(takeID: scope.take, chunkCount: 1)
         let identity = CaptureTraceCollectionGate.TrustedReceiver(authenticated: true, peer: UUID(), epoch: UUID(), role: .front)
-        let held = CaptureTraceOwner.ReservationScope(session: scope.session, take: scope.take, epoch: identity.epoch)
-        let heldLease = try owner.reserve(held)
-        let binding = CaptureTraceCollectionGate.Scope(session: scope.session, take: scope.take,
-            peer: identity.peer, epoch: identity.epoch, role: .front, chunkCount: 1)
-        var controller = try CaptureTraceReceiveController(slot: .front, receiver: identity, scope: binding,
-            sourceOptIn: binding, macOptIn: binding, parent: staged, now: 1, ttl: 10,
-            resourceBudget: 1024, totalBudget: 2048)
+        let inbox = try CaptureTraceInbox(consent: scope, epoch: identity.epoch, parent: staged, owner: owner)
+        guard var controller = try inbox.claim(offer, receiver: identity, now: 1) else {
+            preconditionFailure("matching receive offer was ignored")
+        }
         let actualReply = LabTraceEnvelope(version: 1, negotiation: nonce, consent: scope, chunks: 1, grant: controller.grant)
         let artifacts = [try JSONEncoder().encode(chunk), try JSONEncoder().encode(terminal)]
         for (index, bytes) in artifacts.enumerated() {
@@ -186,15 +273,24 @@ import Foundation
             try controller.finish(bounded, ticket: ticket, callback: identity, now: Double(index + 2))
             precondition(controller.hasVerifiedReceipt == (index == 1))
         }
-        let wrongEpoch = CaptureTraceOwner.ReservationScope(session: scope.session, take: scope.take, epoch: UUID())
+        let otherRoot = root.appendingPathComponent("other-inbox")
+        let otherOwner = try CaptureTraceOwner(applicationSupport: otherRoot, optedIn: true)
+        let otherInbox = try CaptureTraceInbox(consent: scope, epoch: UUID(), parent: staged, owner: otherOwner)
         do {
-            _ = try controller.persistVerified(to: owner, slot: "iphone", reservation: (heldLease, wrongEpoch))
-            preconditionFailure("wrong receiver epoch spent the lease")
+            try otherInbox.finalize(controller)
+            preconditionFailure("wrong receiver epoch spent its lease")
         } catch CaptureTraceOwner.Failure.wrongSession {}
-        let imported = try controller.persistVerified(to: owner, slot: "iphone", reservation: (heldLease, held))
-        precondition(imported == heldLease)
-        try controller.cancel()
+        try otherInbox.releaseEmpty()
+        try inbox.finalize(controller)
+        do {
+            try inbox.releaseEmpty()
+            preconditionFailure("finalized archive was removed as an empty reservation")
+        } catch CaptureTraceOwner.Failure.wrongSession {}
+        try controller.cancel() // The committed copy survives even without a final network ACK.
         let reopened = try CaptureTraceOwner(applicationSupport: root, optedIn: true, createIfMissing: false)
+        let retained = try reopened.retained()
+        precondition(retained.count == 1)
+        let imported = retained[0].lease
         let durable = try reopened.verifiedCommit(imported)
         let association = try reopened.state(imported).collection
         precondition(durable == terminal && association?.session == scope.session && association?.slot == "iphone"

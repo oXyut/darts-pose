@@ -78,6 +78,11 @@ struct CaptureTraceCollectionGate {
         return "pt-local-trace-\(grant.uuidString)-" + part + ".json"
     }
 
+    func expectsArtifact(_ name: String) -> Bool {
+        guard !revoked, !allStored else { return false }
+        return name == expectedName(for: nextChunk < scope.chunkCount ? .chunk(nextChunk) : .terminal)
+    }
+
     /// Call with the measured completed resource size, not a claimed length.
     /// Permit only the next exact file, then validate its decoded identity.
     mutating func admit(name: String, byteCount: Int, receiver: TrustedReceiver, now: Double) throws -> Receipt {
@@ -213,6 +218,7 @@ struct CaptureTracePrivateStage {
     }
 
     var hasVerifiedReceipt: Bool { gate.hasVerifiedReceipt }
+    func expectsArtifact(_ name: String) -> Bool { gate.expectsArtifact(name) }
 
     func persistVerified(to owner: CaptureTraceOwner, slot: String,
                          reservation: (CaptureTraceOwner.Lease, CaptureTraceOwner.ReservationScope)? = nil) throws -> CaptureTraceOwner.Lease {
@@ -318,6 +324,7 @@ struct CaptureTraceReceiveController {
 
     let grant: UUID
     var hasVerifiedReceipt: Bool { !stopped && stage.hasVerifiedReceipt }
+    func expectsArtifact(_ name: String) -> Bool { !stopped && stage.expectsArtifact(name) }
 
     mutating func begin(name: String, advertisedLength: Int,
                         callback: Gate.TrustedReceiver, now: Double) throws -> Ticket {

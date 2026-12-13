@@ -174,6 +174,11 @@ final class PhoneLab: ObservableObject {
 
     init() {
         peer.onTraceSendReady = { [weak self] in self?.sendNextTracePart() }
+        peer.onTraceRejected = { [weak self] in
+            guard let self else { return }
+            self.clearTraceTransfer()
+            self.diagnosticsTransferStatus = "端末に保存済み。Macは今回の観測ログを受け入れできませんでした"
+        }
         peer.onTraceFinished = { [weak self] in
             guard let self, self.connected, let job = self.transfer.job, let output = self.traceOutput,
                   output.index == output.commit.chunkCount + 1,
