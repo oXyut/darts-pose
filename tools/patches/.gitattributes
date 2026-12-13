@@ -1,0 +1,2 @@
+# Tab-indented Xcode context lines have a leading space in unified diffs.
+live-pose-analysis.patch whitespace=-space-before-tab
