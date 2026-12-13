@@ -1,0 +1,14 @@
+{
+  "originHash" : "5e8e193f5064eb53206a8488bd473929c5ab1bdedfe8fc49f936a5387a901856",
+  "pins" : [
+    {
+      "identity" : "mediapipe",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/google-ai-edge/mediapipe",
+      "state" : {
+        "revision" : "1b9800ed7baddd397b888eaaaf0c841fe0358241"
+      }
+    }
+  ],
+  "version" : 3
+}

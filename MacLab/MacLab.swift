@@ -4,83 +4,120 @@ import SwiftUI
 import ImageIO
 import UniformTypeIdentifiers
 
-final class MacRecorder: NSObject, AVCaptureFileOutputRecordingDelegate {
-    private let queue = DispatchQueue(label: "mac.capture")
+final class MacRecorder: NSObject {
     let camera = AVCaptureSession()
-    private let output = AVCaptureMovieFileOutput()
+    let boardFeed = BoardFeed()
+    private var queue: DispatchQueue { boardFeed.queue }
+    private var format: CMFormatDescription?
+    private var lastSampleHost: Double?
+    private var readySent = false
+    private var cameraRunningReturn: Double?
+    private var cameraReadyFrame: Double?
+    private var recording: MacRecording?
     var onReady: ((Bool) -> Void)?
-    lazy var boardFeed: BoardFeed = { let feed = BoardFeed(); feed.session = camera; return feed }()
     var onFinish: ((Bool) -> Void)?
     var onFileFinish: ((URL, Bool) -> Void)?
 
+    override init() {
+        super.init()
+        boardFeed.session = camera
+        boardFeed.onSample = { [weak self] sample in self?.sample(sample) }
+    }
     static func availableDevices() -> [AVCaptureDevice] {
         AVCaptureDevice.DiscoverySession(deviceTypes: [.builtInWideAngleCamera, .external, .continuityCamera], mediaType: .video, position: .unspecified).devices
     }
-
     func prepare(deviceID: String? = nil) {
-        let feed = deviceID == nil ? nil : boardFeed
         AVCaptureDevice.requestAccess(for: .video) { ok in
             self.queue.async {
-                guard ok else { self.ready(false); return }
-                if let deviceID {
-                    guard let device = Self.availableDevices().first(where: { $0.uniqueID == deviceID }),
-                          let input = try? AVCaptureDeviceInput(device: device) else { self.ready(false); return }
-                    if self.camera.isRunning { self.camera.stopRunning() }
-                    self.camera.beginConfiguration()
-                    for old in self.camera.inputs { self.camera.removeInput(old) }
-                    guard self.camera.canAddInput(input) else { self.camera.commitConfiguration(); self.ready(false); return }
-                    self.camera.addInput(input)
-                    if self.camera.canSetSessionPreset(.hd1920x1080) { self.camera.sessionPreset = .hd1920x1080 }
-                    else if self.camera.canSetSessionPreset(.high) { self.camera.sessionPreset = .high }
-                    if self.camera.outputs.isEmpty {
-                        guard self.camera.canAddOutput(self.output) else { self.camera.commitConfiguration(); self.ready(false); return }
-                        self.camera.addOutput(self.output)
-                    }
-                    if let feed, !self.camera.outputs.contains(feed.output), self.camera.canAddOutput(feed.output) {
-                        self.camera.addOutput(feed.output)
-                    }
-                    self.camera.commitConfiguration()
-                } else if self.camera.inputs.isEmpty {
-                    guard let device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .unspecified)
-                            ?? AVCaptureDevice.default(for: .video),
-                          let input = try? AVCaptureDeviceInput(device: device),
-                          self.camera.canAddInput(input), self.camera.canAddOutput(self.output)
-                    else { self.ready(false); return }
-                    self.camera.beginConfiguration()
-                    if self.camera.canSetSessionPreset(.hd1280x720) { self.camera.sessionPreset = .hd1280x720 }
-                    self.camera.addInput(input); self.camera.addOutput(self.output)
-                    self.camera.commitConfiguration()
+                guard ok, self.recording == nil else { self.ready(false); return }
+                let device = deviceID.flatMap { id in Self.availableDevices().first { $0.uniqueID == id } }
+                    ?? (deviceID == nil ? AVCaptureDevice.default(for: .video) : nil)
+                guard let device, let input = try? AVCaptureDeviceInput(device: device) else { self.ready(false); return }
+                self.readySent = false; self.format = nil; self.lastSampleHost = nil
+                self.cameraReadyFrame = nil; self.cameraRunningReturn = nil
+                if self.camera.isRunning { self.camera.stopRunning() }
+                self.camera.beginConfiguration()
+                self.camera.inputs.forEach { self.camera.removeInput($0) }
+                guard self.camera.canAddInput(input) else { self.camera.commitConfiguration(); self.ready(false); return }
+                self.camera.addInput(input)
+                if self.camera.canSetSessionPreset(.hd1920x1080) { self.camera.sessionPreset = .hd1920x1080 }
+                else if self.camera.canSetSessionPreset(.high) { self.camera.sessionPreset = .high }
+                if !self.camera.outputs.contains(self.boardFeed.output) {
+                    guard self.camera.canAddOutput(self.boardFeed.output) else { self.camera.commitConfiguration(); self.ready(false); return }
+                    self.camera.addOutput(self.boardFeed.output)
                 }
-                self.camera.startRunning(); self.ready(self.camera.isRunning)
+                self.camera.commitConfiguration(); self.camera.startRunning()
+                self.cameraRunningReturn = LabClock.now
+                // Readiness follows a real timestamped callback, not only isRunning.
             }
         }
     }
-    func start(at url: URL) {
+    func prepareRecording(at url: URL, requestedStart: Double, diagnosticDuration: Double? = nil, completion: @escaping (Bool) -> Void) {
+        let requested = LabClock.now
         queue.async {
-            guard self.camera.isRunning, !self.output.isRecording else { self.finish(false, url:url); return }
-            self.output.maxRecordedDuration = CMTime(seconds: 30, preferredTimescale: 600)
-            self.output.startRecording(to: url, recordingDelegate: self)
+            let ok: Bool
+            do {
+                guard self.camera.isRunning, self.recording == nil, let format = self.format,
+                      let last = self.lastSampleHost, LabClock.now - last < 1 else { throw MacRecording.Failure.invalidPreparation }
+                let diagnosticMovie = diagnosticDuration
+                    .flatMap { DiagnosticCaptureWindow(start: requestedStart, duration: $0) }
+                    .flatMap { DiagnosticMovieLimit(window: $0, captureClock: self.camera.synchronizationClock) }
+                guard diagnosticDuration == nil || diagnosticMovie != nil else { throw MacRecording.Failure.invalidPreparation }
+                self.recording = try MacRecording(url: url, format: format, requestedStart: requestedStart,
+                    prepareRequested: requested, cameraRunning: self.cameraRunningReturn,
+                    cameraReadyFrame: self.cameraReadyFrame, diagnosticMovie: diagnosticMovie, now: { LabClock.now })
+                ok = true
+            } catch { ok = false }
+            DispatchQueue.main.async { completion(ok) }
         }
     }
-    func releaseCamera() { queue.async { if !self.output.isRecording { self.camera.stopRunning() } } }
-    func stop() { queue.async { if self.output.isRecording { self.output.stopRecording() } } }
+    func start(at url: URL) {
+        let requested = LabClock.now
+        queue.async {
+            guard let recording = self.recording, recording.url == url, !recording.stopping else { self.finish(false, url: url); return }
+            recording.commit(now: LabClock.now, requested: requested)
+            // Keep the existing 30-second ceiling. A short probe has its own earlier stop.
+            self.queue.asyncAfter(deadline: .now() + 30) { [weak self, weak recording] in
+                guard let self, let recording, self.recording === recording, !recording.stopping else { return }
+                self.stopOnQueue()
+            }
+        }
+    }
+    func cancelPreparation(at url: URL) {
+        queue.async {
+            guard let recording = self.recording, recording.url == url, recording.evidence.saved_frames == 0 else { return }
+            recording.cancelPreparation(); self.recording = nil
+        }
+    }
+    private func sample(_ sample: CMSampleBuffer) {
+        guard let host = LabClock.captureHostTime(sample.presentationTimeStamp, clock: camera.synchronizationClock) else {
+            recording?.append(sample, host: nil, callback: LabClock.now)
+            return
+        }
+        guard let format = sample.formatDescription else { return }
+        self.format = format; lastSampleHost = host
+        if !readySent { readySent = true; cameraReadyFrame = host; ready(true) }
+        recording?.append(sample, host: host, callback: LabClock.now)
+    }
+    func releaseCamera() { queue.async { if self.recording == nil { self.camera.stopRunning() } } }
+    func stop() { let requested = LabClock.now; queue.async { self.stopOnQueue(requested: requested) } }
+    private func stopOnQueue(requested: Double? = nil) {
+        guard let recording, !recording.stopping else { return }
+        recording.stop(now: requested ?? LabClock.now, executed: LabClock.now) {
+            let finishedAt = LabClock.now
+            self.queue.async {
+                guard self.recording === recording else { return }
+                let ok: Bool
+                do {
+                    try recording.persistEvidence(finishedAt: finishedAt)
+                    ok = recording.writer.status == .completed && recording.evidence.saved_frames > 0
+                } catch { ok = false }
+                self.recording = nil; self.finish(ok, url: recording.url)
+            }
+        }
+    }
     private func ready(_ ok: Bool) { DispatchQueue.main.async { self.onReady?(ok) } }
-    private func finish(_ ok: Bool, url: URL) { DispatchQueue.main.async { self.onFinish?(ok); self.onFileFinish?(url,ok) } }
-    @available(macOS 15.2, *)
-    func fileOutput(_ output: AVCaptureFileOutput,didStartRecordingTo url: URL,startPTS: CMTime,from connections: [AVCaptureConnection]) {
-        let callback = LabClock.now
-        guard let host = LabClock.captureHostTime(startPTS,clock:camera.synchronizationClock) else { return }
-        let fields = ["first_saved_frame_host_s": host,"did_start_callback_host_s":callback]
-        let sidecar = url.deletingLastPathComponent().appendingPathComponent("mac-timing.json")
-        if let data = try? JSONEncoder().encode(fields) {
-            try? data.write(to:sidecar,options:.atomic)
-        }
-    }
-
-    func fileOutput(_ output: AVCaptureFileOutput, didFinishRecordingTo url: URL, from connections: [AVCaptureConnection], error: Error?) {
-        let saved = error == nil || ((error as NSError?)?.userInfo[AVErrorRecordingSuccessfullyFinishedKey] as? Bool == true)
-        finish(saved && FileManager.default.fileExists(atPath:url.path),url:url)
-    }
+    private func finish(_ ok: Bool, url: URL) { DispatchQueue.main.async { self.onFinish?(ok); self.onFileFinish?(url, ok) } }
 }
 
 final class Control: ObservableObject {
@@ -106,6 +143,7 @@ final class Control: ObservableObject {
     private var macSaved = false
     private var started = false
     private var phoneArmed = false
+    private var macPrepared = false
     private let expected = Set(["landmarks.ndjson","run.json","video.mov"])
     var canStart: Bool { paired && cameraReady && offset != nil && !busy }
 
@@ -201,7 +239,7 @@ final class Control: ObservableObject {
     func begin() {
         guard canStart, let offset, let best = results.min(by:{$0.1 < $1.1}) else { return }
         let id = UUID(), due = LabClock.now + 3
-        let folder = URL.documentsDirectory.appendingPathComponent("PoseTrack-Lab",isDirectory:true)
+        let folder = LabBuildScope.documentsDirectory.appendingPathComponent("PoseTrack-Lab",isDirectory:true)
             .appendingPathComponent(id.uuidString,isDirectory:true)
         do {
             try FileManager.default.createDirectory(at:folder,withIntermediateDirectories:true,attributes:[.posixPermissions:0o700])
@@ -209,12 +247,19 @@ final class Control: ObservableObject {
             try JSONEncoder().encode(meta).write(to:folder.appendingPathComponent("sync-request.json"),options:.atomic)
         } catch { status = "保存先を作成できませんでした"; return }
         directory = folder; files = []; macSaved = false; started = false; phoneArmed = false
-        run = id; busy = true; phoneImage = nil
+        run = id; busy = true; phoneImage = nil; macPrepared = false
+        let movie = folder.appendingPathComponent("mac.mov")
+        recorder.prepareRecording(at: movie, requestedStart: due) { [weak self] ok in
+            guard let self else { return }
+            guard self.run == id else { self.recorder.cancelPreparation(at: movie); return }
+            self.macPrepared = ok
+        }
         guard peer.send(.init(kind:"start",id:id,a:due+offset)) else { busy = false; run = nil; return }
         status = "3秒後に開始予定。iPhoneの準備応答を待っています"
         DispatchQueue.main.asyncAfter(deadline:.now()+max(0,due-LabClock.now)) {
             guard self.run == id else { return }
-            guard self.phoneArmed else {
+            guard self.phoneArmed && self.macPrepared else {
+                self.recorder.cancelPreparation(at: movie)
                 self.peer.send(.init(kind:"stop",id:id))
                 self.busy = false; self.run = nil; self.status = "準備応答なし。Mac録画は開始しませんでした"; return
             }
@@ -306,7 +351,7 @@ struct PoseMacLab: App {
         panel.prompt = "同期再生"
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
-        panel.directoryURL = URL.documentsDirectory.appendingPathComponent("PoseTrack-Lab", isDirectory: true)
+        panel.directoryURL = LabBuildScope.documentsDirectory.appendingPathComponent("PoseTrack-Lab", isDirectory: true)
         if panel.runModal() == .OK, let folder = panel.url {
             selectedReview = ReviewSelection(folder: folder)
         }

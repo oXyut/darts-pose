@@ -4,6 +4,71 @@ import Foundation
 import MultipeerConnectivity
 import Security
 
+/// The diagnostics build has its own files, peer discovery and Keychain namespace.
+/// Selecting this at compile time keeps the normal build's paths unchanged.
+enum LabBuildScope {
+#if POSE_DIAGNOSTICS_BUILD
+    static let diagnostics = true
+    static let service = "pose-diag-lab"
+#else
+    static let diagnostics = false
+    static let service = "pose-sync-lab"
+#endif
+    static var allowsExternalAI: Bool { !diagnostics }
+    static func directory(in base: URL) -> URL {
+        diagnostics ? base.appendingPathComponent("PoseTrackDiagnostics", isDirectory: true) : base
+    }
+    static var documentsDirectory: URL { directory(in: .documentsDirectory) }
+    static var applicationSupportDirectory: URL { directory(in: .applicationSupportDirectory) }
+    static func keychainService(_ normal: String) -> String {
+        diagnostics ? normal + ".diagnostics" : normal
+    }
+}
+
+/// Capture-queue state for one reservation. The token distinguishes successive
+/// writer jobs even if a request ID is reused.
+struct LabWriterPreparation {
+    let token = UUID()
+    let due: Double
+    let requiresCommit: Bool
+    var deadline: Double { due - 0.25 }
+    let observationRequired: Bool
+    private var resolved = false
+    private var writerReady = false
+    private var observationReady = false
+    private var committed = false
+
+    init(due: Double, requiresCommit: Bool, observationRequired: Bool = false) {
+        self.due = due
+        self.requiresCommit = requiresCommit
+        self.observationRequired = observationRequired
+    }
+
+    mutating func finish(token: UUID, succeeded: Bool, now: Double) -> Bool {
+        guard self.token == token, !resolved else { return false }
+        resolved = true
+        writerReady = succeeded && now < deadline
+        return writerReady
+    }
+
+    mutating func confirmObservation(token: UUID, now: Double) -> Bool {
+        guard self.token == token, observationRequired, writerReady, now < deadline else { return false }
+        observationReady = true
+        return true
+    }
+
+    var canArm: Bool { writerReady && (!observationRequired || observationReady) }
+
+    mutating func commit(now: Double) -> Bool {
+        guard canArm, requiresCommit, !committed, now < due else { return false }
+        committed = true
+        return true
+    }
+
+    var canStart: Bool { canArm && (!requiresCommit || committed) }
+}
+
+
 struct LabMessage: Codable {
     var kind: String
     var id: UUID? = nil
@@ -14,7 +79,205 @@ struct LabMessage: Codable {
     var scope: String? = nil
     var publicKey: Data? = nil
     var pose: [LabLiveJoint]? = nil
+    var trace: LabTraceEnvelope? = nil
+    var traceIndex: Int? = nil
+    var tracePreparation: LabTraceConsent? = nil
+    var sourceReadiness: LabSourceReadiness? = nil
+    var observationReserved: Bool? = nil
+    var diagnosticChallenge: UUID? = nil
 }
+
+/// Read-only snapshot of choices made on the source. It never grants consent.
+struct LabSourceReadiness: Codable, Equatable {
+    let version: Int
+    let slot: String
+    let cameraReady: Bool
+    let localSave: Bool
+    let macTransfer: Bool
+    let busy: Bool
+    var diagnosticChallenge: UUID? = nil
+    var ready: Bool { version == 1 && ["iphone", "ipad"].contains(slot) && cameraReady && localSave && macTransfer && !busy }
+    func permits(_ consent: LabTraceConsent, session: UUID, slot: String) -> Bool {
+        ready && self.slot == slot && consent.isValid && consent.session == session && consent.slot == slot
+    }
+}
+
+/// Readiness can only offer a short-lived nonce. Only a matching, explicit
+/// diagnostic prepare message can consume it and authorize one recording.
+struct LabDiagnosticSourceGate {
+    static let requestLifetime: Double = 3
+    static let recordingSeconds: Double = 4
+    private static let maxOffers = 8
+    private static let replayWindow: Double = 180
+    private static let maxRecentSessions = 1024
+
+    struct Conditions {
+        let diagnosticsBuild: Bool
+        let foreground: Bool
+        let cameraReady: Bool
+        let idle: Bool
+        var eligible: Bool { diagnosticsBuild && foreground && cameraReady && idle }
+    }
+
+    private var epoch: UUID?
+    private var challenges: [UUID: Double] = [:]
+    private var consumed: [UUID: Double] = [:]
+
+    mutating func challenge(epoch: UUID?, conditions: Conditions, now: Double) -> UUID? {
+        guard let epoch, conditions.eligible, now.isFinite else {
+            challenges.removeAll(); return nil
+        }
+        if self.epoch != epoch {
+            self.epoch = epoch
+            challenges.removeAll()
+        }
+        consumed = consumed.filter { now - $0.value < Self.replayWindow }
+        challenges = challenges.filter { now >= $0.value && now - $0.value < Self.requestLifetime }
+        guard challenges.count < Self.maxOffers, consumed.count < Self.maxRecentSessions else { return nil }
+        let nonce = UUID()
+        challenges[nonce] = now
+        return nonce
+    }
+
+    mutating func claim(_ message: LabMessage, epoch: UUID?, slot: String,
+                        conditions: Conditions, now: Double) -> LabTraceConsent? {
+        guard conditions.eligible, let epoch, epoch == self.epoch,
+              message.kind == "diagnostic-prepare", let session = message.id,
+              consumed[session] == nil, consumed.count < Self.maxRecentSessions,
+              let due = message.a, now.isFinite, due - now > 0.25, due - now <= 5,
+              let nonce = message.diagnosticChallenge, let issued = challenges[nonce],
+              now >= issued, now - issued < Self.requestLifetime,
+              let consent = message.tracePreparation, consent.isValid, consent.session == session,
+              consent.slot == slot else { return nil }
+        challenges.removeAll()
+        consumed[session] = now
+        return consent
+    }
+
+    mutating func invalidateChallenges() { challenges.removeAll() }
+}
+
+/// Mac-local freshness and authenticated connection binding. The nonce is
+/// single-use and a previous connection's reply cannot enable the next take.
+struct LabSourceReadinessGate {
+    private struct Request { let nonce: UUID; let epoch: UUID; let sent: Double }
+    private struct Reply { let value: LabSourceReadiness; let epoch: UUID; let received: Double }
+    private var requests: [String: Request] = [:]
+    private var replies: [String: Reply] = [:]
+    static let lifetime: Double = 3
+    mutating func query(slot: String, epoch: UUID, now: Double) -> UUID {
+        let nonce = UUID(); requests[slot] = .init(nonce: nonce, epoch: epoch, sent: now); return nonce
+    }
+    @discardableResult
+    mutating func accept(_ value: LabSourceReadiness, nonce: UUID, slot: String, epoch: UUID, now: Double) -> Bool {
+        guard value.version == 1, value.slot == slot, let request = requests[slot],
+              request.nonce == nonce, request.epoch == epoch, now.isFinite, request.sent.isFinite,
+              now >= request.sent, now - request.sent <= Self.lifetime else { return false }
+        requests.removeValue(forKey: slot)
+        replies[slot] = .init(value: value, epoch: epoch, received: now); return true
+    }
+    func snapshot(slot: String, epoch: UUID, now: Double) -> LabSourceReadiness? {
+        guard let reply = replies[slot], reply.epoch == epoch, now.isFinite,
+              now >= reply.received, now - reply.received <= Self.lifetime else { return nil }
+        return reply.value
+    }
+    mutating func invalidate(_ slot: String) { requests.removeValue(forKey: slot); replies.removeValue(forKey: slot) }
+}
+
+struct LabTraceConsent: Codable, Equatable {
+    let session: UUID
+    let take: UUID
+    let slot: String
+    let view: String
+    var isValid: Bool { (slot == "iphone" || slot == "ipad") && (view == "front" || view == "side") }
+    func acceptsPrepared(_ reply: Self?, session: UUID, slot: String) -> Bool {
+        isValid && self.session == session && self.slot == slot && reply == self
+    }
+}
+
+extension LabTraceConsent {
+    func acceptsReservedArm(_ reply: LabMessage, session: UUID, slot: String) -> Bool {
+        reply.kind == "armed" && reply.id == session && reply.observationReserved == true
+            && acceptsPrepared(reply.tracePreparation, session: session, slot: slot)
+    }
+
+    func acceptsReservationCancellation(_ message: LabMessage) -> Bool {
+        isValid && message.kind == "trace-reservation-cancel"
+            && message.id == session && message.tracePreparation == self
+    }
+}
+
+struct LabTraceEnvelope: Codable, Equatable {
+    let version: Int
+    let negotiation: UUID
+    let consent: LabTraceConsent
+    let chunks: Int
+    let grant: UUID?
+    var isValid: Bool { version == 1 && consent.isValid && (1...4_096).contains(chunks) }
+
+    func accepts(_ reply: Self) -> Bool {
+        isValid && reply.isValid && grant == nil && reply.grant != nil
+            && negotiation == reply.negotiation && consent == reply.consent && chunks == reply.chunks
+    }
+
+    func acceptsRejection(_ reply: Self, activeGrant: Self?) -> Bool {
+        guard isValid, grant == nil, reply.isValid else { return false }
+        if let activeGrant { return accepts(activeGrant) && reply == activeGrant }
+        return reply == self
+    }
+
+    func streamName(index: Int, bytes: Int) -> String? {
+        guard isValid, let grant, (0...chunks).contains(index), (1...4 * 1_024 * 1_024).contains(bytes)
+        else { return nil }
+        let part = index == chunks ? "terminal" : "chunk-\(index)"
+        return "pt-local-trace-\(grant.uuidString)-\(part).json:\(bytes)"
+    }
+}
+
+#if os(macOS) && POSE_TRACE_RECEIVER
+/// One authenticated peer's receive preparation and reserved archive destination.
+struct CaptureTraceInbox {
+    let consent: LabTraceConsent
+    let scope: CaptureTraceOwner.ReservationScope
+    private let owner: CaptureTraceOwner
+    private let lease: CaptureTraceOwner.Lease
+    private let parent: URL
+
+    init(consent: LabTraceConsent, epoch: UUID, parent: URL, owner: CaptureTraceOwner) throws {
+        guard consent.isValid else { throw CaptureTraceCollectionGate.Failure.noTransferConsent }
+        self.consent = consent
+        self.parent = parent
+        self.owner = owner
+        scope = .init(session: consent.session, take: consent.take, epoch: epoch)
+        lease = try owner.reserve(scope)
+    }
+
+    func claim(_ offer: LabTraceEnvelope, receiver: CaptureTraceCollectionGate.TrustedReceiver,
+               now: Double) throws -> CaptureTraceReceiveController? {
+        guard offer.isValid, offer.grant == nil, offer.consent == consent, receiver.authenticated,
+              receiver.epoch == scope.epoch, receiver.role.rawValue == consent.view else { return nil }
+        let binding = CaptureTraceCollectionGate.Scope(session: scope.session, take: scope.take,
+            peer: receiver.peer, epoch: scope.epoch, role: receiver.role, chunkCount: offer.chunks)
+        do {
+            try owner.requireReservation(lease, scope: scope)
+            return try CaptureTraceReceiveController(slot: receiver.role, receiver: receiver, scope: binding,
+                sourceOptIn: binding, macOptIn: binding, parent: parent, now: now,
+                ttl: 120, resourceBudget: 4 * 1024 * 1024, totalBudget: 64 * 1024 * 1024)
+        } catch {
+            try releaseEmpty()
+            throw error
+        }
+    }
+
+    func finalize(_ receiver: CaptureTraceReceiveController) throws {
+        _ = try receiver.persistVerified(to: owner, slot: consent.slot, reservation: (lease, scope))
+    }
+
+    func releaseEmpty() throws {
+        try owner.releaseEmpty(lease, scope: scope)
+    }
+}
+#endif
 
 struct LabLiveJoint: Codable {
     let i: Int
@@ -47,7 +310,7 @@ enum LabClock {
 
 // One high-entropy credential per local app and remote role. Never put it in discovery or logs.
 enum LabTrust {
-    private static let service = "net.posetrack.threeview.remembered-peer"
+    private static let service = LabBuildScope.keychainService("net.posetrack.threeview.remembered-peer")
 
     private static func query(_ account: String) -> [String: Any] {
         [kSecClass as String:kSecClassGenericPassword, kSecAttrService as String:service,
@@ -102,8 +365,20 @@ enum LabTrust {
     }
 }
 
+enum LabMessageRoute {
+    static func isTraceNegotiation(_ kind: String) -> Bool { kind.hasPrefix("trace-") }
+}
+
+enum LabResourceRoute {
+    /// Reserved even with live trace receiving disabled. Never pass these
+    /// resource names to the legacy MOV / landmarks / run.json handler.
+    static func isReservedTrace(_ name: String) -> Bool {
+        name.lowercased().hasPrefix("pt-local-trace-")
+    }
+}
+
 final class LabPeer: NSObject, MCSessionDelegate, MCNearbyServiceAdvertiserDelegate, MCNearbyServiceBrowserDelegate {
-    private let service = "pose-sync-lab"
+    private let service = LabBuildScope.service
     private var identity = MCPeerID(displayName: "PoseLab-" + UUID().uuidString)
     private lazy var link = MCSession(peer: identity, securityIdentity: nil, encryptionPreference: .required)
     private var advertiser: MCNearbyServiceAdvertiser?
@@ -126,7 +401,10 @@ final class LabPeer: NSObject, MCSessionDelegate, MCNearbyServiceAdvertiserDeleg
     }
     private func authenticated(_ p:MCPeerID) {
         advertiser?.stopAdvertisingPeer(); browser?.stopBrowsingForPeers()
-        peer = p; pairing = ""; exchange = nil; newKey = nil
+        peer = p; authenticatedResourceEpoch = UUID(); pairing = ""; exchange = nil; newKey = nil
+#if os(macOS) && POSE_TRACE_RECEIVER
+        authenticatedTracePeerID = UUID()
+#endif
         onReady?(true)
     }
     private func reject() {
@@ -151,8 +429,392 @@ final class LabPeer: NSObject, MCSessionDelegate, MCNearbyServiceAdvertiserDeleg
     private static let previewMagic = Data("PTPV1".utf8)
     static let previewLimit = 48 * 1024
     // Called synchronously on the main thread while the temporary resource is still valid.
+    private(set) var authenticatedResourceEpoch: UUID?
+    var registeredAuthenticatedEpoch: UUID? {
+        guard secureHandshake, account != nil, peer != nil else { return nil }
+        return authenticatedResourceEpoch
+    }
     var onFile: ((String, URL) -> Void)?
     private var isHost = false
+    private var tracePreparation: (LabTraceConsent, Double)?
+#if os(macOS) && POSE_TRACE_RECEIVER
+    private var traceStream: TraceStreamState?
+    private var traceInbox: CaptureTraceInbox?
+    var onTraceStored: (() -> Void)?
+    private var traceInboxGrant: LabTraceEnvelope?
+    private var traceInboxIndex = 0
+
+    /// Prepare both the staging route and an exact destination lease.
+    func prepareTraceInbox(consent: LabTraceConsent, privateParent: URL, owner: CaptureTraceOwner) -> Bool {
+        guard isHost, traceStream == nil, traceInbox == nil,
+              let epoch = authenticatedResourceEpoch, prepareTrace(consent) else { return false }
+        let inbox: CaptureTraceInbox
+        do { inbox = try CaptureTraceInbox(consent: consent, epoch: epoch, parent: privateParent, owner: owner) }
+        catch { tracePreparation = nil; return false }
+        traceInbox = inbox
+        // Includes scheduled start, recording and the receive interval.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 160) { [weak self] in
+            self?.closeTraceInbox(scope: inbox.scope)
+        }
+        return true
+    }
+
+    func cancelTraceInbox(session: UUID) {
+        guard let inbox = traceInbox, inbox.scope.session == session else { return }
+        closeTraceInbox(scope: inbox.scope)
+    }
+
+    private func closeTraceInbox(scope: CaptureTraceOwner.ReservationScope, rejected: LabTraceEnvelope? = nil) {
+        guard traceInbox?.scope == scope else { return }
+        if let rejected { _ = send(.init(kind: "trace-rejected", trace: rejected)) }
+        do { try discardTraceReceive() }
+        catch { onError?("観測ログの受け入れ予約を解放できませんでした。") }
+    }
+    private let traceStreamWorker = DispatchQueue(label: "posetrack.trace.stream")
+    private(set) var authenticatedTracePeerID: UUID?
+
+    private final class TraceStreamState {
+        let receiver: CaptureTraceCollectionGate.TrustedReceiver
+        var controller: CaptureTraceReceiveController
+        private let lock = NSLock()
+        private var ended = false
+
+        init(receiver: CaptureTraceCollectionGate.TrustedReceiver, controller: CaptureTraceReceiveController) {
+            self.receiver = receiver
+            self.controller = controller
+        }
+
+        var isCancelled: Bool {
+            lock.lock(); defer { lock.unlock() }
+            return ended
+        }
+
+        func cancel() throws {
+            lock.lock(); ended = true; lock.unlock()
+            try controller.cancel()
+        }
+    }
+
+    private func armTraceReceive(_ inbox: CaptureTraceInbox, offer: LabTraceEnvelope,
+                                 receiver: CaptureTraceCollectionGate.TrustedReceiver) throws -> UUID? {
+        precondition(Thread.isMainThread)
+        guard traceInbox?.scope == inbox.scope, traceStream == nil,
+              let controller = try inbox.claim(offer, receiver: receiver, now: LabClock.now) else { return nil }
+        let pending = TraceStreamState(receiver: receiver, controller: controller)
+        traceStream = pending
+        DispatchQueue.main.asyncAfter(deadline: .now() + 120) { [weak self, weak pending] in
+            guard let self, let pending, self.traceStream === pending else { return }
+            self.closeTraceInbox(scope: inbox.scope, rejected: self.traceInboxGrant)
+        }
+        return controller.grant
+    }
+
+    func discardTraceReceive() throws {
+        precondition(Thread.isMainThread)
+        let stream = traceStream
+        traceStream = nil
+        traceInboxGrant = nil
+        traceInboxIndex = 0
+        tracePreparation = nil
+        let stage = Result { try stream?.cancel() }
+        try traceInbox?.releaseEmpty()
+        traceInbox = nil
+        _ = try stage.get()
+    }
+
+    private func handleTraceStream(_ stream: InputStream, name: String, from p: MCPeerID, session: MCSession) {
+        // The suffix is a declared size, not permission or proof of received bytes.
+        guard name.utf8.count <= 128, let separator = name.lastIndex(of: ":") else { stream.close(); return }
+        let artifact = String(name[..<separator])
+        let suffix = name[name.index(after: separator)...]
+        guard LabResourceRoute.isReservedTrace(artifact) else { stream.close(); return }
+        DispatchQueue.main.async {
+            guard session === self.link, self.isHost, self.peer == p,
+                  let state = self.traceStream, !state.isCancelled, let inbox = self.traceInbox,
+                  let grant = self.traceInboxGrant, state.controller.expectsArtifact(artifact),
+                  self.authenticatedResourceEpoch == state.receiver.epoch,
+                  self.authenticatedTracePeerID == state.receiver.peer else {
+                stream.close(); return
+            }
+            let ticket: CaptureTraceReceiveController.Ticket
+            let count: Int
+            do {
+                if suffix.utf8.count <= 7, let parsed = Int(suffix), String(parsed) == suffix {
+                    count = parsed
+                } else {
+                    count = -1
+                }
+                ticket = try state.controller.begin(name: artifact, advertisedLength: count,
+                                                    callback: state.receiver, now: LabClock.now)
+            } catch CaptureTraceReceiveController.Failure.busy {
+                stream.close()
+                return
+            } catch {
+                stream.close()
+                self.closeTraceInbox(scope: inbox.scope, rejected: grant)
+                return
+            }
+            self.traceStreamWorker.async {
+                let bytes = Self.readTraceStream(stream, count: count, deadline: LabClock.now + 15,
+                                                 cancelled: { state.isCancelled })
+                DispatchQueue.main.async {
+                    guard session === self.link, self.peer == p, self.traceStream === state, !state.isCancelled,
+                          self.traceInbox?.scope == inbox.scope,
+                          self.authenticatedResourceEpoch == state.receiver.epoch,
+                          self.authenticatedTracePeerID == state.receiver.peer else { return }
+                    do {
+                        guard let bytes else { throw CaptureTraceReceiveController.Failure.invalidLength }
+                        try state.controller.finish(bytes, ticket: ticket, callback: state.receiver, now: LabClock.now)
+                        let index = self.traceInboxIndex
+                        self.traceInboxIndex += 1
+                        let final = state.controller.hasVerifiedReceipt
+                        if final {
+                            try inbox.finalize(state.controller)
+                            // The archive owns the now-sealed copy, even if the ACK fails.
+                            self.traceInbox = nil
+                        }
+                        let kind = final ? "trace-verified" : "trace-staged"
+                        let acknowledged = self.send(.init(kind: kind, trace: grant, traceIndex: index))
+                        if final {
+                            do { try self.discardTraceReceive() }
+                            catch { self.onError?("観測ログの一時ファイルを破棄できませんでした。") }
+                            self.onTraceStored?()
+                        } else if !acknowledged {
+                            self.closeTraceInbox(scope: inbox.scope)
+                        }
+                    } catch {
+                        self.closeTraceInbox(scope: inbox.scope, rejected: grant)
+                    }
+                }
+            }
+        }
+    }
+
+    private final class TraceInputDelegate: NSObject, StreamDelegate {}
+
+    static func readTraceStream(_ stream: InputStream, count: Int, deadline: Double, cancelled: () -> Bool) -> Data? {
+        guard (1...4 * 1024 * 1024).contains(count) else { stream.close(); return nil }
+        let loop = RunLoop.current
+        let delegate = TraceInputDelegate()
+        stream.delegate = delegate
+        stream.schedule(in: loop, forMode: .default)
+        stream.open()
+        defer {
+            stream.close()
+            stream.remove(from: loop, forMode: .default)
+            stream.delegate = nil
+            withExtendedLifetime(delegate) {}
+        }
+        var bytes = Data()
+        var buffer = [UInt8](repeating: 0, count: 16_384)
+        while !cancelled(), LabClock.now < deadline {
+            switch stream.streamStatus {
+            case .atEnd: return bytes.count == count ? bytes : nil
+            case .error, .closed, .notOpen: return nil
+            default: break
+            }
+            guard stream.hasBytesAvailable else {
+                _ = loop.run(mode: .default, before: Date(timeIntervalSinceNow: 0.005))
+                continue
+            }
+            // At most one extra byte is ever read, only to detect an overrun.
+            let cap = min(buffer.count, count - bytes.count + 1)
+            let read = stream.read(&buffer, maxLength: cap)
+            if read < 0 || read > count - bytes.count { return nil }
+            if read == 0 { return bytes.count == count && !cancelled() ? bytes : nil }
+            bytes.append(contentsOf: buffer.prefix(read))
+        }
+        return nil
+    }
+#endif
+
+    private func prepareTrace(_ consent: LabTraceConsent) -> Bool {
+        precondition(Thread.isMainThread)
+        guard secureHandshake, peer != nil, authenticatedResourceEpoch != nil, scope == consent.slot,
+              consent.isValid, (tracePreparation?.1 ?? -.infinity) <= LabClock.now else { return false }
+        tracePreparation = (consent, LabClock.now + 60 * 60)
+        return true
+    }
+
+    private func receiveTraceNegotiation(_ message: LabMessage) {
+        guard secureHandshake, let connection = authenticatedResourceEpoch,
+              let (consent, deadline) = tracePreparation, LabClock.now < deadline else { return }
+#if os(macOS) && POSE_TRACE_RECEIVER
+        if isHost, let inbox = traceInbox, inbox.scope.epoch == connection,
+           consent.acceptsReservationCancellation(message) {
+            closeTraceInbox(scope: inbox.scope)
+            return
+        }
+#endif
+        guard let payload = message.trace, payload.isValid, payload.consent == consent else { return }
+#if os(macOS) && POSE_TRACE_RECEIVER
+        guard isHost, let inbox = traceInbox, inbox.scope.epoch == connection else { return }
+        if message.kind == "trace-cancel", let active = traceInboxGrant, payload.accepts(active) {
+            closeTraceInbox(scope: inbox.scope)
+            return
+        }
+        guard message.kind == "trace-offer", payload.grant == nil, traceStream == nil,
+              let source = authenticatedTracePeerID,
+              let slot = CaptureTraceCollectionGate.Role(rawValue: consent.view) else { return }
+        let receiver = CaptureTraceCollectionGate.TrustedReceiver(authenticated: true, peer: source,
+                                                                  epoch: connection, role: slot)
+        do {
+            guard let grant = try armTraceReceive(inbox, offer: payload, receiver: receiver) else { return }
+            let reply = LabTraceEnvelope(version: 1, negotiation: payload.negotiation, consent: consent,
+                                         chunks: payload.chunks, grant: grant)
+            traceInboxGrant = reply
+            if !send(.init(kind: "trace-grant", trace: reply)) { closeTraceInbox(scope: inbox.scope) }
+        } catch {
+            closeTraceInbox(scope: inbox.scope, rejected: payload)
+            onError?("観測ログの受け入れを準備できませんでした。")
+        }
+#elseif os(iOS)
+        guard !isHost else { return }
+        if message.kind == "trace-rejected", let offer = traceOffer,
+           offer.acceptsRejection(payload, activeGrant: traceGrant) {
+            onTraceRejected?()
+        } else if message.kind == "trace-grant", traceGrant == nil,
+           let traceOffer, traceOffer.accepts(payload) {
+            traceGrant = payload
+            onTraceSendReady?()
+        } else if payload == traceGrant, let index = message.traceIndex, index == traceAwaitingIndex {
+            guard (message.kind == "trace-staged" && index < payload.chunks)
+                || (message.kind == "trace-verified" && index == payload.chunks) else { return }
+            traceAcknowledged = true
+            finishTraceArtifactIfReady()
+        }
+#endif
+    }
+
+#if os(iOS)
+    private var traceOffer: LabTraceEnvelope?
+    private var traceGrant: LabTraceEnvelope?
+    private var traceNextIndex = 0
+    private var traceSender: TraceWriter?
+    private var traceAwaitingIndex: Int?
+    private var traceAcknowledged = false
+    private var traceBytesSent = 0
+    var onTraceSendReady: (() -> Void)?
+    var onTraceFinished: (() -> Void)?
+    var onTraceRejected: (() -> Void)?
+
+    /// This permission is separate from local capture diagnostics.
+    func prepareTraceSend(consent: LabTraceConsent) -> Bool {
+        guard !isHost, traceSender == nil, traceOffer == nil else { return false }
+        tracePreparation = nil
+        return prepareTrace(consent)
+    }
+
+    func cancelPreparedTraceSend() {
+        precondition(Thread.isMainThread)
+        if let (consent, _) = tracePreparation {
+            _ = send(.init(kind: "trace-reservation-cancel", id: consent.session, tracePreparation: consent))
+        }
+        if let offer = traceOffer { _ = send(.init(kind: "trace-cancel", trace: offer)) }
+        traceSender?.stop()
+        traceSender = nil; traceOffer = nil; traceGrant = nil; tracePreparation = nil
+        traceNextIndex = 0; traceAwaitingIndex = nil; traceAcknowledged = false; traceBytesSent = 0
+    }
+
+    /// Called after the archive seals, since the number of chunks is then known.
+    func offerPreparedTrace(consent: LabTraceConsent, chunks: Int) -> Bool {
+        guard !isHost, traceOffer == nil, let (prepared, deadline) = tracePreparation,
+              prepared == consent, LabClock.now < deadline else { return false }
+        let offer = LabTraceEnvelope(version: 1, negotiation: UUID(), consent: consent, chunks: chunks, grant: nil)
+        guard offer.isValid else { return false }
+        traceOffer = offer
+        // Preparation can span a practice game. The short transport clock
+        // starts only after the matched capture has sealed and is offered.
+        tracePreparation = (consent, min(deadline, LabClock.now + 120))
+        if send(.init(kind: "trace-offer", trace: offer)) { return true }
+        traceOffer = nil
+        return false
+    }
+
+    /// This completion means the local stream was written, not that Mac kept a copy.
+    @discardableResult
+    func sendPreparedTrace(_ bytes: Data, take: UUID, index: Int, written: @escaping (Bool) -> Void) -> Bool {
+        precondition(Thread.isMainThread)
+        guard !isHost, traceSender == nil, traceAwaitingIndex == nil, traceNextIndex == index,
+              bytes.count <= 64 * 1024 * 1024 - traceBytesSent,
+              let peer, let grant = traceGrant, grant.consent.take == take, let epoch = authenticatedResourceEpoch,
+              let (consent, deadline) = tracePreparation, consent == grant.consent, LabClock.now < deadline,
+              let name = grant.streamName(index: index, bytes: bytes.count),
+              let output = try? link.startStream(withName: name, toPeer: peer) else { return false }
+        let writer = TraceWriter(stream: output, bytes: bytes, deadline: min(deadline, LabClock.now + 15))
+        traceSender = writer
+        traceAwaitingIndex = index
+        traceAcknowledged = false
+        writer.start { [weak self, weak writer] ok in
+            guard let self, let writer, self.traceSender === writer,
+                  self.authenticatedResourceEpoch == epoch else { return }
+            self.traceSender = nil
+            if ok { self.traceBytesSent += bytes.count }
+            else { self.traceGrant = nil; self.tracePreparation = nil; self.traceAwaitingIndex = nil }
+            written(ok)
+            if ok { self.finishTraceArtifactIfReady() }
+        }
+        return true
+    }
+
+    private func finishTraceArtifactIfReady() {
+        guard traceSender == nil, traceAcknowledged, let index = traceAwaitingIndex, let grant = traceGrant else { return }
+        traceAcknowledged = false
+        traceAwaitingIndex = nil
+        traceNextIndex = index + 1
+        if index < grant.chunks { onTraceSendReady?() }
+        else {
+            traceGrant = nil; traceOffer = nil; tracePreparation = nil; traceNextIndex = 0; traceBytesSent = 0
+            onTraceFinished?()
+        }
+    }
+
+    /// Delegate events drive the write loop on the main run loop. Each event
+    /// passes at most 16 KiB to the existing authenticated MCSession stream.
+    private final class TraceWriter: NSObject, StreamDelegate {
+        let stream: OutputStream
+        let bytes: Data
+        let deadline: Double
+        var offset = 0
+        var completion: ((Bool) -> Void)?
+        init(stream: OutputStream, bytes: Data, deadline: Double) {
+            self.stream = stream; self.bytes = bytes; self.deadline = deadline
+        }
+        func start(_ completion: @escaping (Bool) -> Void) {
+            self.completion = completion
+            stream.delegate = self
+            stream.schedule(in: .main, forMode: .common)
+            stream.open()
+            DispatchQueue.main.asyncAfter(deadline: .now() + max(0, deadline - LabClock.now)) { [weak self] in self?.finish(false) }
+        }
+        func stop() { completion = nil; close() }
+        private func close() {
+            stream.close()
+            stream.remove(from: .main, forMode: .common)
+            stream.delegate = nil
+        }
+        private func finish(_ success: Bool) {
+            guard let done = completion else { return }
+            completion = nil
+            close()
+            done(success)
+        }
+        func stream(_ aStream: Stream, handle eventCode: Stream.Event) {
+            guard completion != nil else { return }
+            if eventCode.contains(.errorOccurred) || eventCode.contains(.endEncountered) || LabClock.now >= deadline {
+                finish(false); return
+            }
+            guard eventCode.contains(.hasSpaceAvailable) else { return }
+            let written = bytes.withUnsafeBytes { raw -> Int in
+                guard let start = raw.bindMemory(to: UInt8.self).baseAddress else { return -1 }
+                return stream.write(start.advanced(by: offset), maxLength: min(16_384, bytes.count - offset))
+            }
+            guard written >= 0 else { finish(false); return }
+            offset += written
+            if offset == bytes.count { finish(true) }
+        }
+    }
+#endif
 
     func host(code:String, scope:String? = nil, account:String? = nil, remembered:Bool = false) {
         reset(); isHost = true; pairing = code
@@ -173,9 +835,25 @@ final class LabPeer: NSObject, MCSessionDelegate, MCNearbyServiceAdvertiserDeleg
         browser?.startBrowsingForPeers()
     }
     func reset() {
+#if os(macOS) && POSE_TRACE_RECEIVER
+        do { try discardTraceReceive() }
+        catch { onError?("観測ログの一時ファイルを破棄できませんでした。") }
+        authenticatedTracePeerID = nil
+#endif
+#if os(iOS)
+        traceSender?.stop()
+        traceSender = nil
+        traceOffer = nil
+        traceGrant = nil
+        traceNextIndex = 0
+        traceAwaitingIndex = nil
+        traceAcknowledged = false
+        traceBytesSent = 0
+#endif
+        tracePreparation = nil
         advertiser?.stopAdvertisingPeer(); advertiser = nil
         browser?.stopBrowsingForPeers(); browser = nil
-        peer = nil; attempt = nil; pairing = ""; nonce = nil
+        peer = nil; authenticatedResourceEpoch = nil; attempt = nil; pairing = ""; nonce = nil
         scope=nil; account=nil; reconnecting=false; secureHandshake=false
         exchange=nil; newKey=nil; sessionDeadline=UUID()
         link.disconnect()
@@ -306,6 +984,7 @@ final class LabPeer: NSObject, MCSessionDelegate, MCNearbyServiceAdvertiserDeleg
                 return
             }
             guard self.peer == p else { return }
+            if LabMessageRoute.isTraceNegotiation(m.kind) { self.receiveTraceNegotiation(m); return }
             self.onMessage?(m)
         }
     }
@@ -350,14 +1029,21 @@ final class LabPeer: NSObject, MCSessionDelegate, MCNearbyServiceAdvertiserDeleg
         }
     }
 
-    func session(_ session: MCSession, didReceive stream: InputStream, withName n: String, fromPeer p: MCPeerID) { stream.close() }
+    func session(_ session: MCSession, didReceive stream: InputStream, withName n: String, fromPeer p: MCPeerID) {
+#if os(macOS) && POSE_TRACE_RECEIVER
+        handleTraceStream(stream, name: n, from: p, session: session)
+#else
+        stream.close()
+#endif
+    }
     func session(_ session: MCSession, didStartReceivingResourceWithName n: String, fromPeer p: MCPeerID, with progress: Progress) {
+        if LabResourceRoute.isReservedTrace(n) { progress.cancel(); return }
         DispatchQueue.main.async {
             guard session === self.link, self.isHost, self.peer == p, progress.totalUnitCount <= 512_000_000 else { progress.cancel(); return }
         }
     }
     func session(_ session: MCSession, didFinishReceivingResourceWithName n: String, fromPeer p: MCPeerID, at localURL: URL?, withError error: Error?) {
-        guard error == nil, let localURL else { return }
+        guard !LabResourceRoute.isReservedTrace(n), error == nil, let localURL else { return }
         let deliver = {
             guard session === self.link, self.isHost, self.peer == p else { return }
             self.onFile?(n,localURL)

@@ -21,7 +21,7 @@ struct DartVisionReview {
     private static let sessionCredential=SessionCredential()
     static var configured: Bool { !key.isEmpty }
     private static var key: String {
-        sessionCredential.read() ?? ProcessInfo.processInfo.environment["POSETRACK_DECISIONS_API_KEY"] ?? ""
+        LabBuildScope.allowsExternalAI ? (sessionCredential.read() ?? ProcessInfo.processInfo.environment["POSETRACK_DECISIONS_API_KEY"] ?? "") : ""
     }
     static func acceptsKey(_ candidate:String)->Bool {
         let value=candidate.trimmingCharacters(in:.whitespacesAndNewlines)
@@ -29,7 +29,7 @@ struct DartVisionReview {
     }
     @discardableResult
     static func setSessionKey(_ input:String)->Bool {
-        guard acceptsKey(input) else { return false }
+        guard LabBuildScope.allowsExternalAI, acceptsKey(input) else { return false }
         sessionCredential.set(input.trimmingCharacters(in:.whitespacesAndNewlines))
         return true
     }
@@ -229,7 +229,7 @@ struct DartVisionKeychain: @unchecked Sendable {
     // The injectable location is used only by tests to isolate a disposable keychain.
     private var item: [String: Any] {
         [kSecClass as String:kSecClassGenericPassword,
-         kSecAttrService as String:typeSafe ? "net.posetrack.mac.threeview.typesafe" : "net.posetrack.mac.threeview.decisions",
+         kSecAttrService as String:LabBuildScope.keychainService(typeSafe ? "net.posetrack.mac.threeview.typesafe" : "net.posetrack.mac.threeview.decisions"),
          kSecAttrAccount as String:typeSafe ? "TypeSafe API key" : "OpenAI project key"]
     }
     func read() throws -> String? {
@@ -300,13 +300,13 @@ enum JevBox {
     }
 
     private static let credential=DartVisionReview.SessionCredential()
-    static var configured:Bool { credential.read() != nil }
+    static var configured:Bool { LabBuildScope.allowsExternalAI && credential.read() != nil }
     static func acceptsKey(_ input:String)->Bool {
         let key=input.trimmingCharacters(in:.whitespacesAndNewlines)
         return !key.hasPrefix("sk-proj-") && key.range(of:#"^[A-Za-z0-9_.~-]{16,500}$"#,options:.regularExpression) != nil
     }
     static func setKey(_ key:String?) {
-        credential.set(key.flatMap { acceptsKey($0) ? $0.trimmingCharacters(in:.whitespacesAndNewlines) : nil })
+        credential.set(key.flatMap { LabBuildScope.allowsExternalAI && acceptsKey($0) ? $0.trimmingCharacters(in:.whitespacesAndNewlines) : nil })
     }
     enum Answer:Equatable {
         case box(CGRect), failed(String)
@@ -333,7 +333,7 @@ enum JevBox {
         return .box(CGRect(x:b.left,y:b.top,width:b.right-b.left,height:b.bottom-b.top))
     }
     static func makeRequest(_ images:[CGImage],instruction:String,token:String)->URLRequest? {
-        guard (1...2).contains(images.count),acceptsKey(token) else { return nil }
+        guard LabBuildScope.allowsExternalAI, (1...2).contains(images.count),acceptsKey(token) else { return nil }
         var entries=[String:[String:String]](),state=[String:String]()
         for (i,img) in images.enumerated() {
             // Preserve the aspect ratio and normalized coordinates. Reject crops too thin

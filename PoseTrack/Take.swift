@@ -10,6 +10,9 @@ final class FrameTicket {
 struct CaptureTiming: Codable {
     var requested_start_host_s: Double?
     var first_saved_frame_host_s: Double?
+    var last_saved_frame_host_s: Double?
+    var first_saved_frame_native_s: Double?
+    var last_saved_frame_native_s: Double?
     var first_camera_callback_host_s: Double?
     var first_raw_callback_host_s: Double?
     var raw_callbacks: Int? = 0
@@ -24,12 +27,17 @@ struct CaptureTiming: Codable {
     var writer_queue_drops = 0
     var writer_not_ready_drops = 0
     var camera_drop_reasons = [String:Int]()
+    var diagnostic_capture: DiagnosticCaptureTiming?
 }
+
 
 final class Take {
     // Mutated only on Pipeline's capture queue, then copied when finishing.
     var info: RunInfo
     private var captureTiming: CaptureTiming
+    private let diagnosticMovie: DiagnosticMovieLimit?
+    var diagnosticWindow: DiagnosticCaptureWindow? { diagnosticMovie?.window }
+    private var lastSampleDuration = CMTime.invalid
     private var lastRawCallback: Double?
     private var lastCapturePTS: Double?
     private var lastCaptureCallback: Double?
@@ -56,8 +64,11 @@ final class Take {
 
     init(root: URL, targetFPS: Int, captureFPS: Int, cameraPosition: String, plannedStart: Double? = nil,
          coordinateSpace: String = "normalized_unmirrored_portrait", orientation: String? = nil,
+         diagnosticMovie: DiagnosticMovieLimit? = nil,
          writerQueue: DispatchQueue = DispatchQueue(label:"posetrack.writer",qos:.userInitiated)) throws {
         io = writerQueue
+        self.diagnosticMovie = diagnosticMovie
+        guard diagnosticMovie == nil || diagnosticMovie?.window.start_host_s == plannedStart else { throw TrackError.badCapture }
         let fm = FileManager.default
         try fm.createDirectory(at: root, withIntermediateDirectories: true)
         let now = Date()
@@ -77,15 +88,23 @@ final class Take {
         staging = temp
         destination = final
         captureTiming = CaptureTiming(requested_start_host_s: plannedStart)
+        captureTiming.diagnostic_capture = diagnosticMovie.map { DiagnosticCaptureTiming(window: $0.window) }
         info = RunInfo(camera_position: cameraPosition, start_utc: now, target_pose_fps: targetFPS, requested_capture_fps: captureFPS, width: 0, height: 0)
         info.coordinate_space = coordinateSpace
         info.capture_orientation = orientation
     }
 
-    func prewarm(width: Int,height: Int) {
+    func prewarm(width: Int, height: Int, completion: @escaping (Result<Void, Error>) -> Void = { _ in }) {
         io.async {
-            do { try self.prepareWriter(width:width,height:height) }
-            catch { self.failure = error }
+            do {
+                if let failure = self.failure { throw failure }
+                guard !self.closed else { throw TrackError.badCapture }
+                try self.prepareWriter(width: width, height: height)
+                completion(.success(()))
+            } catch {
+                self.failure = error
+                completion(.failure(error))
+            }
         }
     }
 
@@ -98,10 +117,22 @@ final class Take {
             AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: width, AVVideoHeightKey: height
         ])
         i.expectsMediaDataInRealTime = true
+        if diagnosticMovie != nil {
+            w.movieTimeScale = DiagnosticMovieLimit.timescale
+            i.mediaTimeScale = DiagnosticMovieLimit.timescale
+        }
         guard w.canAdd(i) else { throw TrackError.writer("エンコーダを追加できません。") }
         w.add(i)
         guard w.startWriting() else { throw w.error ?? TrackError.writer("開始できません。") }
         writer = w; input = i; writerWidth = width; writerHeight = height
+    }
+
+    /// Called once per delivered or dropped frame, before video, inference,
+    /// persisted drop counters or observation slots can see it.
+    func admitCapture(host: Double?, observations: CaptureObservationTap?) -> Bool {
+        guard let position = captureTiming.diagnostic_capture?.classify(host) else { return true }
+        if position == .unmapped { observations?.noteUnmappedDiagnosticTimestamp() }
+        return position == .inside
     }
 
     func noteRawCallback(host: Double) {
@@ -123,6 +154,8 @@ final class Take {
     }
 
     func offerVideo(_ sample: CMSampleBuffer, pts: CMTime, width: Int, height: Int, hostPTS: Double?, callbackHost: Double) -> FrameTicket? {
+        if let diagnosticMovie,
+           diagnosticMovie.window.position(of: hostPTS) != .inside || !diagnosticMovie.admits(pts) { return nil }
         info.camera_frames += 1
         if captureTiming.first_camera_callback_host_s == nil { captureTiming.first_camera_callback_host_s = callbackHost }
         if let prior = lastCaptureCallback { captureTiming.max_capture_callback_gap_ms = max(captureTiming.max_capture_callback_gap_ms,(callbackHost-prior)*1000) }
@@ -159,10 +192,14 @@ final class Take {
         if firstPTS == nil {
             firstPTS = pts
             writerTiming.first_saved_frame_host_s = hostPTS
+            writerTiming.first_saved_frame_native_s = pts.seconds
             writerTiming.first_append_wall_ms = elapsed
         }
         if let prior = lastPTS { writerTiming.max_saved_pts_gap_ms = max(writerTiming.max_saved_pts_gap_ms,CMTimeSubtract(pts,prior).seconds*1000) }
         lastPTS = pts
+        if diagnosticMovie != nil { lastSampleDuration = sample.duration }
+        writerTiming.last_saved_frame_host_s = hostPTS
+        writerTiming.last_saved_frame_native_s = pts.seconds
         let ms = Int((CMTimeSubtract(pts,firstPTS!).seconds*1000).rounded())
         ticket.videoMS = ms
         lastVideoMS = ms
@@ -190,7 +227,12 @@ final class Take {
             if let failure = self.failure { self.removeStaging(); complete(.failure(failure)); return }
             guard let writer = self.writer, let input = self.input, self.acceptedFrames > 0 else {
                 self.removeStaging()
-                complete(.failure(TrackError.noFrames)); return
+                if (baseTiming.diagnostic_capture?.rejected_unmapped ?? 0) > 0 {
+                    complete(.failure(TrackError.writer("診断フレームの捕捉時刻を変換できず、動画を保存できませんでした。")))
+                } else {
+                    complete(.failure(TrackError.noFrames))
+                }
+                return
             }
             var final = RunInfo(camera_position:base.camera_position,start_utc:base.start_utc,
                                 target_pose_fps:base.target_pose_fps,requested_capture_fps:base.requested_capture_fps,
@@ -203,11 +245,24 @@ final class Take {
             final.capture_orientation = base.capture_orientation
             var timing = baseTiming
             timing.first_saved_frame_host_s = self.writerTiming.first_saved_frame_host_s
+            timing.last_saved_frame_host_s = self.writerTiming.last_saved_frame_host_s
+            timing.first_saved_frame_native_s = self.writerTiming.first_saved_frame_native_s
+            timing.last_saved_frame_native_s = self.writerTiming.last_saved_frame_native_s
             timing.writer_prepare_wall_ms = self.writerTiming.writer_prepare_wall_ms
             timing.first_append_wall_ms = self.writerTiming.first_append_wall_ms
             timing.max_append_wall_ms = self.writerTiming.max_append_wall_ms
             timing.max_saved_pts_gap_ms = self.writerTiming.max_saved_pts_gap_ms
             timing.writer_not_ready_drops = self.writerTiming.writer_not_ready_drops
+            if let diagnosticMovie = self.diagnosticMovie {
+                guard let firstPTS = self.firstPTS, let lastPTS = self.lastPTS,
+                      let end = diagnosticMovie.end(first: firstPTS, last: lastPTS, lastDuration: self.lastSampleDuration) else {
+                    self.removeStaging()
+                    complete(.failure(TrackError.writer("診断動画の終了位置を確定できませんでした。")))
+                    return
+                }
+                writer.endSession(atSourceTime: end)
+                timing.diagnostic_capture?.movie_session_end_native_s = end.seconds
+            }
             final.capture_timing = timing
             let manifest = final
             input.markAsFinished()

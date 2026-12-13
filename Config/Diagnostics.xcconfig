@@ -1,0 +1,10 @@
+// Compile/link only. Signing and installation require a separate explicit decision.
+PRODUCT_BUNDLE_IDENTIFIER = net.posetrack.device.diagnostics
+PRODUCT_NAME = PoseTrackDiagnostics
+INFOPLIST_KEY_CFBundleDisplayName = PoseTrack Diagnostics
+INFOPLIST_FILE = PoseTrack/DiagnosticsInfo.plist
+SWIFT_ACTIVE_COMPILATION_CONDITIONS = $(inherited) POSE_DIAGNOSTICS_BUILD
+CODE_SIGNING_ALLOWED = NO
+CODE_SIGNING_REQUIRED = NO
+CODE_SIGN_IDENTITY =
+OTHER_LDFLAGS = $(inherited) -Wl,-no_adhoc_codesign

@@ -87,6 +87,10 @@ struct Studio: View {
     @Environment(\.scenePhase) private var phase
     @Environment(\.verticalSizeClass) private var verticalSizeClass
     @State private var showRuns = false
+    @State private var pendingRunDeletion: URL?
+    @State private var showRunDeletion = false
+    @State private var showDiagnostics = false
+    @StateObject private var diagnostics = CaptureDiagnosticsModel()
     @State private var showLab = false
     @StateObject private var lab = PhoneLab()
 
@@ -94,14 +98,21 @@ struct Studio: View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("PoseTrack").font(.title2.bold())
+                    Text(LabBuildScope.diagnostics ? "PoseTrack Diagnostics" : "PoseTrack").font(.title2.bold())
                     Text("BLAZEPOSE · DEVICE LAB").font(.caption2.monospaced()).foregroundStyle(.mint)
                 }
                 Spacer()
                 Button("Mac連携") { lab.pipeline = tracker; showLab = true }.font(.caption)
+                Button { showDiagnostics = true } label: {
+                    Image(systemName: "waveform.path").accessibilityLabel("ローカル観測ログ")
+                }.accessibilityIdentifier("localDiagnostics")
                 Button { showRuns = true } label: {
                     Label("記録", systemImage: "folder").font(.subheadline)
                 }.accessibilityIdentifier("runs")
+            }
+
+            if let warning = diagnostics.warning {
+                Text(warning).font(.footnote).foregroundStyle(.orange)
             }
 
             if verticalSizeClass == .compact && UIDevice.current.userInterfaceIdiom == .phone {
@@ -119,7 +130,10 @@ struct Studio: View {
         .background(CaptureWindowOrientationReader(changed:tracker.updateInterfaceOrientation).allowsHitTesting(false))
         .preferredColorScheme(.dark)
         .onAppear {
+            diagnostics.onDiscard = { [weak lab] lease in lab?.cancelDiagnosticsTransfer(lease) }
+            diagnostics.onEnded = { [weak lab] result in lab?.sendSealedDiagnostics(result) }
             lab.pipeline = tracker
+            lab.diagnostics = diagnostics
             lab.setForeground(phase == .active)
         }
         .onChange(of: phase) { _, next in
@@ -128,6 +142,7 @@ struct Studio: View {
         }
         .sheet(isPresented: $showLab) { PhoneLabView(lab: lab, pipeline: tracker) }
         .sheet(isPresented: $showRuns) { runs }
+        .sheet(isPresented: $showDiagnostics) { CaptureDiagnosticsSheet(model: diagnostics, pipeline: tracker) }
         .alert("PoseTrack", isPresented: Binding(get: { tracker.error != nil }, set: { if !$0 { tracker.error = nil } })) {
             Button("閉じる", role: .cancel) { tracker.error = nil }
         } message: { Text(tracker.error ?? "") }
@@ -235,10 +250,17 @@ struct Studio: View {
                         ShareLink(item: run.appendingPathComponent("video.mov")) { Label("動画", systemImage: "film") }
                         ShareLink(item: run.appendingPathComponent("landmarks.ndjson")) { Label("関節座標", systemImage: "point.3.connected.trianglepath.dotted") }
                         ShareLink(item: run.appendingPathComponent("run.json")) { Label("計測情報", systemImage: "list.bullet.rectangle") }
+                        Button("この録画を削除", role: .destructive) { pendingRunDeletion = run; showRunDeletion = true }
+                            .disabled(tracker.recording || tracker.saving)
                     }
                 }
             }.navigationTitle("記録")
                 .toolbar { Button("閉じる") { showRuns = false } }
+                .confirmationDialog("この録画の動画と計測情報を端末から削除しますか？", isPresented: $showRunDeletion,
+                                    titleVisibility: .visible, presenting: pendingRunDeletion) { run in
+                    Button("この録画を削除", role: .destructive) { tracker.discardRun(run); pendingRunDeletion = nil }
+                    Button("キャンセル", role: .cancel) { pendingRunDeletion = nil }
+                } message: { _ in Text("ローカル観測ログとMacのコピーは別に残ります。") }
         }
     }
 }

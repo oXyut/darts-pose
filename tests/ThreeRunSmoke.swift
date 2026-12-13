@@ -9,6 +9,8 @@ import Foundation
         run.confirm(.tablet,id:id)
         precondition(run.confirmed.isEmpty)
         run.arm(.tablet,id:id)
+        precondition(!run.commit(now:9,connected:all))
+        run.macPrepared = true
         precondition(!run.commit(now:9,connected:[.phone]))
         precondition(!run.commit(now:9.9,connected:all))
         precondition(run.commit(now:9,connected:all))

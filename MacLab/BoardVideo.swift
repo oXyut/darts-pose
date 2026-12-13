@@ -23,6 +23,7 @@ final class BoardFeed: NSObject, ObservableObject, AVCaptureVideoDataOutputSampl
     private var lastImpact = -Double.infinity
     private var impactBusy=false
     weak var session: AVCaptureSession?
+    var onSample: ((CMSampleBuffer) -> Void)?
 
     override init() {
         super.init()
@@ -59,6 +60,7 @@ final class BoardFeed: NSObject, ObservableObject, AVCaptureVideoDataOutputSampl
         }
     }
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
+        onSample?(sampleBuffer)
         guard active, let seconds=LabClock.captureHostTime(sampleBuffer.presentationTimeStamp,clock:session?.synchronizationClock),
               let p=CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         let full=CIImage(cvPixelBuffer:p)
