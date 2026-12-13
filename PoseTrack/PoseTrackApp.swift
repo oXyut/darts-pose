@@ -87,6 +87,8 @@ struct Studio: View {
     @Environment(\.scenePhase) private var phase
     @Environment(\.verticalSizeClass) private var verticalSizeClass
     @State private var showRuns = false
+    @State private var showDiagnostics = false
+    @StateObject private var diagnostics = CaptureDiagnosticsModel()
     @State private var showLab = false
     @StateObject private var lab = PhoneLab()
 
@@ -99,9 +101,16 @@ struct Studio: View {
                 }
                 Spacer()
                 Button("Mac連携") { lab.pipeline = tracker; showLab = true }.font(.caption)
+                Button { showDiagnostics = true } label: {
+                    Image(systemName: "waveform.path").accessibilityLabel("ローカル観測ログ")
+                }.accessibilityIdentifier("localDiagnostics")
                 Button { showRuns = true } label: {
                     Label("記録", systemImage: "folder").font(.subheadline)
                 }.accessibilityIdentifier("runs")
+            }
+
+            if let warning = diagnostics.warning {
+                Text(warning).font(.footnote).foregroundStyle(.orange)
             }
 
             if verticalSizeClass == .compact && UIDevice.current.userInterfaceIdiom == .phone {
@@ -128,6 +137,7 @@ struct Studio: View {
         }
         .sheet(isPresented: $showLab) { PhoneLabView(lab: lab, pipeline: tracker) }
         .sheet(isPresented: $showRuns) { runs }
+        .sheet(isPresented: $showDiagnostics) { CaptureDiagnosticsSheet(model: diagnostics, pipeline: tracker) }
         .alert("PoseTrack", isPresented: Binding(get: { tracker.error != nil }, set: { if !$0 { tracker.error = nil } })) {
             Button("閉じる", role: .cancel) { tracker.error = nil }
         } message: { Text(tracker.error ?? "") }
