@@ -93,6 +93,12 @@ enum BoardDistanceValidation {
             self.distanceErrorBoundMM = validatedDistanceErrorBoundMM
             self.projectionSign = projectionSign
         }
+
+        func matches(_ calibration: BoardCalibration) -> Bool {
+            calibration.map.h == map.h && calibration.diameterMM / 2 == scaleMM
+                && calibration.landmarks.count > 4
+                && map.transform(calibration.landmarks[4]) == bullCenter
+        }
     }
 
     enum CalibrationState {
