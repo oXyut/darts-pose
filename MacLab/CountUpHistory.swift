@@ -2,6 +2,21 @@ import Foundation
 
 /// Local JSON snapshots. Raw source batches and alternate feature revisions use ObservationArchive.
 struct CountUpHistory {
+    struct ScoreRow: Codable, Equatable {
+        let position: CountUpCore.Position
+        let points: Int
+    }
+
+    struct LiveEvidence: Codable, Equatable {
+        let end: String
+        let independentlyAgreed: Bool
+        let referenceSource: String
+        let reference: [ScoreRow]
+        let rawBatchIDs: [UUID]
+        let originalsCoverAllViews: Bool
+        let captureFilesComplete: Bool
+    }
+
     struct Game: Codable, Equatable {
         let schemaVersion: Int
         let gameID: UUID
@@ -13,6 +28,11 @@ struct CountUpHistory {
         let comparisonRecords: [CoachingEvidence.Throw]
         let reportedFinalTotal: Int?
         let reconciledTotal: Int?
+        let live: LiveEvidence?
+
+        var eligibleForCoaching: Bool {
+            reconciledTotal != nil && (live?.originalsCoverAllViews ?? true)
+        }
     }
 
     struct Presentation: Codable, Equatable {
@@ -24,7 +44,7 @@ struct CountUpHistory {
         let playerID: String
     }
 
-    enum Provenance: String, Codable { case independentlyObserved, synthetic }
+    enum Provenance: String, Codable { case independentlyObserved, synthetic, appReported }
 
     enum Channel: String { case screen, audio }
 
@@ -49,14 +69,15 @@ struct CountUpHistory {
     // Save occurs only after observed Finish. A partial Finish remains inspectable with
     // its missing positions and unresolved source events and is excluded from comparison.
     @discardableResult
-    func save(_ session: CountUpIntegration) throws -> Game {
-        guard session.score.phase == .finished else { throw CountUpIntegration.Failure.notFinished }
+    func save(_ session: CountUpIntegration, live: LiveEvidence? = nil) throws -> Game {
+        guard session.score.phase == .finished || live != nil else { throw CountUpIntegration.Failure.notFinished }
         let score = session.score
         let game = Game(schemaVersion: 1, gameID: session.gameID, recordingID: session.recordingID,
             configuration: session.configuration, scoreEvents: session.events, scoreRows: score.throwsInOrder,
             measurements: session.measurements.values.sorted { $0.position < $1.position },
             comparisonRecords: session.comparisonRecords.map(\.evidence), reportedFinalTotal: score.reportedFinalTotal,
-            reconciledTotal: score.reportedFinalTotal == nil ? nil : score.reconciledTotal)
+            reconciledTotal: score.reportedFinalTotal == nil || live?.independentlyAgreed == false ? nil : score.reconciledTotal,
+            live: live)
         try archive.store(game, at: gameURL(game.gameID))
         return game
     }

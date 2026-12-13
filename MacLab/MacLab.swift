@@ -67,13 +67,13 @@ final class MacRecorder: NSObject {
             DispatchQueue.main.async { completion(ok) }
         }
     }
-    func start(at url: URL) {
+    func start(at url: URL, mode: LabRecordingMode? = nil) {
         let requested = LabClock.now
         queue.async {
             guard let recording = self.recording, recording.url == url, !recording.stopping else { self.finish(false, url: url); return }
             recording.commit(now: LabClock.now, requested: requested)
-            // Keep the existing 30-second ceiling. A short probe has its own earlier stop.
-            self.queue.asyncAfter(deadline: .now() + 30) { [weak self, weak recording] in
+            let limit = mode == .countUp ? LabRecordingMode.countUpWriterLimitSeconds : 30
+            self.queue.asyncAfter(deadline: .now() + limit) { [weak self, weak recording] in
                 guard let self, let recording, self.recording === recording, !recording.stopping else { return }
                 self.stopOnQueue()
             }

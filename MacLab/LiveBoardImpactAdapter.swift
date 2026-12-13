@@ -83,6 +83,11 @@ struct LiveBoardImpactAdapter {
 
     private var calibration: Calibration?
     private var state: Board.CalibrationState = .expired
+
+    var activeRevision: UUID? {
+        if case .active(let revision) = state { return revision }
+        return nil
+    }
     private var usedRevisions: Set<UUID> = []
     private var candidateIDs: [Double: UUID] = [:]
     private var invalidatedThroughS = -Double.infinity

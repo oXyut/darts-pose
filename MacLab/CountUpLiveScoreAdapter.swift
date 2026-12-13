@@ -55,7 +55,7 @@ struct CountUpLiveScoreAdapter {
     }
 
     private static let observationGap: UInt64 = 700_000_000
-    let gameID: UUID
+    private(set) var gameID: UUID
     private let ocr: CountUpScoreOCR
     private var lastFrameAt: UInt64?
     private var preparedProfile: String?
@@ -85,6 +85,12 @@ struct CountUpLiveScoreAdapter {
 
     /// Stable, readable first-round setup with the verified individual layout.
     var canStart: Bool { preparedProfile != nil && activeProfile == nil }
+
+    mutating func bindPreparedGame(_ gameID: UUID) -> Bool {
+        guard canStart else { return false }
+        self.gameID = gameID
+        return true
+    }
 
     /// `time` is the original frame time on the shared Mac monotonic clock, in nanoseconds.
     /// Frames arriving out of order are ignored.

@@ -254,7 +254,7 @@ struct CountUpIntegration {
     func assess(after position: CountUpCore.Position, prior: [CountUpHistory.Game] = []) throws -> Assessment {
         let current = comparisonRecords.filter { $0.position <= position }.map(\.evidence)
         let compatible = prior.filter {
-            $0.gameID != gameID && $0.configuration == configuration && $0.reconciledTotal != nil
+            $0.gameID != gameID && $0.configuration == configuration && $0.eligibleForCoaching
         }
         let priorRecords = compatible.flatMap(\.comparisonRecords)
         let priorIDs = Set(priorRecords.map(\.gameID))

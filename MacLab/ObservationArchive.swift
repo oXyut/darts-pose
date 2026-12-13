@@ -4,7 +4,7 @@ import Foundation
 /// report omissions; this store does not infer timestamps or validate live quality.
 struct ObservationArchive {
     enum Failure: Error, Equatable { case conflict, invalidInput, unsupportedVersion }
-    enum View: String, Codable { case front, side, board }
+    enum View: String, Codable, Hashable { case front, side, board }
     struct Stream: Codable, Equatable {
         let id: UUID
         let connectionEpoch: UUID

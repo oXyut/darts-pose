@@ -116,6 +116,7 @@ enum CountUpIntegrationSmoke {
         display(.finished(total: 20), at: impactUS + 1_000_000, to: &missing)
         let incomplete = try history.save(missing)
         precondition(incomplete.reconciledTotal == nil && incomplete.scoreRows[0].score.points == nil)
+        try liveEntry(root.appendingPathComponent("live-entry", isDirectory: true), board: board)
         print("Synthetic Count Up: 24 throws, 8 rounds, \(expectedTotal) points, 23 complete measurements, 24 history rows reused")
     }
 
@@ -195,9 +196,16 @@ enum CountUpIntegrationSmoke {
     static func input(_ session: Session, position: Core.Position, impactUS: Int64,
                       calibration: BoardDistanceValidation.ValidatedCalibration, higher: Bool,
                       offBoard: Bool = false, staleSide: Bool = false) -> Session.Snapshot {
-        let scope = Matcher.Scope(gameID: session.gameID, recordingID: session.recordingID)
+        input(scope: .init(gameID: session.gameID, recordingID: session.recordingID), position: position,
+              impactUS: impactUS, calibration: calibration, higher: higher, offBoard: offBoard, staleSide: staleSide,
+              boardEpoch: UUID(), frontEpoch: UUID(), sideEpoch: UUID())
+    }
+
+    static func input(scope: Matcher.Scope, position: Core.Position, impactUS: Int64,
+                      calibration: BoardDistanceValidation.ValidatedCalibration, higher: Bool,
+                      offBoard: Bool = false, staleSide: Bool = false,
+                      boardEpoch: UUID, frontEpoch: UUID, sideEpoch: UUID) -> Session.Snapshot {
         let id = UUID()
-        let boardEpoch = UUID(), frontEpoch = UUID(), sideEpoch = UUID()
         let release = impactUS - 160_000
         let received = impactUS + 100_000
         let cutoff = impactUS + 200_000
@@ -239,5 +247,136 @@ enum CountUpIntegrationSmoke {
                 calibration: calibration, state: .active(revision: calibration.revision))],
             pose: [front.id: pose(.front, frontEpoch), side.id: pose(.side, sideEpoch)],
             receiptCutoff: cutoff, decisionTime: cutoff)
+    }
+}
+
+extension CountUpIntegrationSmoke {
+    static func liveEntry(_ folder: URL, board: BoardDistanceValidation.ValidatedCalibration) throws {
+        typealias Live = CountUpLiveSession
+        let history = CountUpHistory(root: folder)
+        let start: Int64 = 1_000_000
+        let boardID = UUID(), front = UUID(), side = UUID()
+        let connections: [Matcher.Source: Matcher.Connection] = [
+            .board: .init(id: boardID, calibratedFrom: 0), .front: .init(id: front, calibratedFrom: 0),
+            .side: .init(id: side, calibratedFrom: 0)
+        ]
+        let proofRows = [0, 20, 20].enumerated().map { Live.ScoreRow(position: position($0.offset), points: $0.element) }
+        let display = Live.DisplayProof(normalizedSource: "synthetic-parser", referenceSource: "fixture-oracle",
+            normalized: proofRows, reference: proofRows, identifiesGameAndCollection: true)
+        let pose = Live.PoseProof(valid: 8, expected: 8, maximumGapSeconds: 0.04,
+                                 periodSeconds: 1.0 / 30, windowSeconds: 0.25, independentGeometryError: 0.01)
+        let preparation = Live.Preparation(display: display, front: pose, side: pose, boardCalibration: board,
+            connections: connections, clockErrorUS: [.board: 20, .front: 20, .side: 20], preservesOriginals: true,
+            configuration: configuration, flightTimeUS: 100_000...220_000, releaseDetectorValidated: true)
+        func prepared(_ scope: Matcher.Scope) throws -> Live {
+            try .init(scope: scope, preparation: preparation, history: history, storageReady: true, capturedAtUS: start)
+        }
+        precondition(!preparation.problems(nowUS: start, storageReady: false).isEmpty)
+        precondition(!Live.DisplayProof(normalizedSource: "same", referenceSource: "same", normalized: proofRows,
+                                       reference: proofRows, identifiesGameAndCollection: true).passes)
+        precondition(!Live.PoseProof(valid: 6, expected: 8, maximumGapSeconds: 0.04,
+                                     periodSeconds: 1.0 / 30, windowSeconds: 0.25, independentGeometryError: 0.01).passes)
+        let scope = Matcher.Scope(gameID: UUID(), recordingID: UUID())
+        var run = try prepared(scope)
+        try run.receive(.display(.started, eventID: "start", observedAtUS: start), at: start)
+        try run.receive(.originals(originals(.board, boardID, scope)), at: start)
+        try run.receive(.originals(originals(.front, front, scope)), at: start)
+        try run.receive(.originals(originals(.side, side, scope)), at: start)
+        var total = 0
+        var shown = 0
+        for index in 0..<24 {
+            let pos = position(index)
+            let impact = start + Int64(index + 1) * 4_000_000
+            if index == 8 {
+                run.tick(start + 32_000_000)
+                precondition(run.projection.end == nil)
+            }
+            let openingPoints = [0, 20, 20, 20, 0, 20]
+            let points = index < openingPoints.count ? openingPoints[index] : 20
+            total += points
+            let original = input(scope: scope, position: pos, impactUS: impact, calibration: board,
+                higher: index.isMultiple(of: 2), offBoard: index == 0, boardEpoch: boardID, frontEpoch: front, sideEpoch: side)
+            try run.receive(.display(.individual(position: pos, points: points), eventID: "score-\(index)",
+                                     observedAtUS: impact), at: impact)
+            try run.receive(.reference(.init(position: pos, points: points), source: "fixture-oracle"), at: impact)
+            try run.receive(.board(.init(observations: original.observations.filter { $0.kind == .impact },
+                                        evidence: original.board, slots: original.slots)), at: original.receiptCutoff)
+            try run.receive(.pose(.init(observations: original.observations.filter { $0.kind != .impact },
+                                       evidence: original.pose)), at: original.receiptCutoff)
+            try run.receive(.speechOpportunity(safeUntilUS: impact + 3_500_000), at: original.receiptCutoff)
+            try run.receive(.closeMatch(receiptCutoffUS: original.receiptCutoff), at: original.decisionTime)
+            precondition(run.projection.points == points && run.projection.position == pos)
+            if index > 0 {
+                precondition(run.projection.measurement?.complete == true)
+            }
+            if let presentation = run.projection.presentation {
+                shown += 1
+                precondition(run.projection.end == nil && run.projection.speechDeadlineUS != nil)
+                precondition(presentation.advice.screenText.hasSuffix(presentation.advice.audioText))
+                try history.recordFirstExposure((impact + 250_000)...(impact + 250_000),
+                                                channel: .screen, provenance: .synthetic, for: presentation)
+                try history.recordFirstExposure((impact + 300_000)...(impact + 300_000),
+                                                channel: .audio, provenance: .synthetic, for: presentation)
+                try run.receive(.stanceStarted, at: impact + 1_000_000)
+                precondition(run.projection.speechDeadlineUS == nil)
+            }
+            if pos.throwInRound == 3 {
+                for started in [true, false] {
+                    let time = impact + (started ? 1_200_000 : 1_400_000)
+                    try run.receive(.collection(round: pos.round, started: started,
+                        eventID: "collection-\(index)-\(started)", observedAtUS: time), at: time)
+                }
+            }
+        }
+        precondition(shown > 0)
+        let finish = start + 100_000_000
+        try run.receive(.display(.finished(total: total), eventID: "finish", observedAtUS: finish), at: finish)
+        precondition(run.projection.end == .finish)
+        try run.receive(.drained, at: finish + 1)
+        let saved = try run.save()
+        let reloaded = try CountUpHistory(root: folder).game(scope.gameID)
+        precondition(reloaded == saved && reloaded.reconciledTotal == total && reloaded.measurements.count == 24)
+        precondition(reloaded.live?.rawBatchIDs.count == 3 && reloaded.live?.captureFilesComplete == true && run.didDrain)
+        let nextScope = Matcher.Scope(gameID: UUID(), recordingID: UUID())
+        var next = try prepared(nextScope)
+        try next.receive(.display(.started, eventID: "new-start", observedAtUS: start), at: start)
+        let impact = start + 4_000_000
+        let first = position(0)
+        let evidence = input(scope: nextScope, position: first, impactUS: impact, calibration: board,
+                             higher: true, boardEpoch: boardID, frontEpoch: front, sideEpoch: side)
+        try next.receive(.display(.individual(position: first, points: 20), eventID: "next-first", observedAtUS: impact), at: impact)
+        try next.receive(.board(.init(observations: evidence.observations.filter { $0.kind == .impact },
+                                      evidence: evidence.board, slots: evidence.slots)), at: evidence.receiptCutoff)
+        try next.receive(.pose(.init(observations: evidence.observations.filter { $0.kind != .impact },
+                                     evidence: evidence.pose)), at: evidence.receiptCutoff)
+        try next.receive(.closeMatch(receiptCutoffUS: evidence.receiptCutoff), at: evidence.decisionTime)
+        precondition(next.projection.assessment?.priorThrowCount == 24)
+        precondition(next.projection.assessment?.advice?.priorGameIDs == [scope.gameID])
+        precondition(next.projection.presentation == nil)
+        for (index, reason) in [Live.End.operatorStopped, .sourceFailed, .startTimeout, .gameTimeout].enumerated() {
+            var interrupted = try prepared(.init(gameID: UUID(), recordingID: UUID()))
+            if reason == .gameTimeout || index < 2 {
+                try interrupted.receive(.display(.started, eventID: "start", observedAtUS: start), at: start)
+            }
+            switch reason {
+            case .gameTimeout: interrupted.tick(start + Live.gameTimeoutUS)
+            case .startTimeout: interrupted.tick(start + Live.startTimeoutUS)
+            case .sourceFailed: try interrupted.receive(.sourceFailed, at: start + 10)
+            default: interrupted.stop(reason, at: start + 10)
+            }
+            precondition(interrupted.projection.end == reason)
+            let partial = try interrupted.save(captureFilesComplete: false)
+            precondition(partial.reconciledTotal == nil && partial.live?.end == reason.rawValue)
+        }
+        print("Synthetic live entry: 24 throws, 8 rounds, \(total) points, pre-Finish screen/speech dispatch, history and timeouts passed")
+    }
+
+    static func originals(_ view: ObservationArchive.View, _ epoch: UUID, _ scope: Matcher.Scope) -> ObservationArchive.Batch {
+        let stream = ObservationArchive.Stream(id: UUID(), connectionEpoch: epoch, view: view,
+            width: 1920, height: 1080, orientation: "up", mirrored: false, cameraRevision: "fixture",
+            calibrationRevision: "fixture", estimatorRevision: "fixture")
+        return .init(schemaVersion: 1, gameID: scope.gameID, id: UUID(), stream: stream, clocks: [],
+            frames: [.init(sequence: 0, captureSourceSeconds: nil, sourcePTS: nil, sourceTimeScale: nil,
+                           clockID: nil, status: .notCaptured, joints: [])], candidates: [])
     }
 }

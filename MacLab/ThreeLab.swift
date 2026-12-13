@@ -115,6 +115,36 @@ final class ThreeControl: ObservableObject {
 #endif
     private(set) var devices = [AVCaptureDevice]()
     let recorder = MacRecorder()
+    let countUp = CountUpCaptureController()
+    private var isCountUp: Bool { countUp.session != nil }
+    private var countUpAcquisition: CountUpAcquisition?
+    private var analysisRoutes: [LabSlot: CountUpAcquisition.PoseRoute] = [:]
+
+    @discardableResult
+    func installCountUpSources(_ setup: CountUpAcquisition.Setup) -> CountUpAcquisition? {
+        guard !LabBuildScope.diagnostics, state == nil else { return nil }
+        let acquisition = CountUpAcquisition(setup: setup, feed: recorder.boardFeed, history: countUp.history)
+        countUpAcquisition = acquisition
+        installCountUpAdapters(acquisition.adapters())
+        return acquisition
+    }
+
+    func installCountUpAdapters(_ adapters: CountUpLiveAdapters) {
+        guard !LabBuildScope.diagnostics, state == nil else { return }
+        countUp.install(adapters)
+    }
+
+    func verifyCountUp() {
+        let ready = commonCaptureReady && boardSetup != nil && boardSetupCameraID == selectedCameraID
+#if POSE_TRACE_RECEIVER
+        let front: LabSlot = iPadFrontView ? .tablet : .phone
+        let side: LabSlot = iPadFrontView ? .phone : .tablet
+        countUp.verify(commonReady: ready, front: peers[front]?.authenticatedResourceEpoch,
+                       side: peers[side]?.authenticatedResourceEpoch)
+#else
+        countUp.verify(commonReady: false, front: nil, side: nil)
+#endif
+    }
     private let peers = Dictionary(uniqueKeysWithValues: LabSlot.allCases.map { ($0, LabPeer()) })
     private let trustReader=DispatchQueue(label:"three-lab.keychain")
     private var rememberedKeys:[LabSlot:String] = [:]
@@ -166,6 +196,8 @@ final class ThreeControl: ObservableObject {
     var canStop: Bool { state != nil && !stopping }
 
     init() {
+        countUp.onStop = { [weak self] in self?.stop(reason: $0) }
+        countUp.onDrain = { [weak self] in self?.completeIfReady() }
         refreshDevices()
         for (slot, peer) in peers {
             peer.onReady = { [weak self, weak peer] ready in
@@ -191,12 +223,19 @@ final class ThreeControl: ObservableObject {
                     self.sourceReadiness.invalidate(slot.rawValue)
 #endif
                     self.codes.removeValue(forKey: slot)
-                    if self.state != nil { self.stop() }
+                    if self.state != nil { self.stop(reason: .sourceFailed) }
                     self.status = slot.title + "との接続が切れました。端末の保存は独立しています。"
                     if self.remembered.contains(slot) { self.waitForRemembered(slot) }
                 }
             }
             peer.onMessage = { [weak self] in self?.message($0, from: slot) }
+#if POSE_LIVE_ANALYSIS
+            peer.onLivePoseAnalysis = { [weak self] packet, time in
+                guard let self, self.isCountUp, self.connected.contains(slot), let route = self.analysisRoutes[slot],
+                      route.connection == self.peers[slot]?.authenticatedResourceEpoch else { return }
+                self.countUpAcquisition?.ingest(packet, route: route, arrivedAt: time)
+            }
+#endif
             peer.onPreview = { [weak self] in self?.picture($0, from: slot) }
             peer.onFile = { [weak self] in self?.file($0, at: $1, from: slot) }
 #if POSE_TRACE_RECEIVER
@@ -230,8 +269,11 @@ final class ThreeControl: ObservableObject {
             self.awaitingMac = nil
             guard self.state != nil else { return }
             self.state?.macSaved = ok
-            if ok { self.completeIfReady() }
-            else { self.stop(); self.status = "Mac保存に失敗。モバイルの保存済みデータは残ります。" }
+            if ok {
+                if self.isCountUp && !self.stopping { self.stop(reason: .captureFailed) }
+                self.completeIfReady()
+            }
+            else { self.stop(reason: .captureFailed); self.status = "Mac保存に失敗。モバイルの保存済みデータは残ります。" }
         }
 #if POSE_TRACE_RECEIVER
         pollSourceReadiness()
@@ -366,6 +408,10 @@ final class ThreeControl: ObservableObject {
 #endif
         guard state?.id == id else { return }
         if m.kind == "armed", offered.contains(slot) {
+            if isCountUp && m.recordingMode != .countUp {
+                abort(slot.title + "がカウントアップ収録に対応していません。")
+                return
+            }
 #if POSE_TRACE_RECEIVER
             if let expected = expectedTraceConsents[slot], !expected.acceptsReservedArm(m, session: id, slot: slot.rawValue) {
                 abort(slot.title + "の今回の観測保存枠を確認できず中止しました"); return
@@ -376,7 +422,7 @@ final class ThreeControl: ObservableObject {
         if m.kind == "committed" { state?.confirm(slot, id:id) }
         if m.kind == "rejected" || m.kind == "failed" {
             if !recording { abort("準備できない端末があるため開始しませんでした") }
-            else { stop(); status = slot.title + "が収録を完了できませんでした。保存できたファイルは残します。" }
+            else { stop(reason: .captureFailed); status = slot.title + "が収録を完了できませんでした。保存できたファイルは残します。" }
         }
     }
 
@@ -392,6 +438,7 @@ final class ThreeControl: ObservableObject {
     }
 
     func begin(cameraID: String, purpose: ThreeCapturePurpose = .measurement) {
+        if purpose == .countUp { verifyCountUp() }
 #if POSE_TRACE_RECEIVER
         let macOptIn = saveNextDiagnostics
         let sourcesConfirmed = sourcesReady
@@ -404,17 +451,18 @@ final class ThreeControl: ObservableObject {
               purpose.mayStart(commonReady: commonCaptureReady,
                 boardReady: boardSetup != nil && boardSetupCameraID == selectedCameraID,
                 diagnosticsBuild: LabBuildScope.diagnostics, macObservationOptIn: macOptIn,
-                sourcesReady: sourcesConfirmed) else {
+                sourcesReady: sourcesConfirmed, countUpReady: countUp.ready) else {
             status = "収録の準備が揃っていません。カメラ、接続、時計差、保存許可を確認してください。";return
         }
         let id = UUID(), due = LabClock.now + 4.3
+        let mode: LabRecordingMode? = purpose == .countUp ? .countUp : nil
         let recordingRoot = purpose.recordingRoot(documents: LabBuildScope.documentsDirectory,
             applicationSupport: LabBuildScope.applicationSupportDirectory)
         let folder = recordingRoot.appendingPathComponent(id.uuidString)
         let manifest = Manifest(session_id:id,mac_requested_start_host_s:due,
             clocks: Dictionary(uniqueKeysWithValues:clocks.map { ($0.key.rawValue,$0.value) }),
             board_camera: devices.first(where: { $0.uniqueID == cameraID })?.localizedName ?? "selected",
-            board_calibration: purpose == .measurement ? boardSetup : nil,
+            board_calibration: purpose == .observationDiagnostics ? nil : boardSetup,
             capture_purpose: purpose == .measurement ? nil : purpose.rawValue,
             diagnostic_duration_s: purpose.automaticStopSeconds)
         do {
@@ -424,6 +472,7 @@ final class ThreeControl: ObservableObject {
             try FileManager.default.createDirectory(at:folder,withIntermediateDirectories:true,attributes:[.posixPermissions:0o700])
             let encoder = JSONEncoder(); encoder.outputFormatting = [.prettyPrinted,.sortedKeys]
             try encoder.encode(manifest).write(to:folder.appendingPathComponent("three-sync-request.json"),options:.atomic)
+            if mode == .countUp { try countUp.prepareRun(id: id, due: due) }
         } catch { status = "収録フォルダを作成できませんでした"; return }
         liveSamples=[:];livePoseReceipts=0;liveOrigin=due
         state = .init(id:id,due:due); directory = folder; images = [:]; received = []; offered = []
@@ -439,10 +488,27 @@ final class ThreeControl: ObservableObject {
             return
         }
         for slot in LabSlot.allCases {
+            if mode == .countUp {
+#if POSE_TRACE_RECEIVER
+                guard let connection = peers[slot]?.authenticatedResourceEpoch else {
+                    abort("姿勢の接続区間を確認できませんでした。")
+                    return
+                }
+                let front = (slot == .tablet) == iPadFrontView
+                analysisRoutes[slot] = .init(stream: UUID(), view: front ? .front : .side, connection: connection)
+#else
+                abort("姿勢の接続区間を確認できませんでした。")
+                return
+#endif
+            }
+            let route = analysisRoutes[slot]
             guard let clock = clocks[slot],
-                  peers[slot]?.send(.init(kind:"start-prepare",id:id,a:due+clock.remote_minus_mac_s,tracePreparation:diagnostics[slot])) == true
+                  peers[slot]?.send(.init(kind:"start-prepare", id:id, a:due+clock.remote_minus_mac_s,
+                    tracePreparation:diagnostics[slot], recordingMode: mode, analysisView: route?.view.rawValue,
+                    analysisStream: route?.stream, analysisConnection: route?.connection)) == true
             else { abort("準備指示を送れなかったため中止"); return }
             offered.insert(slot)
+            if mode == .countUp { peers[slot]?.countUpMediaRun = id }
         }
         let movie = folder.appendingPathComponent("mac.mov")
         recorder.prepareRecording(at: movie, requestedStart: due) { [weak self] ok in
@@ -470,8 +536,14 @@ final class ThreeControl: ObservableObject {
             self.recording = true
             let movie = folder.appendingPathComponent("mac.mov")
             self.awaitingMac = movie
-            self.recorder.start(at:movie)
-            self.status = purpose == .observationDiagnostics ? "観測ログの診断収録中 · 4秒で自動停止" : "3台を収録中 · 最長30秒"
+            self.recorder.start(at:movie, mode: mode)
+            switch purpose {
+            case .observationDiagnostics: self.status = "観測ログの診断収録中 · 4秒で自動停止"
+            case .measurement: self.status = "3台を収録中 · 最長30秒"
+            case .countUp:
+                self.status = "3台でカウントアップを収録中"
+                self.countUp.start()
+            }
         }
         if let duration = purpose.automaticStopSeconds {
             DispatchQueue.main.asyncAfter(deadline: .now() + max(0, due - LabClock.now) + duration) {
@@ -479,6 +551,7 @@ final class ThreeControl: ObservableObject {
                 self.stop()
             }
         }
+        guard purpose != .countUp else { return }
         DispatchQueue.main.asyncAfter(deadline:.now()+96) {
             guard self.sequence == id, self.state?.id == id else { return }
             self.stop(); self.state = nil
@@ -486,10 +559,17 @@ final class ThreeControl: ObservableObject {
         }
     }
 
-    func stop() {
+    func stop(reason: CountUpLiveSession.End = .operatorStopped) {
         guard let id = state?.id, !stopping else { return }
         if !recording { abort("開始前に中止しました"); return }
         stopping = true
+        if isCountUp {
+            countUp.stop(reason)
+            DispatchQueue.main.asyncAfter(deadline: .now() + CountUpLiveSession.recoverySeconds) { [weak self] in
+                guard let self, self.state?.id == id else { return }
+                self.recoverCountUp(timedOut: true)
+            }
+        }
         recorder.stop()
         for slot in offered { peers[slot]?.send(.init(kind:"stop",id:id)) }
         status = "保存と転送を待っています"
@@ -503,6 +583,11 @@ final class ThreeControl: ObservableObject {
         expectedTraceConsents = [:]
 #endif
         if let directory { recorder.cancelPreparation(at: directory.appendingPathComponent("mac.mov")) }
+        if isCountUp {
+            countUp.abort()
+            analysisRoutes.removeAll()
+            for peer in peers.values { peer.countUpMediaRun = nil }
+        }
         state = nil; stopping = false; recording = false; status = reason
     }
 
@@ -510,7 +595,8 @@ final class ThreeControl: ObservableObject {
         guard let job = state, let folder = directory, connected.contains(slot),
               let file = job.destination(for:name,from:slot),
               let bytes = try? source.resourceValues(forKeys:[.fileSizeKey]).fileSize,
-              bytes > 0, bytes <= (file.hasSuffix(".mov") ? 512_000_000 : 12_000_000)
+              bytes > 0, Int64(bytes) <= (isCountUp ? LabRecordingMode.countUpMediaLimit(file) :
+                  (file.hasSuffix(".mov") ? 512_000_000 : 12_000_000))
         else { return }
         do {
             try FileManager.default.copyItem(at:source,to:folder.appendingPathComponent(file))
@@ -522,8 +608,22 @@ final class ThreeControl: ObservableObject {
 
     private func completeIfReady() {
         guard state?.complete == true else { return }
+        if isCountUp {
+            if countUp.session?.didDrain == true { recoverCountUp(timedOut: false) }
+            return
+        }
         state = nil; stopping = false; recording = false
         status = "3台のファイルを保存済み。映像の同期精度は未判定です。"
+    }
+
+    private func recoverCountUp(timedOut: Bool) {
+        let saved = countUp.recover(captureFilesComplete: state?.complete == true)
+        analysisRoutes.removeAll()
+        for peer in peers.values { peer.countUpMediaRun = nil }
+        state = nil; stopping = false; recording = false
+        if !saved { status = "ゲーム履歴を保存できませんでした。受信済みファイルは収録フォルダにあります。" }
+        else if timedOut { status = "回収時間切れ。受信済みの記録を保存しました。" }
+        else { status = "3台の記録とゲーム履歴を保存しました。" }
     }
 
     private func picture(_ jpeg: Data, from slot: LabSlot) {
@@ -739,6 +839,10 @@ struct ThreeLabView: View {
             Text(lab.boardSetup == nil ? "録画前：盤面カメラを準備し、［盤面を補正…］で確認してください。" : "盤面補正済み。カメラやボードを動かしたら補正し直してください。")
                 .font(.callout)
             Text(lab.status)
+            if !LabBuildScope.diagnostics {
+                CountUpControls(controller: lab.countUp, busy: lab.state != nil,
+                    verify: { lab.verifyCountUp() }, start: { lab.begin(cameraID: selected, purpose: .countUp) })
+            }
             Text("着弾の自動候補は試験版。投球への記録・骨格照合は手動。iPadの完全なバックグラウンド撮影には非対応。").font(.footnote).foregroundStyle(.secondary)
             Spacer()
         }.padding(24)

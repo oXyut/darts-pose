@@ -69,6 +69,17 @@ struct LabWriterPreparation {
 }
 
 
+enum LabRecordingMode: String, Codable, Equatable {
+    case countUp
+
+    // The Mac requests stop at 12 minutes; each writer also has its own watchdog.
+    static let countUpWriterLimitSeconds: Double = 750
+
+    static func countUpMediaLimit(_ name: String) -> Int64 {
+        name.hasSuffix(".mov") ? 2_000_000_000 : 256_000_000
+    }
+}
+
 struct LabMessage: Codable {
     var kind: String
     var id: UUID? = nil
@@ -84,6 +95,10 @@ struct LabMessage: Codable {
     var tracePreparation: LabTraceConsent? = nil
     var sourceReadiness: LabSourceReadiness? = nil
     var observationReserved: Bool? = nil
+    var recordingMode: LabRecordingMode? = nil
+    var analysisView: String? = nil
+    var analysisStream: UUID? = nil
+    var analysisConnection: UUID? = nil
 }
 
 /// Read-only snapshot of choices made on the source. It never grants consent.
@@ -804,6 +819,25 @@ final class LabPeer: NSObject, MCSessionDelegate, MCNearbyServiceAdvertiserDeleg
         guard let peer else { return false }
         return send(message, to: peer)
     }
+#if POSE_LIVE_ANALYSIS
+    var onLivePoseAnalysis: ((LivePoseStream.Packet, Double) -> Void)?
+
+    @discardableResult
+    func sendLivePoseAnalysis(_ packet: LivePoseStream.Packet) -> Bool {
+        guard !LabBuildScope.diagnostics, !isHost, let peer, let bytes = LivePoseStream.encode(packet) else { return false }
+        do {
+            switch packet {
+            case .setup: try link.send(bytes, toPeers: [peer], with: .reliable)
+            case .frame: try link.send(bytes, toPeers: [peer], with: .unreliable)
+            }
+            return true
+        } catch {
+            return false
+        }
+    }
+
+#endif
+
     func sendLivePose(_ packet:LabMessage) {
         guard !isHost,let peer,let bytes=try? JSONEncoder().encode(packet),bytes.count<=2048 else { return }
         try? link.send(bytes,toPeers:[peer],with:.unreliable)
@@ -818,6 +852,9 @@ final class LabPeer: NSObject, MCSessionDelegate, MCNearbyServiceAdvertiserDeleg
         packet.append(jpeg)
         try? link.send(packet, toPeers: [peer], with: .unreliable)
     }
+    /// Set only for the authenticated, armed Count Up take on the Mac.
+    var countUpMediaRun: UUID?
+
     func share(_ url: URL, name: String) {
         guard let peer else { return }
         link.sendResource(at: url, withName: name, toPeer: peer) { [weak self] error in
@@ -895,6 +932,17 @@ final class LabPeer: NSObject, MCSessionDelegate, MCNearbyServiceAdvertiserDeleg
         }
     }
     func session(_ session: MCSession, didReceive data: Data, fromPeer p: MCPeerID) {
+#if POSE_LIVE_ANALYSIS
+        if LivePoseStream.recognizes(data) {
+            let arrived = LabClock.now
+            guard !LabBuildScope.diagnostics, let packet = LivePoseStream.decode(data) else { return }
+            DispatchQueue.main.async {
+                guard session === self.link, self.isHost, self.peer == p else { return }
+                self.onLivePoseAnalysis?(packet, arrived)
+            }
+            return
+        }
+#endif
         if data.starts(with: Self.previewMagic) {
             guard data.count > Self.previewMagic.count, data.count <= Self.previewLimit + Self.previewMagic.count else { return }
             DispatchQueue.main.async {
@@ -978,7 +1026,14 @@ final class LabPeer: NSObject, MCSessionDelegate, MCNearbyServiceAdvertiserDeleg
     func session(_ session: MCSession, didStartReceivingResourceWithName n: String, fromPeer p: MCPeerID, with progress: Progress) {
         if LabResourceRoute.isReservedTrace(n) { progress.cancel(); return }
         DispatchQueue.main.async {
-            guard session === self.link, self.isHost, self.peer == p, progress.totalUnitCount <= 512_000_000 else { progress.cancel(); return }
+            let countUp = self.countUpMediaRun.map { id in
+                ["video.mov", "landmarks.ndjson", "run.json"].contains { n == "\(id.uuidString)-\($0)" }
+            } == true
+            let limit: Int64 = countUp ? LabRecordingMode.countUpMediaLimit(n) : 512_000_000
+            guard session === self.link, self.isHost, self.peer == p, progress.totalUnitCount <= limit else {
+                progress.cancel()
+                return
+            }
         }
     }
     func session(_ session: MCSession, didFinishReceivingResourceWithName n: String, fromPeer p: MCPeerID, at localURL: URL?, withError error: Error?) {

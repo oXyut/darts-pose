@@ -10,6 +10,8 @@
         D03400000000000000000001 /* LocalRecordingStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = D03400000000000000000002 /* LocalRecordingStore.swift */; };
 		A00000000000000000000010 /* PoseTrackApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000008 /* PoseTrackApp.swift */; };
 		A00000000000000000000011 /* Pipeline.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000009 /* Pipeline.swift */; };
+		D02900000000000000000001 /* LivePoseStream.swift in Sources */ = {isa = PBXBuildFile; fileRef = D02900000000000000000003 /* LivePoseStream.swift */; };
+		D02900000000000000000002 /* LivePosePipelineTap.swift in Sources */ = {isa = PBXBuildFile; fileRef = D02900000000000000000004 /* LivePosePipelineTap.swift */; };
 		A00000000000000000000089 /* CaptureObservationTap.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000088 /* CaptureObservationTap.swift */; };
 		A00000000000000000000124 /* CaptureTraceAssembler.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000114 /* CaptureTraceAssembler.swift */; };
 		A00000000000000000000123 /* CaptureTraceArchive.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000113 /* CaptureTraceArchive.swift */; };
@@ -29,6 +31,8 @@
 		A00000000000000000000006 /* PoseTrack.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = PoseTrack.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		A00000000000000000000008 /* PoseTrackApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PoseTrackApp.swift; sourceTree = "<group>"; };
 		A00000000000000000000009 /* Pipeline.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Pipeline.swift; sourceTree = "<group>"; };
+		D02900000000000000000003 /* LivePoseStream.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LivePoseStream.swift; sourceTree = "<group>"; };
+		D02900000000000000000004 /* LivePosePipelineTap.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LivePosePipelineTap.swift; sourceTree = "<group>"; };
 		A00000000000000000000088 /* CaptureObservationTap.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CaptureObservationTap.swift; sourceTree = "<group>"; };
 		A00000000000000000000114 /* CaptureTraceAssembler.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "../MacLab/CaptureTraceAssembler.swift"; sourceTree = "<group>"; };
 		A00000000000000000000113 /* CaptureTraceArchive.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "../MacLab/CaptureTraceArchive.swift"; sourceTree = "<group>"; };
@@ -69,6 +73,8 @@
 			children = (
 				A00000000000000000000008 /* PoseTrackApp.swift */,
 				A00000000000000000000009 /* Pipeline.swift */,
+				D02900000000000000000003 /* LivePoseStream.swift */,
+				D02900000000000000000004 /* LivePosePipelineTap.swift */,
 				A00000000000000000000088 /* CaptureObservationTap.swift */,
 				A00000000000000000000114 /* CaptureTraceAssembler.swift */,
 				A00000000000000000000113 /* CaptureTraceArchive.swift */,
@@ -165,6 +171,8 @@
 			files = (
 				A00000000000000000000010 /* PoseTrackApp.swift in Sources */,
 				A00000000000000000000011 /* Pipeline.swift in Sources */,
+				D02900000000000000000001 /* LivePoseStream.swift in Sources */,
+				D02900000000000000000002 /* LivePosePipelineTap.swift in Sources */,
 				A00000000000000000000089 /* CaptureObservationTap.swift in Sources */,
 				A00000000000000000000124 /* CaptureTraceAssembler.swift in Sources */,
 				A00000000000000000000123 /* CaptureTraceArchive.swift in Sources */,
@@ -222,6 +230,7 @@
 				);
 				MARKETING_VERSION = 0.1.0;
 				PRODUCT_BUNDLE_IDENTIFIER = net.posetrack.device.threeview;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) POSE_LIVE_ANALYSIS";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SUPPORTED_PLATFORMS = iphoneos;
 				TARGETED_DEVICE_FAMILY = "1,2";
@@ -249,6 +258,7 @@
 				);
 				MARKETING_VERSION = 0.1.0;
 				PRODUCT_BUNDLE_IDENTIFIER = net.posetrack.device.threeview;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) POSE_LIVE_ANALYSIS";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SUPPORTED_PLATFORMS = iphoneos;
 				TARGETED_DEVICE_FAMILY = "1,2";
