@@ -167,3 +167,57 @@ struct CaptureTraceCollectionGate {
         lastSeen = now
     }
 }
+
+/// Serial receiver-side staging. The caller owns a private, backup-excluded
+/// parent directory. This type neither reads a callback URL nor opens transport.
+struct CaptureTracePrivateStage {
+    enum Failure: Error { case terminalMismatch }
+    private var gate: CaptureTraceCollectionGate
+    private let archive: CaptureTraceArchive
+    private let directory: URL
+
+    init(gate: CaptureTraceCollectionGate, privateParent: URL) throws {
+        self.gate = gate
+        directory = privateParent.appendingPathComponent(gate.grant.uuidString, isDirectory: true)
+        guard !FileManager.default.fileExists(atPath: directory.path) else { throw CaptureTraceArchive.Failure.conflict }
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        archive = CaptureTraceArchive(root: directory)
+    }
+
+    var hasVerifiedReceipt: Bool { gate.hasVerifiedReceipt }
+
+    /// Bytes are handed in from a bounded receiver after its own admission.
+    /// The grant is spent after any decode/write/verification failure.
+    mutating func store(_ bytes: Data, name: String, receiver: CaptureTraceCollectionGate.TrustedReceiver,
+                        now: Double) throws {
+        let receipt = try gate.admit(name: name, byteCount: bytes.count, receiver: receiver, now: now)
+        do {
+            let decoder = JSONDecoder()
+            switch receipt.artifact {
+            case .chunk:
+                let chunk = try decoder.decode(CaptureTraceArchive.Chunk.self, from: bytes)
+                try gate.validateChunk(chunk, receipt: receipt, receiver: receiver, now: now)
+                try archive.append(chunk)
+                try gate.storedChunk(chunk, receipt: receipt, local: archive, receiver: receiver, now: now)
+            case .terminal:
+                let terminal = try decoder.decode(CaptureTraceArchive.Commit.self, from: bytes)
+                try gate.validateTerminal(terminal, receipt: receipt, receiver: receiver, now: now)
+                guard try archive.seal(takeID: gate.scope.take, chunkCount: terminal.chunkCount) == terminal
+                else { throw Failure.terminalMismatch }
+                try gate.storedTerminal(terminal, receipt: receipt, local: archive, receiver: receiver, now: now)
+            }
+        } catch {
+            try cancelAndDiscard()
+            throw error
+        }
+    }
+
+    /// A failed deletion is not reported as success. The grant stays revoked
+    /// so the caller can retry deletion without accepting any more bytes.
+    mutating func cancelAndDiscard() throws {
+        gate.revoke()
+        do { try FileManager.default.removeItem(at: directory) }
+        catch let error as NSError where error.domain == NSCocoaErrorDomain && error.code == NSFileNoSuchFileError {}
+    }
+}
