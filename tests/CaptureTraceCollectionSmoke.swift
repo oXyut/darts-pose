@@ -54,6 +54,32 @@ import Foundation
         let declared = try sender.seal(takeID: take, chunkCount: 2)
         let encode = JSONEncoder(), decode = JSONDecoder()
         let first = try encode.encode(a), next = try encode.encode(b), terminal = try encode.encode(declared)
+        let privateParent = root.appendingPathComponent("staging-wrapper")
+        let fm = FileManager.default
+        try fm.createDirectory(at: privateParent, withIntermediateDirectories: true,
+                               attributes: [.posixPermissions: 0o700])
+        let privateGrant = try open()
+        let privatePath = privateParent.appendingPathComponent(privateGrant.grant.uuidString)
+        var staged = try CaptureTracePrivateStage(gate: privateGrant, privateParent: privateParent)
+        let resource = privateGrant.expectedName(for: .chunk(0))
+        try rejects(.wrongPeer) { try staged.store(first, name: resource, receiver: reconnected, now: 101) }
+        try staged.store(first, name: resource, receiver: front, now: 101)
+        try staged.store(next, name: privateGrant.expectedName(for: .chunk(1)), receiver: front, now: 102)
+        try require(!staged.hasVerifiedReceipt, "chunks alone became a receipt")
+        try staged.store(terminal, name: privateGrant.expectedName(for: .terminal), receiver: front, now: 103)
+        try require(staged.hasVerifiedReceipt, "receiver readback did not produce receipt")
+        try staged.cancelAndDiscard()
+        try staged.cancelAndDiscard()
+        try rejects(.permissionEnded) { try staged.store(first, name: resource, receiver: front, now: 104) }
+        try require(!staged.hasVerifiedReceipt && !fm.fileExists(atPath: privatePath.path), "cancel left a receipt or private stage")
+        let invalidGrant = try open()
+        let invalidPath = privateParent.appendingPathComponent(invalidGrant.grant.uuidString)
+        var invalidStage = try CaptureTracePrivateStage(gate: invalidGrant, privateParent: privateParent)
+        do {
+            try invalidStage.store(Data("bad json".utf8), name: invalidGrant.expectedName(for: .chunk(0)), receiver: front, now: 101)
+            throw NSError(domain: "accepted invalid JSON", code: 1)
+        } catch is DecodingError {}
+        try require(!invalidStage.hasVerifiedReceipt && !fm.fileExists(atPath: invalidPath.path), "invalid bytes remained staged")
         let firstName = gate.expectedName(for: .chunk(0))
         try rejects(.wrongPeer) { _ = try gate.admit(name: firstName, byteCount: first.count, receiver: unknown, now: 101) }
         try rejects(.wrongPeer) { _ = try gate.admit(name: firstName, byteCount: first.count, receiver: reconnected, now: 101) }
