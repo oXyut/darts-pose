@@ -113,6 +113,37 @@ import Foundation
         let removed = try CaptureTracePrivateStage.discardUnpublishedAfterRestart(in: privateParent)
         try require(removed == 1 && !fm.fileExists(atPath: orphan.path) && fm.fileExists(atPath: unrelated.path),
                     "restart did not remove only unpublished grant")
+        // Both takes are landscape. Only the exact per-frame dimensions
+        // determine which projected angle the same three points represent.
+        let aPoint = CaptureObservationTap.Point(index: 11, x: 0.7, y: 0.6, z: 100, visibility: nil, presence: nil)
+        let vertex = CaptureObservationTap.Point(index: 13, x: 0.5, y: 0.5, z: 0, visibility: nil, presence: nil)
+        let bPoint = CaptureObservationTap.Point(index: 15, x: 0.4, y: 0.7, z: -100, visibility: nil, presence: nil)
+        let geometryArchive = CaptureTraceArchive(root: root.appendingPathComponent("geometry"))
+        // A different take with geometry must not lend it to this older take.
+        let legacy = try CaptureTraceInspection.read(archive: sender, takeID: take)
+        try require(legacy.imageBasisPoseFrames == 0 && legacy.timingOnlyPoseFrames == 1, "legacy geometry promoted")
+        for (width, expected) in [(1920, 115.92), (1440, 103.13)] {
+            let id = UUID()
+            let basis = CaptureObservationTap.ImageBasis(version: 1, width: width, height: 1080, inputOrientation: "up",
+                mirrored: nil, space: "mediapipe-normalized-input-xy", estimatorRevision: "synthetic-v1")
+            let aligned = CaptureObservationTap.Stamp(native: capture.native, sourceHostSeconds: capture.sourceHostSeconds,
+                                                      imageBasis: basis)
+            let events: [CaptureObservationTap.Event] = [
+                .began(take: id, session: session, orientation: "landscape"),
+                .frame(take: id, sequence: 0, stamp: aligned, disposition: .pose([aPoint, vertex, bPoint])),
+                .ended(take: id, reason: .requested, observationsIncomplete: false)]
+            try geometryArchive.append(.init(schemaVersion: 1, takeID: id, index: 0, records: events))
+            _ = try geometryArchive.seal(takeID: id, chunkCount: 1)
+            let summary = try CaptureTraceInspection.read(archive: geometryArchive, takeID: id)
+            let chunk = try geometryArchive.chunk(takeID: id, index: 0)
+            guard case .frame(_, _, let stamp, .pose(let points)) = chunk.records[1],
+                  let recovered = stamp.imageBasis, recovered == basis, recovered.mirrored == nil,
+                  let angle = recovered.imagePlaneAngleDegrees(first: points[0], vertex: points[1], last: points[2]) else {
+                throw NSError(domain: "missing exact same-frame geometry", code: 1)
+            }
+            try require(summary.imageBasisPoseFrames == 1 && summary.timingOnlyPoseFrames == 0
+                        && abs(angle - expected) < 0.02, "wrong projected angle: \(angle)")
+        }
         let firstName = gate.expectedName(for: .chunk(0))
         try rejects(.wrongPeer) { _ = try gate.admit(name: firstName, byteCount: first.count, receiver: unknown, now: 101) }
         try rejects(.wrongPeer) { _ = try gate.admit(name: firstName, byteCount: first.count, receiver: reconnected, now: 101) }
