@@ -66,8 +66,11 @@ import Foundation
         try observe(.finish(displayedTotal: total), at: 105, suffix: "finish", finish: true)
         precondition(capture.candidateCount == 24 && total == 440)
         try capture.stop(at: 105)
-        try capture.seal(end: .finishCandidate, files: ["mac.mov", "iphone-video.mov", "ipad-video.mov"])
+        let files = ["mac.mov", "mac-timing.json", "iphone-video.mov", "iphone-landmarks.ndjson", "iphone-run.json",
+                     "ipad-video.mov", "ipad-landmarks.ndjson", "ipad-run.json"]
+        try capture.seal(end: .finishCandidate, files: files)
         let summary = try archive.summary()
+        precondition(summary.mediaComplete == true)
         precondition(summary.clocksAtStop["iphone"] == .discontinuous && summary.clocksAtStop["ipad"] == .stale)
         let original = try archive.events()
         precondition(original.filter { $0.kind == .sideRelease }.count == 24)
@@ -85,11 +88,32 @@ import Foundation
         try fallback.append(.init(kind: .aggregateScore, macSeconds: 9, total: 20))
         let falseFinish = try fallback.observeScore(event(.finish(displayedTotal: total), at: 105, suffix: "unsupported"))
         precondition(!falseFinish && fallback.candidateCount == 0)
-        try fallback.stop(at: plan.scheduledStartMacSeconds + CountUpEvidence.maximumSeconds)
-        try fallback.seal(end: .durationLimit, files: ["mac.mov", "iphone-video.mov", "ipad-video.mov"])
+        let deadline = plan.scheduledStartMacSeconds + CountUpEvidence.maximumSeconds
+        try fallback.probe(probe("iphone", time: deadline - 2), authenticatedEpoch: epochs["iphone"]!)
+        try fallback.probe(probe("iphone", time: deadline + 29), authenticatedEpoch: epochs["iphone"]!)
+        try fallback.append(.init(kind: .aggregateScore, macSeconds: deadline, total: 440))
+        try fallback.stop(at: deadline + 30)
+        try fallback.seal(end: .durationLimit, files: files.filter { $0 != "ipad-video.mov" })
         let fallbackSummary = try fallbackArchive.summary()
+        precondition(fallbackSummary.stoppedAtMacSeconds == deadline && fallbackSummary.mediaComplete == false)
+        precondition(fallbackSummary.clocksAtStop["iphone"] == .observed)
+        let fallbackEvents = try fallbackArchive.events()
+        precondition(fallbackEvents.allSatisfy { $0.macSeconds < deadline })
         let fallbackReport = try CountUpEvidence.replay(fallbackArchive, reference: reference)
         precondition(fallbackSummary.end == .durationLimit && fallbackReport.rows.allSatisfy { $0.candidatePoints == nil })
-        print("Evidence capture: 24 candidate throws / 440 points; independent replay; stale/drift/old epoch checks; no-reader recording stayed unverified")
+        let failureArchive = CountUpEvidence.Archive(folder: root.appendingPathComponent("interrupted"))
+        var failed = try CountUpEvidence.Capture(plan: plan, archive: failureArchive, ledger: starting, checkedAt: 1.1)
+        let extra = CountUpEvidence.Segment(schemaVersion: 1, id: id, index: 1, events: original)
+        do {
+            _ = try failureArchive.save(extra, remaining: 1)
+            preconditionFailure("Observation quota allowed another segment")
+        } catch EvidenceRecordingPolicy.StorageFailure.observationBudget {}
+        try failed.stop(at: 500)
+        try failed.seal(end: .storageFailed, files: files)
+        let failedSummary = try failureArchive.summary()
+        precondition(failedSummary.segmentCount == 1 && failedSummary.mediaComplete == false)
+        let beforeFailure = try archive.events()
+        precondition(beforeFailure == original)
+        print("Evidence capture: 24 candidate throws / 440 points; independent replay; late clock excluded; missing video and quota failure survived reread")
     }
 }

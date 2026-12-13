@@ -159,7 +159,7 @@ struct CountUpEvidencePreparationView: View {
             Toggle("3台を安全に固定し、盤面・正面・側面が画角に入っている", isOn: $safeAndInFrame)
             Toggle("DARTSLIVE Homeの1人用カウントアップと投別採点欄がMacの映像に入っている", isOn: $displayVisible)
             Text("保存先と時計応答を確認してから収録します。収録開始の表示後にDARTSLIVE Homeで1ゲームを始めてください。")
-            Text("元記録は照合用にローカル保存します。Finish候補を確認できなければ、収録は12分で止まります。")
+            Text("マイクを使いません。各端末の検証版内に保存し、iPhoneとiPadから登録済みMacへコピーします。外部サービスへ送信しません。録画は最大12分です。")
                 .foregroundStyle(.secondary)
             HStack {
                 Button("閉じる") { dismiss() }.keyboardShortcut(.cancelAction)
@@ -172,3 +172,75 @@ struct CountUpEvidencePreparationView: View {
         }.padding(24).frame(width: 535)
     }
 }
+
+#if POSE_COUNTUP_VERIFICATION
+struct CountUpEvidenceLabView: View {
+    @StateObject private var lab = ThreeControl()
+    @State private var cameraID = ""
+    @State private var showPreparation = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("1ゲームを記録して照合").font(.largeTitle.bold())
+            HStack {
+                Picker("盤面カメラ", selection: $cameraID) {
+                    Text("選んでください").tag("")
+                    ForEach(lab.devices, id: \.uniqueID) { Text($0.localizedName).tag($0.uniqueID) }
+                }.disabled(lab.state != nil || lab.cameraBusy)
+                Button("一覧更新") { lab.refreshDevices() }.disabled(lab.state != nil)
+                Button("選択したカメラを準備") { lab.prepareCamera(cameraID) }
+                    .disabled(cameraID.isEmpty || lab.state != nil || lab.cameraBusy || lab.canCalibrate(cameraID))
+            }
+            HStack(alignment: .top, spacing: 12) {
+                VStack(alignment: .leading) {
+                    Text("Mac / 盤面").bold()
+                    ZStack {
+                        Color.black
+                        MacCameraView(session: lab.recorder.camera).opacity(lab.cameraReady ? 1 : 0)
+                    }.frame(height: 170)
+                }
+                ForEach(LabSlot.allCases, id: \.self) { slot in
+                    VStack(alignment: .leading) {
+                        Text(slot.title).bold()
+                        ZStack {
+                            Color.black
+                            if let image = lab.images[slot] {
+                                Image(decorative: image, scale: 1, orientation: .up).resizable().scaledToFit()
+                            } else {
+                                Text("構図プレビューなし").foregroundStyle(.white)
+                            }
+                        }.frame(height: 170)
+                        if let code = lab.codes[slot] {
+                            Text(code).monospaced().textSelection(.enabled)
+                        } else if lab.remembered.contains(slot) {
+                            Text(lab.connected.contains(slot) ? "接続済み" : "登録済み · 接続待ち")
+                            Button("登録を解除", role: .destructive) { lab.forget(slot) }.disabled(lab.state != nil)
+                        } else {
+                            Button(slot.title + "を登録") { lab.pair(slot) }
+                                .disabled(lab.state != nil || lab.loadingRegistration)
+                        }
+                    }.frame(maxWidth: .infinity)
+                }
+            }
+            HStack {
+                Button("収録の準備…") { showPreparation = true }.buttonStyle(.borderedProminent)
+                    .disabled(lab.state != nil)
+                Button("停止して回収") { lab.stop() }.disabled(!lab.canStop)
+                if let directory = lab.directory {
+                    Button("収録フォルダ") { NSWorkspace.shared.open(directory) }
+                }
+            }
+            Text(lab.status)
+            if !lab.evidenceStatus.isEmpty, lab.evidenceStatus != lab.status { Text(lab.evidenceStatus) }
+            Spacer()
+        }
+        .padding(24)
+        .sheet(isPresented: $showPreparation) {
+            CountUpEvidencePreparationView(lab: lab, cameraID: cameraID) { composition in
+                showPreparation = false
+                lab.verifyAndBeginEvidence(cameraID: cameraID, composition: composition)
+            }
+        }
+    }
+}
+#endif

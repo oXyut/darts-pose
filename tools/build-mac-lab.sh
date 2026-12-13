@@ -7,6 +7,10 @@ plist=MacLab/Info.plist
 case "${2:-}" in
     "") ;;
     --unsigned) flags+=(-Xlinker -no_adhoc_codesign) ;;
+    --unsigned-countup-verification)
+        flags+=(-D POSE_COUNTUP_VERIFICATION -Xlinker -no_adhoc_codesign)
+        plist=MacLab/CountUpVerificationInfo.plist
+        ;;
     --unsigned-diagnostics)
         flags+=(-D POSE_DIAGNOSTICS_BUILD -Xlinker -no_adhoc_codesign)
         plist=MacLab/DiagnosticsInfo.plist

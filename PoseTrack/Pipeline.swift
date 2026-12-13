@@ -261,7 +261,7 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
         guard values.isDirectory == true, values.isSymbolicLink != true,
               let mode = directoryAttrs[.posixPermissions] as? NSNumber, mode.intValue & 0o077 == 0,
               let space = try fm.attributesOfFileSystem(forPath: destination.path)[.systemFreeSize] as? NSNumber,
-              space.int64Value >= 2_500_000_000 else { throw CocoaError(.fileWriteNoPermission) }
+              space.int64Value >= EvidenceRecordingPolicy.sourcePreflightBytes else { throw CocoaError(.fileWriteNoPermission) }
         var privateValues = URLResourceValues()
         privateValues.isExcludedFromBackup = true
         try destination.setResourceValues(privateValues)
@@ -598,13 +598,15 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
                   makeProbePump == nil || (LabBuildScope.diagnostics && requiresCommit && reservation != nil),
                   mode != .countUp || (!LabBuildScope.diagnostics && makeProbePump == nil && reservation == nil
                       && self.livePoseTap?.request.recordingID == id),
-                  mode != .countUpEvidence || (!LabBuildScope.diagnostics && requiresCommit && makeProbePump == nil && reservation == nil),
+                  (mode == .countUpEvidence) == LabBuildScope.countUpVerification,
+                  mode != .countUpEvidence || (requiresCommit && makeProbePump == nil && reservation == nil),
                   let (width, height) = self.lastCameraDimensions else {
                 DispatchQueue.main.async { accepted(false) }; return
             }
             let diagnosticMovie: DiagnosticMovieLimit?
-            if makeProbePump != nil {
-                guard let window = DiagnosticCaptureWindow(start: due, duration: LabDiagnosticSourceGate.recordingSeconds),
+            if makeProbePump != nil || mode == .countUpEvidence {
+                let duration = mode == .countUpEvidence ? EvidenceRecordingPolicy.duration : LabDiagnosticSourceGate.recordingSeconds
+                guard let window = DiagnosticCaptureWindow(start: due, duration: duration),
                       let limit = DiagnosticMovieLimit(window: window, captureClock: self.session.synchronizationClock) else {
                     DispatchQueue.main.async { accepted(false) }; return
                 }
@@ -618,10 +620,19 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
                 prepared = try Take(root: destination, targetFPS: self.limit, captureFPS: self.requestedCaptureFPS,
                                     cameraPosition: self.position == .front ? "front" : "back", plannedStart: due,
                                     coordinateSpace: self.activeLayout.coordinateSpace, orientation: self.activeLayout.rawValue,
-                                    diagnosticMovie: diagnosticMovie)
+                                    diagnosticMovie: diagnosticMovie, evidenceRecording: mode == .countUpEvidence)
             } catch {
                 DispatchQueue.main.async { accepted(false) }
                 self.report(error); return
+            }
+            if mode == .countUpEvidence {
+                prepared.onEvidenceStorageFailure = { [weak self, weak prepared] in
+                    guard let capture = self?.capture else { return }
+                    capture.async { [weak self, weak prepared] in
+                        guard let self, let prepared, self.take === prepared else { return }
+                        self.finishCurrent()
+                    }
+                }
             }
             let preparation = LabWriterPreparation(due: due, requiresCommit: requiresCommit, observationRequired: reservation != nil)
             self.labID = id
@@ -682,8 +693,9 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
                 self.labReservation = nil
                 DispatchQueue.main.async { self.recording = true }
                 let stopAfter: Double
-                if makeProbePump != nil {
-                    stopAfter = max(0, due + LabDiagnosticSourceGate.recordingSeconds - LabClock.now)
+                if let window = prepared.diagnosticWindow {
+                    stopAfter = max(0, window.end_host_s_exclusive - LabClock.now)
+                    if mode == .countUpEvidence { self.monitorEvidence(prepared) }
                 } else {
                     stopAfter = mode != nil ? LabRecordingMode.countUpWriterLimitSeconds : 30
                 }
@@ -695,10 +707,18 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
         }
     }
 
-    func labStop(id: UUID) {
+    private func monitorEvidence(_ evidence: Take) {
+        guard take === evidence else { return }
+        evidence.pollEvidenceStorage()
+        capture.asyncAfter(deadline: .now() + 1) { [weak self, weak evidence] in
+            if let self, let evidence { self.monitorEvidence(evidence) }
+        }
+    }
+
+    func labStop(id: UUID, reason: CaptureObservationTap.EndReason = .requested) {
         capture.async {
             guard self.labID == id else { return }
-            if self.take != nil { self.finishCurrent() } else if !self.writing { self.finishLab(nil) }
+            if self.take != nil { self.finishCurrent(observationReason: reason) } else if !self.writing { self.finishLab(nil) }
         }
     }
 
@@ -724,7 +744,7 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
 
     func beginRecording() {
         capture.async {
-            guard self.active, self.take == nil, !self.writing, self.labID == nil else { return }
+            guard !LabBuildScope.countUpVerification, self.active, self.take == nil, !self.writing, self.labID == nil else { return }
             do {
                 self.take = try Take(root: self.root, targetFPS: self.limit, captureFPS: self.requestedCaptureFPS, cameraPosition: self.position == .front ? "front" : "back",
                                      coordinateSpace:self.activeLayout.coordinateSpace,orientation:self.activeLayout.rawValue)
@@ -744,7 +764,7 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
         self.take = nil
         writing = true
         DispatchQueue.main.async { self.recording = false; self.saving = true }
-        take.finish { result in
+        take.finish(reason: observationReason) { result in
             self.capture.async {
                 self.writing = false
                 switch result {

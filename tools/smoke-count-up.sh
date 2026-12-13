@@ -18,7 +18,9 @@ compile() {
     else
         printf '\n%s.main()\n' "$name" >> "$fixture"
     fi
-    xcrun swift -swift-version 5 "$fixture"
+    local flags=()
+    if [[ "$name" == EvidenceStorageSmoke ]]; then flags+=(-D POSE_COUNTUP_VERIFICATION); fi
+    xcrun swift -swift-version 5 ${flags[@]+"${flags[@]}"} "$fixture"
     printf '%s passed\n' "$name"
 }
 compile CoachingEvidenceCoreSmoke MacLab/CoachingEvidence.swift
@@ -34,3 +36,4 @@ compile CountUpEvidenceSmoke PoseTrack/CaptureObservationTap.swift MacLab/BoardM
     MacLab/BoardDistanceValidation.swift MacLab/TwoViewPoseFeatures.swift MacLab/ThrowEventMatcher.swift \
     MacLab/CountUpCore.swift MacLab/CoachingEvidence.swift MacLab/ObservationArchive.swift \
     MacLab/CountUpIntegration.swift MacLab/CountUpHistory.swift MacLab/CountUpEvidence.swift
+compile EvidenceStorageSmoke PoseTrack/CaptureObservationTap.swift PoseTrack/LabPeer.swift

@@ -279,6 +279,9 @@ final class ThreeControl: ObservableObject {
 #endif
             peer.onPreview = { [weak self] in self?.picture($0, from: slot) }
             peer.onFile = { [weak self] in self?.file($0, at: $1, from: slot) }
+#if POSE_COUNTUP_VERIFICATION
+            peer.onEvidenceFailure = { [weak self] id in self?.evidenceStorageFailed(id: id) }
+#endif
 #if POSE_TRACE_RECEIVER
             peer.onTraceStored = { [weak self] in
                 self?.diagnosticsStatus = slot.title + "の観測ログをMacに保存しました"
@@ -311,13 +314,22 @@ final class ThreeControl: ObservableObject {
             guard self.state != nil else { return }
             self.state?.macSaved = ok
             if ok {
-                if self.isGameRecording && !self.stopping { self.stop(reason: .captureFailed) }
+                if self.isGameRecording && !self.stopping {
+                    if let plan = self.evidenceCapture?.plan, LabClock.now >= plan.scheduledStartMacSeconds + EvidenceRecordingPolicy.duration {
+                        self.evidenceEnd = .durationLimit
+                        self.stop()
+                    } else { self.stop(reason: .captureFailed) }
+                }
                 self.completeIfReady()
             }
             else { self.stop(reason: .captureFailed); self.status = "Mac保存に失敗。モバイルの保存済みデータは残ります。" }
         }
+        recorder.onEvidenceStorageFailure = { [weak self] url in
+            guard let self, self.awaitingMac == url, let id = self.state?.id else { return }
+            self.evidenceStorageFailed(id: id)
+        }
 #if POSE_TRACE_RECEIVER
-        pollSourceReadiness()
+        if !LabBuildScope.countUpVerification { pollSourceReadiness() }
 #endif
     }
 
@@ -452,6 +464,15 @@ final class ThreeControl: ObservableObject {
         }
 #endif
         guard state?.id == id else { return }
+        if m.kind == "evidence-source-lost", isEvidence {
+            if evidenceEnd != .storageFailed { evidenceEnd = .sourceLost }
+            stop(reason: .sourceFailed)
+            return
+        }
+        if m.kind == "evidence-storage-failed" {
+            evidenceStorageFailed(id: id)
+            return
+        }
         if m.kind == "armed", offered.contains(slot) {
             let expected: LabRecordingMode? = isEvidence ? .countUpEvidence : isCountUp ? .countUp : nil
             if m.recordingMode != expected {
@@ -516,7 +537,7 @@ final class ThreeControl: ObservableObject {
         let macOptIn = false
         let sourcesConfirmed = false
 #endif
-        guard cameraID == selectedCameraID,
+        guard evidenceMode == LabBuildScope.countUpVerification, cameraID == selectedCameraID,
               (!macOptIn || sourcesConfirmed),
               purpose.mayStart(commonReady: evidenceMode
                 ? state == nil && cameraReady && awaitingMac == nil && runClocks.count == 2 && connected.count == 2
@@ -543,7 +564,11 @@ final class ThreeControl: ObservableObject {
             }
             try FileManager.default.createDirectory(at:folder,withIntermediateDirectories:true,attributes:[.posixPermissions:0o700])
             let encoder = JSONEncoder(); encoder.outputFormatting = [.prettyPrinted,.sortedKeys]
-            try encoder.encode(manifest).write(to:folder.appendingPathComponent("three-sync-request.json"),options:.atomic)
+            let manifestData = try encoder.encode(manifest)
+            if evidenceMode && manifestData.count > EvidenceRecordingPolicy.manifestBytes {
+                throw EvidenceRecordingPolicy.StorageFailure.manifestBudget
+            }
+            try manifestData.write(to:folder.appendingPathComponent("three-sync-request.json"),options:.atomic)
             if mode == .countUp { try countUp.prepareRun(id: id, due: due) }
             if mode == .countUpEvidence, let composition = evidenceComposition {
                 let scope = CountUpEvidence.Plan(schemaVersion: 1, id: id, composition: composition,
@@ -581,6 +606,12 @@ final class ThreeControl: ObservableObject {
                 return
 #endif
             }
+#if POSE_COUNTUP_VERIFICATION
+            guard peers[slot]?.prepareEvidenceReceive(run: id, folder: folder) == true else {
+                abort(slot.title + "の検証用コピー先を準備できませんでした")
+                return
+            }
+#endif
             let route = analysisRoutes[slot]
             guard let clock = runClocks[slot],
                   peers[slot]?.send(.init(kind: isProbe ? "diagnostic-prepare" : "start-prepare", id: id,
@@ -589,10 +620,10 @@ final class ThreeControl: ObservableObject {
                     analysisConnection: route?.connection, diagnosticChallenge: challenges[slot])) == true
             else { abort("準備指示を送れなかったため中止"); return }
             offered.insert(slot)
-            if mode != nil { peers[slot]?.countUpMediaRun = id }
+            if mode == .countUp { peers[slot]?.countUpMediaRun = id }
         }
         let movie = folder.appendingPathComponent("mac.mov")
-        recorder.prepareRecording(at: movie, requestedStart: due, diagnosticDuration: purpose.automaticStopSeconds) { [weak self] ok in
+        recorder.prepareRecording(at: movie, requestedStart: due, diagnosticDuration: purpose.automaticStopSeconds, mode: mode) { [weak self] ok in
             guard let self else { return }
             guard self.state?.id == id else { self.recorder.cancelPreparation(at: movie); return }
             if ok { self.state?.macPrepared = true }
@@ -674,6 +705,7 @@ final class ThreeControl: ObservableObject {
                 try? evidenceCapture?.stop(at: LabClock.now)
                 try? evidenceCapture?.seal(end: .captureFailed, files: [])
                 evidenceCapture = nil
+                closeEvidenceTransfers()
                 evidenceStatus = "照合用の収録は開始できませんでした。"
             } else { countUp.abort() }
             analysisRoutes.removeAll()
@@ -684,17 +716,40 @@ final class ThreeControl: ObservableObject {
 
     private func file(_ name: String, at source: URL, from slot: LabSlot) {
         guard let job = state, let folder = directory, connected.contains(slot),
-              let file = job.destination(for:name,from:slot),
-              let bytes = try? source.resourceValues(forKeys:[.fileSizeKey]).fileSize,
-              bytes > 0, Int64(bytes) <= (isGameRecording ? LabRecordingMode.countUpMediaLimit(file) :
-                  (file.hasSuffix(".mov") ? 512_000_000 : 12_000_000))
-        else { return }
+              let file = job.destination(for: name, from: slot) else { return }
         do {
-            try FileManager.default.copyItem(at:source,to:folder.appendingPathComponent(file))
+            let destination = folder.appendingPathComponent(file)
+            if isEvidence {
+                let prefix = job.id.uuidString + "-"
+                guard name.hasPrefix(prefix) else { return }
+                let original = String(name.dropFirst(prefix.count))
+                _ = try EvidenceRecordingPolicy.requireTransferable(source, name: original)
+                try FileManager.default.moveItem(at: source, to: destination)
+                if original == "run.json" {
+                    let data = try Data(contentsOf: destination)
+                    let manifest = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+                    guard let timing = manifest?["capture_timing"] as? [String: Any] else {
+                        throw EvidenceRecordingPolicy.StorageFailure.transferLimit
+                    }
+                    if timing["evidence_storage_failure"] is String { evidenceStorageFailed(id: job.id) }
+                    else if timing["evidence_interrupted"] as? Bool == true, evidenceEnd != .storageFailed {
+                        evidenceEnd = .sourceLost
+                        stop(reason: .sourceFailed)
+                    }
+                }
+            } else {
+                guard let bytes = try source.resourceValues(forKeys: [.fileSizeKey]).fileSize, bytes > 0,
+                      Int64(bytes) <= (isGameRecording ? LabRecordingMode.countUpMediaLimit(file) :
+                        (file.hasSuffix(".mov") ? 512_000_000 : 12_000_000)) else { return }
+                try FileManager.default.copyItem(at: source, to: destination)
+            }
             state?.saved(file,from:slot); received.insert(file)
             if slot.files.isSubset(of:received) { peers[slot]?.send(.init(kind:"received",id:job.id)) }
             completeIfReady()
-        } catch { status = slot.title + "のファイルをMacに保存できませんでした" }
+        } catch {
+            if isEvidence { evidenceStorageFailed(id: job.id) }
+            status = slot.title + "のファイルをMacに保存できませんでした"
+        }
     }
 
     private func completeIfReady() {
@@ -739,7 +794,6 @@ final class ThreeControl: ObservableObject {
 
 struct ThreeLabView: View {
     @State private var showCountUpHistory = false
-    @State private var showEvidencePreparation = false
     @StateObject private var lab = ThreeControl()
     @State private var selected = ""
     @State private var showBoard = false
@@ -914,13 +968,6 @@ struct ThreeLabView: View {
                     .disabled(!lab.canCalibrate(selected))
                 Button("盤面計測…") { showBoard = true }
                 if !LabBuildScope.diagnostics {
-                    Button("1ゲームを記録して照合…") { showEvidencePreparation = true }.disabled(lab.state != nil)
-                        .sheet(isPresented: $showEvidencePreparation) {
-                            CountUpEvidencePreparationView(lab: lab, cameraID: selected) { composition in
-                                showEvidencePreparation = false
-                                lab.verifyAndBeginEvidence(cameraID: selected, composition: composition)
-                            }
-                        }
                     Button("カウントアップ履歴…") { showCountUpHistory = true }
                         .sheet(isPresented: $showCountUpHistory) {
                             CountUpHistoryView(history: CountUpHistory(root: LabBuildScope.applicationSupportDirectory
@@ -952,7 +999,7 @@ struct ThreeLabView: View {
         }.padding(24)
         .onChange(of:selected) { _,_ in lab.invalidateBoardSetup() }
         .onChange(of:lab.cameraReady) { _,ready in
-            if ready,!LabBuildScope.diagnostics,!showBoard,!showCalibration,!showEvidencePreparation,lab.canCalibrate(selected) { openCalibration() }
+            if ready,!LabBuildScope.diagnostics,!showBoard,!showCalibration,lab.canCalibrate(selected) { openCalibration() }
         }
         .task { await loadSavedAIKey();await loadJevKey() }
         .sheet(isPresented:$showAISettings,onDismiss:{ aiKeyInput="";jevInput="" }) {
@@ -1119,7 +1166,7 @@ extension ThreeControl {
     var evidenceRecordingActive: Bool { isEvidence }
 
     func verifyAndBeginEvidence(cameraID: String, composition: CountUpEvidence.Composition) {
-        guard !LabBuildScope.diagnostics, state == nil, awaitingMac == nil,
+        guard LabBuildScope.countUpVerification, state == nil, awaitingMac == nil,
               cameraReady, cameraID == selectedCameraID, !cameraID.isEmpty, connected.count == 2,
               composition.ready else {
             evidenceStatus = "3台の接続、画角、採点表示、安全な設置を確認してください。"
@@ -1129,15 +1176,13 @@ extension ThreeControl {
             applicationSupport: LabBuildScope.applicationSupportDirectory)
         do {
             try DiagnosticsProbeStorage.prepare(root: root)
-            let attrs = try FileManager.default.attributesOfFileSystem(forPath: root.path)
-            guard let free = attrs[.systemFreeSize] as? NSNumber,
-                  free.int64Value >= CountUpLiveSession.minimumFreeBytes else {
-                evidenceStatus = "Macの照合用保存先に必要な空き容量がありません。"
-                return
-            }
+            try EvidenceRecordingPolicy.requireSpace(at: root, bytes: EvidenceRecordingPolicy.macPreflightBytes)
             let marker = root.appendingPathComponent(".write-" + UUID().uuidString)
             try Data().write(to: marker, options: .withoutOverwriting)
             try FileManager.default.removeItem(at: marker)
+        } catch EvidenceRecordingPolicy.StorageFailure.lowSpace {
+            evidenceStatus = "Macの照合用保存先に必要な空き容量がありません。"
+            return
         } catch {
             evidenceStatus = "Macの照合用保存先を準備できませんでした。"
             return
@@ -1168,7 +1213,7 @@ extension ThreeControl {
 
     private func evidenceEpochs() -> [String: UUID] {
         Dictionary(uniqueKeysWithValues: connected.compactMap { slot in
-            peers[slot]?.authenticatedResourceEpoch.map { (slot.rawValue, $0) }
+            peers[slot]?.registeredAuthenticatedEpoch.map { (slot.rawValue, $0) }
         })
     }
 
@@ -1186,7 +1231,7 @@ extension ThreeControl {
         let now = LabClock.now
         evidenceRequests = evidenceRequests.filter { now - $0.value.sent <= 2 }
         for slot in connected {
-            guard let peer = peers[slot], let epoch = peer.authenticatedResourceEpoch else { continue }
+            guard let peer = peers[slot], let epoch = peer.registeredAuthenticatedEpoch else { continue }
             let id = UUID(), sent = LabClock.now
             evidenceRequests[id] = (slot, epoch, sent)
             if !peer.send(.init(kind: "evidence-clock", id: id, a: sent)) { evidenceRequests.removeValue(forKey: id) }
@@ -1195,7 +1240,7 @@ extension ThreeControl {
 
     private func receiveEvidenceClock(_ message: LabMessage, id: UUID, slot: LabSlot) {
         guard let request = evidenceRequests.removeValue(forKey: id), request.slot == slot,
-              peers[slot]?.authenticatedResourceEpoch == request.epoch, let received = message.b, let sent = message.c else { return }
+              peers[slot]?.registeredAuthenticatedEpoch == request.epoch, let received = message.b, let sent = message.c else { return }
         let now = LabClock.now
         guard now - request.sent <= 2 else { return }
         let probe = CountUpEvidence.Probe(slot: slot.rawValue, epoch: request.epoch, macSent: request.sent,
@@ -1225,7 +1270,8 @@ extension ThreeControl {
         }
         updateEvidenceStatus()
         tickEvidence(id: id)
-        DispatchQueue.main.asyncAfter(deadline: .now() + CountUpEvidence.maximumSeconds) { [weak self] in
+        guard let end = evidenceCapture?.plan.scheduledStartMacSeconds else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + max(0, end + EvidenceRecordingPolicy.duration - LabClock.now)) { [weak self] in
             guard let self, self.state?.id == id, self.isEvidence, !self.stopping else { return }
             self.evidenceEnd = .durationLimit
             self.stop()
@@ -1234,8 +1280,11 @@ extension ThreeControl {
 
     private func tickEvidence(id: UUID) {
         guard state?.id == id, isEvidence, !stopping else { return }
-        do { try evidenceCapture?.flush() }
-        catch { evidenceEnd = .storageFailed; stop(); return }
+        do {
+            guard let folder = directory else { throw EvidenceRecordingPolicy.StorageFailure.writerFailed }
+            try EvidenceRecordingPolicy.requireSpace(at: folder, bytes: EvidenceRecordingPolicy.freeFloor + EvidenceRecordingPolicy.videoHeadroom)
+            try evidenceCapture?.flush()
+        } catch { evidenceEnd = .storageFailed; stop(); return }
         sendEvidenceProbes()
         updateEvidenceStatus()
         DispatchQueue.main.asyncAfter(deadline: .now() + CountUpEvidence.probePeriod) { [weak self] in
@@ -1277,13 +1326,33 @@ extension ThreeControl {
         }
     }
 
+    private func evidenceStorageFailed(id: UUID) {
+        guard isEvidence, state?.id == id else { return }
+        evidenceEnd = .storageFailed
+        if !stopping { stop(reason: .captureFailed) }
+    }
+
+    private func closeEvidenceTransfers() {
+#if POSE_COUNTUP_VERIFICATION
+        for peer in peers.values { peer.closeEvidenceTransfer() }
+#endif
+    }
+
     private func recoverEvidence(timedOut: Bool) {
         let files = received.sorted() + (state?.macSaved == true ? ["mac.mov", "mac-timing.json"] : [])
         do {
             try evidenceCapture?.seal(end: evidenceEnd, files: files)
-            evidenceStatus = timedOut ? "回収期限までの記録を保存しました。未回収の端末がある場合は端末側に残ります。"
-                : "3台の照合用記録を保存しました。投数・測定精度・助言は未検証です。"
+            if evidenceEnd == .storageFailed {
+                evidenceStatus = "容量の制限または保存・コピーのエラーで中断しました。今回の記録は不完全です。保存済みのファイルは残ります。"
+            } else if timedOut {
+                evidenceStatus = "回収期限までの記録を保存しました。今回の記録は不完全です。未回収の記録は撮影端末を確認してください。"
+            } else if evidenceEnd == .sourceLost || evidenceEnd == .captureFailed {
+                evidenceStatus = "収録を中断しました。今回の記録は不完全です。保存済みのファイルは残ります。"
+            } else {
+                evidenceStatus = "3台の照合用ファイルを保存しました。投数・測定精度・助言は未検証です。"
+            }
         } catch { evidenceStatus = "候補の索引を保存できませんでした。受信済みファイルは収録フォルダに残ります。" }
+        closeEvidenceTransfers()
         evidenceCapture = nil
         evidenceComposition = nil
         evidenceRequests.removeAll()

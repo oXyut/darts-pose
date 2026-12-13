@@ -236,7 +236,7 @@ final class PhoneLab: ObservableObject {
             if activeProbe, let id = activeRun {
                 pendingArm = nil
                 stoppingAttempt = runAttempt
-                pipeline?.labStop(id: id)
+                pipeline?.labStop(id: id, reason: LabBuildScope.countUpVerification ? .interrupted : .requested)
             }
         }
         retryTicket=UUID()
@@ -298,7 +298,9 @@ final class PhoneLab: ObservableObject {
         probeGate.invalidateChallenges()
         pipeline?.setSideReleasePreparation(nil)
         if let id = activeRun {
-            if activeProbe || activeCountUp { pipeline?.labStop(id: id) }
+            if activeProbe || activeCountUp {
+                pipeline?.labStop(id: id, reason: LabBuildScope.countUpVerification ? .interrupted : .requested)
+            }
             else { pipeline?.labCancelPreparation(id: id) }
         }
         setPreview(false)
@@ -311,13 +313,16 @@ final class PhoneLab: ObservableObject {
         guard connected else { return }
         if m.kind == "identify" { peer.send(.init(kind:"identity",code:role)); return }
         guard let pipeline, let id = m.id else { return }
+        if LabBuildScope.countUpVerification,
+           !["ping", "evidence-clock", "start-prepare", "start-commit", "stop", "received"].contains(m.kind) { return }
         switch m.kind {
         case "ping":
             let receipt = LabClock.now
             guard let t0 = m.a else { return }
             peer.send(.init(kind: "pong", id: id, a: t0, b: receipt, c: LabClock.now))
         case "evidence-clock":
-            guard !LabBuildScope.diagnostics, let sent = m.a, sent.isFinite else { return }
+            guard LabBuildScope.countUpVerification, peer.registeredAuthenticatedEpoch != nil,
+                  let sent = m.a, sent.isFinite else { return }
             let received = LabClock.now
             if activeCountUp {
                 peer.send(.init(kind: "evidence-clock-reply", id: id, b: received, c: LabClock.now))
@@ -344,6 +349,9 @@ final class PhoneLab: ObservableObject {
                 diagnosticChallenge: challenge)))
         case "start", "start-prepare", "diagnostic-prepare":
             guard let due = m.a, activeRun == nil else { peer.send(.init(kind: "rejected", id: id)); return }
+            guard (m.recordingMode == .countUpEvidence) == LabBuildScope.countUpVerification,
+                  !LabBuildScope.countUpVerification || peer.registeredAuthenticatedEpoch != nil
+            else { peer.send(.init(kind: "rejected", id: id)); return }
             let isProbe = m.kind == "diagnostic-prepare"
             if m.recordingMode != nil,
                m.kind != "start-prepare" || m.tracePreparation != nil || m.diagnosticChallenge != nil || LabBuildScope.diagnostics {
@@ -427,8 +435,30 @@ final class PhoneLab: ObservableObject {
                         self.clearTraceTransfer()
                     }
                     guard self.connectionEpoch == epoch else { self.scheduleRetry();return }
-                    guard let folder else { self.status = "録画は保存できませんでした"; self.peer.send(.init(kind:"failed",id:id)); return }
+                    guard let folder else {
+                        self.status = "録画を完了できませんでした。書き込み済みの検証記録は残ります。"
+                        self.peer.send(.init(kind: m.recordingMode == .countUpEvidence ? "evidence-storage-failed" : "failed", id: id))
+                        return
+                    }
                     guard self.connected else { self.status = "端末に保存済み · Mac未転送"; return }
+#if POSE_COUNTUP_VERIFICATION
+                    let manifest = folder.appendingPathComponent("run.json")
+                    struct TimingOnly: Decodable { let capture_timing: CaptureTiming? }
+                    let timing = (try? Data(contentsOf: manifest)).flatMap { try? JSONDecoder().decode(TimingOnly.self, from: $0) }
+                    if timing?.capture_timing?.evidence_storage_failure != nil {
+                        self.peer.send(.init(kind: "evidence-storage-failed", id: id))
+                    } else if timing?.capture_timing?.evidence_interrupted == true
+                        || (self.stoppingAttempt != attempt && LabClock.now < due + EvidenceRecordingPolicy.duration) {
+                        self.peer.send(.init(kind: "evidence-source-lost", id: id))
+                    }
+                    self.status = "端末に保存済み · 登録済みMacにコピー中"
+                    self.lastTransfer = id
+                    self.peer.shareEvidence(folder, run: id) { [weak self] in
+                        guard let self, self.lastTransfer == id, self.connectionEpoch == epoch else { return }
+                        self.status = "Macへのコピーが一部完了しませんでした。端末にある記録は残ります。"
+                        self.peer.send(.init(kind: "evidence-storage-failed", id: id))
+                    }
+#else
                     if m.recordingMode != nil && self.stoppingAttempt != attempt {
                         self.peer.send(.init(kind: "failed", id: id))
                     }
@@ -437,6 +467,7 @@ final class PhoneLab: ObservableObject {
                     for file in ["landmarks.ndjson" , "run.json", "video.mov"] {
                         self.peer.share(folder.appendingPathComponent(file), name: id.uuidString + "-" + file)
                     }
+#endif
                 })
             }
             if m.recordingMode != nil {
@@ -531,7 +562,10 @@ struct PhoneLabView: View {
                     Text("低フレームレートの構図確認用です。録画・保存中は一時停止します。")
                         .font(.footnote).foregroundStyle(.secondary)
                     Button(lab.searching ? "検索を中止" : "切断",role:.destructive) { lab.disconnect() }.disabled(!lab.searching && !lab.connected)
-                    if LabBuildScope.diagnostics {
+                    if LabBuildScope.countUpVerification {
+                        Text("この端末を準備したら、登録済みMacで「1ゲームを記録して照合」を選びます。")
+                            .font(.footnote)
+                    } else if LabBuildScope.diagnostics {
                         Text("この端末を準備したら、登録済みのMacで「4秒テストを開始」を選べます。選んだ1回だけ、録画と観測ログを端末とMacに保存します。")
                             .font(.footnote)
                     } else {

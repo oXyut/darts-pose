@@ -2,7 +2,7 @@ import Foundation
 
 /// A capture used to build independent references. It never produces coaching history.
 struct CountUpEvidence {
-    static let maximumSeconds = 720.0
+    static let maximumSeconds = EvidenceRecordingPolicy.duration
     static let recoverySeconds = 180.0
     static let probePeriod = 5.0
     static let maximumProbeAge = 12.0
@@ -95,6 +95,7 @@ struct CountUpEvidence {
         let savedFiles: [String]
         let clocksAtStop: [String: ClockState]
         let segmentCount: Int
+        var mediaComplete: Bool? = nil
     }
 
     struct Event: Codable, Equatable {
@@ -121,19 +122,31 @@ struct CountUpEvidence {
         var storage: ObservationArchive { .init(root: folder) }
 
         func prepare(_ plan: Plan) throws {
-            try storage.store(plan, at: folder.appendingPathComponent("evidence-plan.json"))
+            try storage.store(plan, at: folder.appendingPathComponent("evidence-plan.json"), checkSize: checkManifest)
         }
 
         func plan() throws -> Plan {
             try storage.load(Plan.self, from: folder.appendingPathComponent("evidence-plan.json"))
         }
 
-        func save(_ segment: Segment) throws {
-            try storage.store(segment, at: segmentURL(segment.index))
+        func save(_ segment: Segment, remaining: Int64) throws -> Int64 {
+            var storedBytes: Int64 = 0
+            try storage.store(segment, at: segmentURL(segment.index), allowExisting: false) { bytes in
+                guard bytes <= remaining else { throw EvidenceRecordingPolicy.StorageFailure.observationBudget }
+                try EvidenceRecordingPolicy.requireSpace(at: folder, bytes: EvidenceRecordingPolicy.freeFloor + bytes)
+                storedBytes = bytes
+            }
+            return storedBytes
         }
 
         func finish(_ summary: Summary) throws {
-            try storage.store(summary, at: folder.appendingPathComponent("evidence-summary.json"))
+            try storage.store(summary, at: folder.appendingPathComponent("evidence-summary.json"), checkSize: checkManifest)
+        }
+
+        private func checkManifest(_ bytes: Int64) throws {
+            guard bytes <= EvidenceRecordingPolicy.manifestBytes else { throw EvidenceRecordingPolicy.StorageFailure.manifestBudget }
+            // The recording reserve can still be used to leave a small terminal manifest.
+            try EvidenceRecordingPolicy.requireSpace(at: folder, bytes: bytes)
         }
 
         func summary() throws -> Summary {
@@ -169,6 +182,7 @@ struct CountUpEvidence {
         private(set) var segmentIndex = 0
         private(set) var stoppedAt: Double?
         private var events: [Event] = []
+        private var observationBytes: Int64 = 0
         private var game: CountUpCore
 
         init(plan: Plan, archive: Archive, ledger: ClockLedger, checkedAt: Double) throws {
@@ -187,38 +201,45 @@ struct CountUpEvidence {
         }
 
         var candidateCount: Int { game.throwsInOrder.count }
+        private var deadline: Double { plan.scheduledStartMacSeconds + CountUpEvidence.maximumSeconds }
 
         mutating func probe(_ probe: Probe, authenticatedEpoch: UUID) throws {
-            guard stoppedAt == nil, plan.epochs[probe.slot] == authenticatedEpoch,
+            guard stoppedAt == nil, probe.macReceived < deadline, plan.epochs[probe.slot] == authenticatedEpoch,
                   ledger.record(probe, expectedEpoch: authenticatedEpoch) else { return }
             try append(.init(kind: .clockProbe, macSeconds: probe.macReceived, probe: probe))
         }
 
         mutating func append(_ event: Event) throws {
-            guard stoppedAt == nil, event.macSeconds.isFinite else { return }
+            guard stoppedAt == nil, event.macSeconds.isFinite,
+                  event.macSeconds < deadline else { return }
             events.append(event)
             if events.count >= 90 { try flush() }
         }
 
         /// A registered score reader can stop the record only after 24 ordered individual scores and Finish.
         mutating func observeScore(_ event: CountUpCore.Event, receivedAt: Double? = nil) throws -> Bool {
-            guard stoppedAt == nil, event.gameID == plan.id.uuidString, event.evidence.source == .scoringDisplay else { return false }
-            try append(.init(kind: .score, macSeconds: receivedAt ?? Double(event.evidence.observedAt) / 1_000_000_000, score: event))
+            let at = receivedAt ?? Double(event.evidence.observedAt) / 1_000_000_000
+            guard stoppedAt == nil, at.isFinite, at >= plan.scheduledStartMacSeconds,
+                  at < deadline,
+                  event.gameID == plan.id.uuidString, event.evidence.source == .scoringDisplay else { return false }
+            try append(.init(kind: .score, macSeconds: at, score: event))
             _ = game.accept(event)
             return game.phase == .finished && game.reportedFinalTotal != nil && game.reconciledTotal != nil
         }
 
         mutating func stop(at time: Double) throws {
             guard stoppedAt == nil else { return }
-            stoppedAt = time
+            stoppedAt = min(time, deadline)
             try flush()
         }
 
         mutating func flush() throws {
             guard !events.isEmpty else { return }
-            try archive.save(.init(schemaVersion: 1, id: plan.id, index: segmentIndex, events: events))
-            segmentIndex += 1
+            let segment = Segment(schemaVersion: 1, id: plan.id, index: segmentIndex, events: events)
             events.removeAll(keepingCapacity: true)
+            // If this write fails, the terminal summary can still describe the committed prefix.
+            observationBytes += try archive.save(segment, remaining: EvidenceRecordingPolicy.observationsBytes - observationBytes)
+            segmentIndex += 1
         }
 
         mutating func seal(end: End, files: [String]) throws {
@@ -227,8 +248,13 @@ struct CountUpEvidence {
             let states = plan.epochs.mapValues { _ in ClockState.missing }
             var snapshot = states
             for (slot, epoch) in plan.epochs { snapshot[slot] = ledger.status(slot: slot, epoch: epoch, now: stoppedAt) }
+            let expected = Set(["mac.mov", "mac-timing.json"] + ["iphone", "ipad"].flatMap { device in
+                ["video.mov", "run.json", "landmarks.ndjson"].map { device + "-" + $0 }
+            })
+            let interrupted = [.captureFailed, .sourceLost, .storageFailed].contains(end)
             try archive.finish(.init(schemaVersion: 1, id: plan.id, end: end, stoppedAtMacSeconds: stoppedAt,
-                savedFiles: files.sorted(), clocksAtStop: snapshot, segmentCount: segmentIndex))
+                savedFiles: files.sorted(), clocksAtStop: snapshot, segmentCount: segmentIndex,
+                mediaComplete: !interrupted && expected.isSubset(of: Set(files))))
         }
     }
 

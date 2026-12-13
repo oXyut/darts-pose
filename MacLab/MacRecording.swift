@@ -25,13 +25,17 @@ final class MacRecording {
         var saved_frames = 0
         var writer_not_ready_frames = 0
         var diagnostic_capture: DiagnosticCaptureTiming?
+        var evidence_storage_failure: EvidenceRecordingPolicy.StorageFailure?
     }
     enum Failure: Error { case invalidPreparation, writerFailed }
     let url: URL
     let writer: AVAssetWriter
     private let input: AVAssetWriterInput
     private let clock: () -> Double
-    private let diagnosticMovie: DiagnosticMovieLimit?
+    let boundedMovie: DiagnosticMovieLimit?
+    private let evidenceRecording: Bool
+    private var frames = EvidenceRecordingPolicy.FrameBudget()
+    private var lastStorageCheck = -Double.infinity
     private(set) var evidence: Evidence
     private var committed = false
     private var sessionStarted = false
@@ -42,22 +46,31 @@ final class MacRecording {
 
     init(url: URL, format: CMFormatDescription, requestedStart: Double, prepareRequested: Double,
          cameraRunning: Double? = nil, cameraReadyFrame: Double? = nil, diagnosticMovie: DiagnosticMovieLimit? = nil,
-         now: @escaping () -> Double) throws {
+         evidenceRecording: Bool = false, now: @escaping () -> Double) throws {
         guard requestedStart.isFinite, prepareRequested.isFinite,
               diagnosticMovie == nil || diagnosticMovie?.window.start_host_s == requestedStart,
+              !evidenceRecording || diagnosticMovie != nil,
               !FileManager.default.fileExists(atPath: url.path) else { throw Failure.invalidPreparation }
-        self.url = url; self.clock = now; self.diagnosticMovie = diagnosticMovie
+        self.url = url; self.clock = now; self.boundedMovie = diagnosticMovie
+        self.evidenceRecording = evidenceRecording
         evidence = Evidence(requested_start_host_s: requestedStart, prepare_requested_host_s: prepareRequested)
+        if evidenceRecording { try EvidenceRecordingPolicy.requireSpace(at: url.deletingLastPathComponent(), bytes: EvidenceRecordingPolicy.macPreflightBytes) }
         evidence.diagnostic_capture = diagnosticMovie.map { DiagnosticCaptureTiming(window: $0.window) }
         evidence.camera_running_return_host_s = cameraRunning
         evidence.camera_ready_frame_host_s = cameraReadyFrame
         let dimensions = CMVideoFormatDescriptionGetDimensions(format)
         guard dimensions.width > 0, dimensions.height > 0 else { throw Failure.invalidPreparation }
+        if evidenceRecording,
+           Int64(dimensions.width) * Int64(dimensions.height) > EvidenceRecordingPolicy.maxPixels {
+            throw Failure.invalidPreparation
+        }
         writer = try AVAssetWriter(outputURL: url, fileType: .mov)
-        input = AVAssetWriterInput(mediaType: .video, outputSettings: [
+        var settings: [String: Any] = [
             AVVideoCodecKey: AVVideoCodecType.h264,
             AVVideoWidthKey: Int(dimensions.width), AVVideoHeightKey: Int(dimensions.height)
-        ], sourceFormatHint: format)
+        ]
+        if evidenceRecording { settings[AVVideoCompressionPropertiesKey] = EvidenceRecordingPolicy.videoCompressionSettings() }
+        input = AVAssetWriterInput(mediaType: .video, outputSettings: settings, sourceFormatHint: format)
         input.expectsMediaDataInRealTime = true
         if diagnosticMovie != nil {
             writer.movieTimeScale = DiagnosticMovieLimit.timescale
@@ -81,8 +94,11 @@ final class MacRecording {
         guard committed, host >= evidence.requested_start_host_s,
               sample.presentationTimeStamp.isNumeric, writer.status == .writing else { return false }
         let pts = sample.presentationTimeStamp
-        if let diagnosticMovie,
-           !diagnosticMovie.admits(pts) || lastPTS.map({ pts <= $0 }) == true { return false }
+        if let boundedMovie,
+           !boundedMovie.admits(pts) || lastPTS.map({ pts <= $0 }) == true { return false }
+        if evidenceRecording {
+            guard checkEvidenceStorage(at: callback), frames.admit(at: host) else { return false }
+        }
         guard input.isReadyForMoreMediaData else { evidence.writer_not_ready_frames += 1; return false }
         if !sessionStarted {
             // Native capture PTS establishes the file origin; the requested time is never substituted.
@@ -90,7 +106,8 @@ final class MacRecording {
         }
         guard input.append(sample) else {
             // A diagnostic session may not start with an empty edit.
-            if diagnosticMovie != nil, firstPTS == nil, writer.status == .writing { writer.cancelWriting() }
+            if evidenceRecording { evidence.evidence_storage_failure = .writerFailed }
+            if boundedMovie != nil, firstPTS == nil, writer.status == .writing { writer.cancelWriting() }
             return false
         }
         if evidence.first_saved_frame_host_s == nil {
@@ -100,7 +117,7 @@ final class MacRecording {
             evidence.first_append_completed_host_s = clock()
         }
         evidence.last_saved_frame_host_s = host; evidence.saved_frames += 1
-        if diagnosticMovie != nil {
+        if boundedMovie != nil {
             if firstPTS == nil { firstPTS = pts }
             lastPTS = pts
             lastDuration = sample.duration
@@ -113,9 +130,9 @@ final class MacRecording {
         guard evidence.saved_frames > 0, writer.status == .writing else {
             if writer.status == .writing { writer.cancelWriting() }; completed(); return
         }
-        if let diagnosticMovie {
+        if let boundedMovie {
             guard let firstPTS, let lastPTS,
-                  let end = diagnosticMovie.end(first: firstPTS, last: lastPTS, lastDuration: lastDuration) else {
+                  let end = boundedMovie.end(first: firstPTS, last: lastPTS, lastDuration: lastDuration) else {
                 writer.cancelWriting(); completed(); return
             }
             writer.endSession(atSourceTime: end)
@@ -123,9 +140,34 @@ final class MacRecording {
         }
         input.markAsFinished(); writer.finishWriting(completionHandler: completed)
     }
+    func checkEvidenceStorage(at now: Double) -> Bool {
+        guard evidenceRecording else { return true }
+        guard evidence.evidence_storage_failure == nil else { return false }
+        if now - lastStorageCheck >= 1 {
+            lastStorageCheck = now
+            do {
+                try EvidenceRecordingPolicy.requireSpace(at: url.deletingLastPathComponent(),
+                    bytes: EvidenceRecordingPolicy.freeFloor + EvidenceRecordingPolicy.videoHeadroom)
+                if FileManager.default.fileExists(atPath: url.path) {
+                    try EvidenceRecordingPolicy.validateVideoProgress(EvidenceRecordingPolicy.fileBytes(url))
+                }
+            } catch let reason as EvidenceRecordingPolicy.StorageFailure { evidence.evidence_storage_failure = reason }
+            catch { evidence.evidence_storage_failure = .writerFailed }
+        }
+        return evidence.evidence_storage_failure == nil
+    }
+
     func persistEvidence(finishedAt: Double) throws {
+        if evidenceRecording, writer.status == .completed,
+           (try? EvidenceRecordingPolicy.requireTransferable(url, name: "mac.mov")) == nil {
+            evidence.evidence_storage_failure = .transferLimit
+        }
         evidence.finish_callback_host_s = finishedAt
         let data = try JSONEncoder().encode(evidence)
+        if evidenceRecording {
+            guard data.count <= EvidenceRecordingPolicy.manifestBytes else { throw EvidenceRecordingPolicy.StorageFailure.manifestBudget }
+            try EvidenceRecordingPolicy.requireSpace(at: url.deletingLastPathComponent(), bytes: Int64(data.count))
+        }
         try data.write(to: url.deletingLastPathComponent().appendingPathComponent("mac-timing.json"), options: .atomic)
     }
     func cancelPreparation() {

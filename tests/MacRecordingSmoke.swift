@@ -62,6 +62,7 @@ import Foundation
   let cancel=try MacRecording(url:root.appendingPathComponent("cancel.mov"),format:frame.formatDescription!,requestedStart:20,prepareRequested:19,now:{19.1})
   cancel.cancelPreparation();precondition(!fm.fileExists(atPath:cancel.url.path))
   try await diagnosticDeadline(root)
+  try await evidenceDeadline(root)
   print("PASS: synthetic native-PTS writer; prepare-before-commit; actual first frame retained; stop; cancellation; start and duration assessed separately")
  }
 
@@ -148,6 +149,73 @@ import Foundation
    } else {
     precondition(writer.evidence.diagnostic_capture == nil && presentation > 4)
    }
+  }
+ }
+
+ static func evidenceDeadline(_ root: URL) async throws {
+  let start = 100.0
+  let window = DiagnosticCaptureWindow(start: start, duration: EvidenceRecordingPolicy.duration)!
+  let limit = DiagnosticMovieLimit(window: window, nativeDeadline: CMTime(value: 1720, timescale: 1))!
+  let format = try sample(1000).formatDescription!
+  let cases: [(String, Double, Double, Double)] = [
+   ("no-stop", 719.99, 750, 660),
+   ("finish", 75.25, 75.30, 15.283333),
+   ("interrupted", 60.75, 60.95, 0.783333),
+   ("normal-30", 29.9, 30, 0.083333)
+  ]
+  for (name, last, stopped, expectedDuration) in cases {
+   let isEvidence = name != "normal-30"
+   let first = isEvidence ? 60.0 : last - 0.05
+   let folder = root.appendingPathComponent(name)
+   try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+   let url = folder.appendingPathComponent("mac.mov")
+   let writer = try MacRecording(url: url, format: format, requestedStart: start, prepareRequested: 99,
+                                 diagnosticMovie: isEvidence ? limit : nil, evidenceRecording: isEvidence, now: { 99.5 })
+   writer.commit(now: 99.9)
+   for offset in [first, last] {
+    let frame = try sample(1000 + offset)
+    var attempts = 0
+    while !writer.append(frame, host: start + offset, callback: start + stopped) {
+     attempts += 1
+     precondition(attempts < 200)
+     try await Task.sleep(nanoseconds: 5_000_000)
+    }
+   }
+   if name == "no-stop" {
+    for offset in [720.0, 749.9] {
+     let outside = try sample(1000 + offset)
+     precondition(!writer.append(outside, host: start + offset, callback: start + stopped))
+    }
+    let lateNative = try sample(1720)
+    precondition(!writer.append(lateNative, host: start + 719.999, callback: start + stopped))
+   }
+   let done = DispatchSemaphore(value: 0)
+   writer.stop(now: start + stopped) { done.signal() }
+   precondition(done.wait(timeout: .now() + 10) == .success && writer.writer.status == .completed)
+   let afterStop = try sample(1000 + stopped)
+   precondition(!writer.append(afterStop, host: start + stopped, callback: start + stopped))
+   try writer.persistEvidence(finishedAt: start + stopped + 1)
+   let asset = AVURLAsset(url: url)
+   let tracks = try await asset.loadTracks(withMediaType: .video)
+   let audio = try await asset.loadTracks(withMediaType: .audio)
+   let reader = try AVAssetReader(asset: asset)
+   let output = AVAssetReaderTrackOutput(track: tracks[0], outputSettings: nil)
+   reader.add(output); precondition(reader.startReading())
+   var actual = [Double]()
+   while let frame = output.copyNextSampleBuffer() {
+    for index in 0..<CMSampleBufferGetNumSamples(frame) {
+     var time = CMSampleTimingInfo()
+     precondition(CMSampleBufferGetSampleTimingInfo(frame, at: index, timingInfoOut: &time) == noErr)
+     actual.append(time.presentationTimeStamp.seconds)
+    }
+   }
+   let duration = try await asset.load(.duration).seconds
+   precondition(audio.isEmpty && reader.status == .completed)
+   precondition(actual.count == 2, "\(name) \(actual)")
+   precondition(abs(actual.max()! - (last - first)) < 0.001)
+   precondition(abs(duration - expectedDuration) < 0.003, "\(name) duration \(duration)")
+   precondition(writer.evidence.evidence_storage_failure == nil)
+   print("PASS Mac evidence writer \(name): last \(last), duration \(duration), audio tracks \(audio.count)")
   }
  }
 

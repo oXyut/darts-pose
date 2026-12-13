@@ -179,13 +179,15 @@ struct ObservationArchive {
     }
 
     @discardableResult
-    func store<T: Encodable>(_ value: T, at destination: URL, allowExisting: Bool = true) throws -> Bool {
+    func store<T: Encodable>(_ value: T, at destination: URL, allowExisting: Bool = true,
+                             checkSize: ((Int64) throws -> Void)? = nil) throws -> Bool {
         let fm = FileManager.default
         let folder = destination.deletingLastPathComponent()
         try fm.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         let bytes = try encoder.encode(value)
+        try checkSize?(Int64(bytes.count))
         let temporary = folder.appendingPathComponent("." + UUID().uuidString + ".tmp")
         defer { try? fm.removeItem(at: temporary) }
         try bytes.write(to: temporary, options: .withoutOverwriting)
