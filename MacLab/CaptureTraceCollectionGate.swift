@@ -178,14 +178,47 @@ struct CaptureTracePrivateStage {
 
     init(gate: CaptureTraceCollectionGate, privateParent: URL) throws {
         self.gate = gate
-        directory = privateParent.appendingPathComponent(gate.grant.uuidString, isDirectory: true)
+        directory = Self.pendingDirectory(gate.grant, in: privateParent)
         guard !FileManager.default.fileExists(atPath: directory.path) else { throw CaptureTraceArchive.Failure.conflict }
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
                                                 attributes: [.posixPermissions: 0o700])
         archive = CaptureTraceArchive(root: directory)
     }
 
+    private static let prefix = "pending-trace-"
+
+    static func pendingDirectory(_ grant: UUID, in parent: URL) -> URL {
+        parent.appendingPathComponent(prefix + grant.uuidString, isDirectory: true)
+    }
+
+    /// At exclusive owner startup only. These directories were never published.
+    /// Even a stored terminal does not make a previous process's grant current.
+    static func discardUnpublishedAfterRestart(in privateParent: URL) throws -> Int {
+        let fm = FileManager.default
+        let keys: [URLResourceKey] = [.isDirectoryKey, .isSymbolicLinkKey]
+        let parent = try privateParent.resourceValues(forKeys: Set(keys))
+        guard parent.isDirectory == true, parent.isSymbolicLink != true else {
+            throw CaptureTraceArchive.Failure.invalidInput
+        }
+        var removed = 0
+        for entry in try fm.contentsOfDirectory(at: privateParent, includingPropertiesForKeys: keys) {
+            let name = entry.lastPathComponent
+            guard name.hasPrefix(prefix),
+                  let grant = UUID(uuidString: String(name.dropFirst(prefix.count))),
+                  name == prefix + grant.uuidString else { continue }
+            try fm.removeItem(at: entry)
+            removed += 1
+        }
+        return removed
+    }
+
     var hasVerifiedReceipt: Bool { gate.hasVerifiedReceipt }
+
+    func preflight(name: String, bytes: Int, receiver: CaptureTraceCollectionGate.TrustedReceiver,
+                   now: Double) throws {
+        var probe = gate
+        _ = try probe.admit(name: name, byteCount: bytes, receiver: receiver, now: now)
+    }
 
     /// Bytes are handed in from a bounded receiver after its own admission.
     /// The grant is spent after any decode/write/verification failure.
@@ -219,5 +252,75 @@ struct CaptureTracePrivateStage {
         gate.revoke()
         do { try FileManager.default.removeItem(at: directory) }
         catch let error as NSError where error.domain == NSCocoaErrorDomain && error.code == NSFileNoSuchFileError {}
+    }
+}
+
+
+/// One locally assigned slot, on the same serial executor as the authenticated
+/// callback. No wire receiver is instantiated here.
+struct CaptureTraceReceiveController {
+    typealias Gate = CaptureTraceCollectionGate
+    enum Failure: Error, Equatable { case staleCallback, busy, invalidLength }
+    struct Ticket: Equatable {
+        fileprivate let id: UUID
+        fileprivate let name: String
+        fileprivate let length: Int
+        fileprivate let beganAt: Double
+    }
+
+    private let receiver: Gate.TrustedReceiver
+    private var stage: CaptureTracePrivateStage
+    private var incoming: Ticket?
+    private var stopped = false
+
+    init(slot: Gate.Role, receiver: Gate.TrustedReceiver, scope: Gate.Scope,
+         sourceOptIn: Gate.Scope?, macOptIn: Gate.Scope?, parent: URL,
+         now: Double, ttl: Double, resourceBudget: Int, totalBudget: Int) throws {
+        guard receiver.role == slot else { throw Gate.Failure.wrongPeer }
+        let gate = try Gate(scope: scope, sourceTransferConsent: sourceOptIn, macTransferConsent: macOptIn,
+                            receiver: receiver, now: now, ttl: ttl, maxResourceBytes: resourceBudget,
+                            maxTotalBytes: totalBudget)
+        stage = try CaptureTracePrivateStage(gate: gate, privateParent: parent)
+        self.receiver = receiver
+        grant = gate.grant
+    }
+
+    let grant: UUID
+    var hasVerifiedReceipt: Bool { !stopped && stage.hasVerifiedReceipt }
+
+    mutating func begin(name: String, advertisedLength: Int,
+                        callback: Gate.TrustedReceiver, now: Double) throws -> Ticket {
+        guard !stopped, callback == receiver else { throw Failure.staleCallback }
+        guard incoming == nil else { throw Failure.busy }
+        try stage.preflight(name: name, bytes: advertisedLength, receiver: callback, now: now)
+        let ticket = Ticket(id: UUID(), name: name, length: advertisedLength, beganAt: now)
+        incoming = ticket
+        return ticket
+    }
+
+    /// The calling stream must independently stop at this byte budget before
+    /// creating Data; the advertised length is not proof of bytes received.
+    mutating func finish(_ bytes: Data, ticket: Ticket, callback: Gate.TrustedReceiver, now: Double) throws {
+        guard !stopped, callback == receiver, incoming == ticket else { throw Failure.staleCallback }
+        incoming = nil
+        do {
+            guard now.isFinite, now >= ticket.beganAt else { throw Gate.Failure.expired }
+            guard bytes.count == ticket.length else { throw Failure.invalidLength }
+            try stage.store(bytes, name: ticket.name, receiver: callback, now: now)
+        } catch {
+            try cancel()
+            throw error
+        }
+    }
+
+    mutating func disconnected(_ callback: Gate.TrustedReceiver) throws {
+        guard callback == receiver else { return }
+        try cancel()
+    }
+
+    mutating func cancel() throws {
+        stopped = true
+        incoming = nil
+        try stage.cancelAndDiscard()
     }
 }
