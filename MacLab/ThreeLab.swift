@@ -543,6 +543,7 @@ final class ThreeControl: ObservableObject {
 }
 
 struct ThreeLabView: View {
+    @State private var showCountUpHistory = false
     @StateObject private var lab = ThreeControl()
     @State private var selected = ""
     @State private var showBoard = false
@@ -716,6 +717,14 @@ struct ThreeLabView: View {
                 Button(lab.boardSetup == nil ? "盤面を補正…" : "盤面を補正し直す…") { openCalibration() }
                     .disabled(!lab.canCalibrate(selected))
                 Button("盤面計測…") { showBoard = true }
+                if !LabBuildScope.diagnostics {
+                    Button("カウントアップ履歴…") { showCountUpHistory = true }
+                        .sheet(isPresented: $showCountUpHistory) {
+                            CountUpHistoryView(history: CountUpHistory(root: LabBuildScope.applicationSupportDirectory
+                                .appendingPathComponent("CountUp", isDirectory: true)))
+                            .frame(minWidth: 560, minHeight: 440)
+                        }
+                }
 #if POSE_TRACE_RECEIVER
                 if LabBuildScope.diagnostics {
                     Button("観測ログの4秒検証…") { showDiagnosticsProbe = true }

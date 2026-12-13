@@ -4,13 +4,13 @@ struct CountUpCore {
     static let throwsPerRound = 3
     static let throwCount = roundCount * throwsPerRound
 
-    enum Source: Equatable {
+    enum Source: Codable, Equatable {
         case scoringDisplay
         case throwDetection
         case gameControl
     }
 
-    struct Evidence: Equatable {
+    struct Evidence: Codable, Equatable {
         /// Stable across delivery retries and unique within the game, including across sources.
         let eventID: String
         let source: Source
@@ -18,7 +18,7 @@ struct CountUpCore {
         let observedAt: UInt64
     }
 
-    struct Position: Hashable, Comparable {
+    struct Position: Codable, Hashable, Comparable {
         let round: Int
         let throwInRound: Int
 
@@ -38,29 +38,29 @@ struct CountUpCore {
         }
     }
 
-    enum ThrowOrder: Equatable {
+    enum ThrowOrder: Codable, Equatable {
         case known(Position)
         case unknown(round: Int?)
     }
 
-    enum MissingScore: Equatable {
+    enum MissingScore: Codable, Equatable {
         case notObserved
         case displayUnavailable
     }
 
-    enum ObservedScore: Equatable {
+    enum ObservedScore: Codable, Equatable {
         case points(Int)
         case unknown(MissingScore)
     }
 
-    enum StopReason: Equatable {
+    enum StopReason: Codable, Equatable {
         case operatorStopped
         case recordingLimit
         case disconnected
         case other
     }
 
-    enum Input: Equatable {
+    enum Input: Codable, Equatable {
         case start
         case throwObserved(order: ThrowOrder, score: ObservedScore)
         /// A total update with no individual scores for the affected throws.
@@ -72,13 +72,13 @@ struct CountUpCore {
         case stop(StopReason)
     }
 
-    struct Event: Equatable {
+    struct Event: Codable, Equatable {
         let gameID: String
         let evidence: Evidence
         let input: Input
     }
 
-    enum Phase: Equatable {
+    enum Phase: Codable, Equatable {
         case waitingForStart
         case receivingThrows(round: Int)
         case roundEnded(round: Int)
@@ -88,7 +88,7 @@ struct CountUpCore {
         case stopped(StopReason)
     }
 
-    enum UnmatchedReason: Equatable {
+    enum UnmatchedReason: Codable, Equatable {
         case unknownThrowOrder
         case aggregateOnly
         case invalidThrowPosition
@@ -118,17 +118,17 @@ struct CountUpCore {
         case rejected(Rejection)
     }
 
-    struct UnmatchedEvent: Equatable {
+    struct UnmatchedEvent: Codable, Equatable {
         let event: Event
         let reason: UnmatchedReason
     }
 
-    struct ScoreEvidence: Equatable {
+    struct ScoreEvidence: Codable, Equatable {
         let points: Int
         let evidence: Evidence
     }
 
-    enum ThrowScore: Equatable {
+    enum ThrowScore: Codable, Equatable {
         case unknown(MissingScore)
         case confirmed(ScoreEvidence)
         case conflicting(first: ScoreEvidence, second: ScoreEvidence)
@@ -139,7 +139,7 @@ struct CountUpCore {
         }
     }
 
-    struct ThrowRecord: Equatable {
+    struct ThrowRecord: Codable, Equatable {
         let position: Position
         let firstEvidence: Evidence
         fileprivate(set) var score: ThrowScore

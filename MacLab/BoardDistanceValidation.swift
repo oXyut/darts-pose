@@ -118,7 +118,7 @@ enum BoardDistanceValidation {
         case bounced
     }
 
-    enum MissingReason: Equatable {
+    enum MissingReason: String, Codable, Equatable {
         case scoreOnly
         case tipOccluded
         case offBoard
@@ -131,7 +131,7 @@ enum BoardDistanceValidation {
         case unprojectableTip
     }
 
-    struct Measurement: Equatable {
+    struct Measurement: Codable, Equatable {
         let calibrationRevision: UUID
         let locationMM: BoardPoint
         let distanceMM: Double

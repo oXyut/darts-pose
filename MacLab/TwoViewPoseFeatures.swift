@@ -140,6 +140,82 @@ enum TwoViewPoseFeatures {
                          side: side.map { try evaluateView($0, window, throwID, arm) })
     }
 
+    struct RangeEvaluation {
+        let value: Double
+        let verifiedBounds: ClosedRange<Double>?
+        let validSamples: Int
+        let expectedSamples: Int
+    }
+
+    /// Check every change in frame or expected-slot membership as the release moves.
+    /// Between changes the median is constant and only the gaps at the window edges vary.
+    static func evaluateRange(_ input: ViewInput, throwID: UUID, arm: ThrowingArm,
+                              releaseSeconds: ClosedRange<Double>, relativeClockErrorSeconds: Double,
+                              deadline: Double, featureError: Double?) throws -> RangeEvaluation? {
+        let lo = releaseSeconds.lowerBound - relativeClockErrorSeconds
+        let hi = releaseSeconds.upperBound + relativeClockErrorSeconds
+        guard lo.isFinite, hi.isFinite, relativeClockErrorSeconds >= 0, lo >= 0.3,
+              hi - lo < 0.25, hi - 0.05 <= deadline else { return nil }
+        let period = input.schedule.periodSeconds
+        let origin = input.schedule.referenceSeconds
+        let tolerance = 4 * max(origin.ulp, lo.ulp, hi.ulp)
+        guard period.isFinite, origin.isFinite, period > tolerance else { throw InvalidInput.schedule }
+
+        var changes: Set<Double> = [lo, hi]
+        func record(_ time: Double) {
+            guard (lo...hi).contains(time) else { return }
+            changes.insert(time)
+            if time > lo { changes.insert(time.nextDown) }
+            if time < hi { changes.insert(time.nextUp) }
+        }
+        for offset in [0.30, 0.05] {
+            let start = ((lo - origin - offset) / period).rounded(.down) - 1
+            let end = ((hi - origin - offset) / period).rounded(.up) + 1
+            guard end - start <= 1_000, let first = Int64(exactly: start), let last = Int64(exactly: end) else {
+                throw InvalidInput.schedule
+            }
+            for slot in first...last {
+                let shift = origin.addingProduct(Double(slot), period) + offset
+                for adjustment in [-2 * tolerance, -tolerance, 0, tolerance, 2 * tolerance] {
+                    record(shift + adjustment)
+                }
+            }
+            for frame in input.observations where frame.throwID == throwID && frame.connectionEpoch == input.connectionEpoch {
+                if let capture = frame.convertedCaptureSeconds { record(capture + offset) }
+            }
+        }
+        let edges = changes.sorted()
+        let midpoints = zip(edges, edges.dropFirst()).map { $0 + ($1 - $0) / 2 }
+        var medians: [Double] = []
+        var valid = Int.max
+        var expected = 0
+        let nominal = releaseSeconds.lowerBound + (releaseSeconds.upperBound - releaseSeconds.lowerBound) / 2
+        var nominalValue: Double?
+        for release in edges + midpoints + [nominal] {
+            let window = Window(startSeconds: release - 0.3, endSeconds: release - 0.05, displayDeadlineSeconds: deadline)
+            let result = try evaluateView(input, window, throwID, arm)
+            let value: Double
+            switch result.feature {
+            case .frontRelativeElbowHeight(let feature)?, .sideProjectedElbowDegrees(let feature)?: value = feature
+            case nil: return nil
+            }
+            medians.append(value)
+            if release == nominal { nominalValue = value }
+            valid = min(valid, result.quality.validCount)
+            expected = max(expected, result.quality.expectedCount)
+        }
+        guard let value = nominalValue, let minimum = medians.min(), let maximum = medians.max() else { return nil }
+        var bounds: ClosedRange<Double>?
+        if let featureError, featureError.isFinite, featureError >= 0 {
+            let lower = minimum - featureError
+            let upper = maximum + featureError
+            if lower.isFinite, upper.isFinite {
+                bounds = input.role == .side ? max(0, lower)...min(180, upper) : lower...upper
+            }
+        }
+        return .init(value: value, verifiedBounds: bounds, validSamples: valid, expectedSamples: expected)
+    }
+
     private struct Candidate {
         let observation: Observation
         let time: Double

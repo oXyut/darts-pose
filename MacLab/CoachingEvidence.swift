@@ -1,16 +1,16 @@
 import Foundation
 
-/// The provisional, same-game comparison of observed bull-center distances.
+/// Provisional comparison of observed bull-center distances under matching conditions.
 enum CoachingEvidence {
     static let minimumVerifiedThrowsPerGroup = 3
     static let minimumUsefulDifferenceMM = 10.0
 
-    enum Group: Equatable {
+    enum Group: String, Codable, Equatable {
         case lowerElbow, higherElbow
     }
 
-    struct Conditions: Equatable {
-        enum Arm: Equatable { case left, right }
+    struct Conditions: Codable, Equatable {
+        enum Arm: String, Codable, Equatable { case left, right }
 
         let playerID: String
         let aimID: String
@@ -28,13 +28,13 @@ enum CoachingEvidence {
         let sideElbowAngleDegrees: ClosedRange<Double>
     }
 
-    enum Landing {
+    enum Landing: Codable, Equatable {
         case measured(centerDistanceMM: Double, verifiedBoundsMM: ClosedRange<Double>?)
         case unmeasured(onBoardConfirmed: Bool, verifiedBoundsMM: ClosedRange<Double>?)
         case confirmedOffBoardOrBounce
     }
 
-    struct Throw {
+    struct Throw: Codable, Equatable {
         let id: UUID
         let gameID: UUID
         let conditions: Conditions
@@ -50,7 +50,7 @@ enum CoachingEvidence {
         case invalidMeasurement(UUID)
     }
 
-    struct Counts: Equatable {
+    struct Counts: Codable, Equatable {
         fileprivate(set) var throwsSeen = 0
         fileprivate(set) var confirmedOffBoardOrBounce = 0
         fileprivate(set) var unmeasured = 0
@@ -77,7 +77,7 @@ enum CoachingEvidence {
         }
     }
 
-    struct GroupSummary: Equatable {
+    struct GroupSummary: Codable, Equatable {
         /// Includes misses and unmeasured throws whose side condition and front group are definite.
         let counts: Counts
         let observedDistanceCount: Int
@@ -88,20 +88,20 @@ enum CoachingEvidence {
         let possibleAdditionalThrowCount: Int
     }
 
-    enum WithholdingReason: Equatable {
+    enum WithholdingReason: String, Codable, Equatable {
         case insufficientVerifiedThrows
         case unboundedCandidateDistances
         case differenceMayReverseOrVanish
         case differenceMayBeTooSmall
     }
 
-    enum Decision: Equatable {
-        /// An observed association in one game supports trying this elbow-height group.
+    enum Decision: Codable, Equatable {
+        /// The observed association supports trying this elbow-height group.
         case provisionalTrial(Group)
         case withheld([WithholdingReason])
     }
 
-    struct Result: Equatable {
+    struct Result: Codable, Equatable {
         let counts: Counts
         let lowerElbow: GroupSummary
         let higherElbow: GroupSummary
@@ -112,9 +112,10 @@ enum CoachingEvidence {
         let decision: Decision
     }
 
-    /// Pass one canonical record per throw. Unrelated games and conditions are filtered out.
+    /// Pass one canonical record per throw. Only the current game and explicitly eligible prior games are used.
     /// The caller supplies independently verified bounds; calibration targets are insufficient.
-    static func evaluate(_ comparison: Comparison, records: [Throw]) throws -> Result {
+    static func evaluate(_ comparison: Comparison, records: [Throw],
+                         priorGameIDs: Set<UUID> = []) throws -> Result {
         let ids = [comparison.conditions.playerID, comparison.conditions.aimID,
                    comparison.conditions.equipmentID, comparison.conditions.captureCompatibilityID]
         guard ids.allSatisfy({ !$0.isEmpty }),
@@ -129,7 +130,8 @@ enum CoachingEvidence {
         var seen = Set<UUID>()
         var unbounded: [UUID] = []
 
-        for record in records where record.gameID == comparison.gameID && record.conditions == comparison.conditions {
+        for record in records where (record.gameID == comparison.gameID || priorGameIDs.contains(record.gameID))
+            && record.conditions == comparison.conditions {
             guard seen.insert(record.id).inserted else { throw InputError.duplicateThrowID(record.id) }
             guard record.frontElbowHeight.map(finite) ?? true,
                   record.sideElbowAngleDegrees.map(validAngle) ?? true,
@@ -322,13 +324,13 @@ enum CoachingPresentationTiming {
         case noneInGame
     }
 
-    enum ScreenStatus: Equatable {
+    enum ScreenStatus: String, Codable, Equatable {
         case missing
         case onTime
         case outsideWindow
     }
 
-    enum AudioStatus: Equatable {
+    enum AudioStatus: String, Codable, Equatable {
         case onTime
         case interrupted
         case skipped
@@ -338,7 +340,7 @@ enum CoachingPresentationTiming {
         case outsideWindow
     }
 
-    enum Delivery: Equatable {
+    enum Delivery: String, Codable, Equatable {
         case screenAndAudioOnTime
         case screenOnly
         case unaccepted
@@ -348,7 +350,7 @@ enum CoachingPresentationTiming {
         case invalidTimestamp
     }
 
-    struct Result: Equatable {
+    struct Result: Codable, Equatable {
         let screen: ScreenStatus
         let audio: AudioStatus
         let delivery: Delivery

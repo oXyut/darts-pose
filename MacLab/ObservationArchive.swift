@@ -169,7 +169,7 @@ struct ObservationArchive {
 
     private struct Version: Decodable { let schemaVersion: Int }
 
-    private func load<T: Decodable>(_ type: T.Type, from url: URL) throws -> T {
+    func load<T: Decodable>(_ type: T.Type, from url: URL) throws -> T {
         let data = try Data(contentsOf: url)
         let decoder = JSONDecoder()
         guard try decoder.decode(Version.self, from: data).schemaVersion == 1 else {
@@ -178,7 +178,8 @@ struct ObservationArchive {
         return try decoder.decode(type, from: data)
     }
 
-    private func store<T: Encodable>(_ value: T, at destination: URL) throws {
+    @discardableResult
+    func store<T: Encodable>(_ value: T, at destination: URL, allowExisting: Bool = true) throws -> Bool {
         let fm = FileManager.default
         let folder = destination.deletingLastPathComponent()
         try fm.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
@@ -193,9 +194,11 @@ struct ObservationArchive {
         // publishing the same identifier concurrently cannot replace earlier bytes.
         do {
             try fm.linkItem(at: temporary, to: destination)
+            return true
         } catch {
             guard let existing = try? Data(contentsOf: destination) else { throw error }
-            guard existing == bytes else { throw Failure.conflict }
+            if allowExisting && existing != bytes { throw Failure.conflict }
+            return false
         }
     }
 }
