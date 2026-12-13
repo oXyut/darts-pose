@@ -12,6 +12,8 @@ struct CaptureTraceInspection {
         let nativeTimedFrames: Int
         let hostTimedPoseFrames: Int
         let poseFrames: Int
+        let imageBasisPoseFrames: Int
+        var timingOnlyPoseFrames: Int { poseFrames - imageBasisPoseFrames }
         let knownPhysicalDrops: Int
         let unknownSpans: Int
         let observationsIncomplete: Bool
@@ -36,7 +38,7 @@ struct CaptureTraceInspection {
 
     static func read(archive: CaptureTraceArchive, takeID: UUID) throws -> Summary {
         let seal = try archive.verify(takeID: takeID)
-        var foundBegin = false, session: UUID?, pose = 0, native = 0, hostPose = 0, dropped = 0
+        var foundBegin = false, session: UUID?, pose = 0, native = 0, hostPose = 0, basisPose = 0, dropped = 0
         for i in 0..<seal.chunkCount {
             for event in try archive.chunk(takeID: takeID, index: i).records {
                 switch event {
@@ -49,6 +51,7 @@ struct CaptureTraceInspection {
                     switch outcome {
                     case .pose:
                         pose += 1
+                        if stamp.imageBasis?.supportsImagePlaneMetrics == true { basisPose += 1 }
                         if stamp.sourceHostSeconds != nil { hostPose += 1 }
                     case .physicalDrop: dropped += 1
                     default: break
@@ -59,7 +62,7 @@ struct CaptureTraceInspection {
         }
         guard foundBegin else { throw Failure.missingBegin }
         return .init(takeID: takeID, sessionID: session, sourceFrames: Int(seal.frameCount),
-                     nativeTimedFrames: native, hostTimedPoseFrames: hostPose, poseFrames: pose,
+                     nativeTimedFrames: native, hostTimedPoseFrames: hostPose, poseFrames: pose, imageBasisPoseFrames: basisPose,
                      knownPhysicalDrops: dropped, unknownSpans: seal.indeterminateSpanCount,
                      observationsIncomplete: seal.observationsIncomplete)
     }
