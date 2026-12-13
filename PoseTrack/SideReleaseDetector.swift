@@ -150,7 +150,7 @@ struct SideReleaseDetector {
               c.maximumDartLengthPixels < c.search.width / 2 else { return nil }
         let hasReference = background.bgra.withUnsafeBytes { buffer in
             let raster = Raster(pixels: background, bytes: buffer.bindMemory(to: UInt8.self))
-            return c.anchors.allSatisfy { Self.isTextured($0, in: raster) }
+            return c.anchors.allSatisfy { Self.canDetectSmallShifts($0, in: raster) }
                 && !Self.containsLime(c.search, in: raster, minimum: c.markerAreaPixels.lowerBound)
         }
         guard hasReference else { return nil }
@@ -381,17 +381,23 @@ struct SideReleaseDetector {
         return false
     }
 
-    private static func isTextured(_ area: Area, in raster: Raster) -> Bool {
-        var contrastEdges = 0
-        for y in area.y...area.bottom {
-            for x in area.x..<area.right {
-                let a = raster.offset(x, y), b = raster.offset(x + 1, y)
-                if abs(Int(raster.bytes[a + 1]) - Int(raster.bytes[b + 1])) >= 30 {
-                    contrastEdges += 1
+    private static func canDetectSmallShifts(_ area: Area, in raster: Raster) -> Bool {
+        // A patch must distinguish shifts in both axes, including diagonals.
+        // Parallel stripes and short repeating patterns are ambiguous anchors.
+        for dy in -2...2 {
+            for dx in -2...2 where dx != 0 || dy != 0 {
+                var compared = 0, different = 0
+                for y in area.y...area.bottom {
+                    for x in area.x...area.right where area.contains(x + dx, y + dy) {
+                        let a = raster.offset(x, y), b = raster.offset(x + dx, y + dy)
+                        compared += 1
+                        if abs(Int(raster.bytes[a + 1]) - Int(raster.bytes[b + 1])) >= 30 { different += 1 }
+                    }
                 }
+                if different * 4 < compared { return false }
             }
         }
-        return contrastEdges >= area.width * area.height / 6
+        return true
     }
 
     private func isStable(_ area: Area, frame: Raster, baseline: Raster) -> Bool {
