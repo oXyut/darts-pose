@@ -135,6 +135,9 @@ final class LabPeer: NSObject, MCSessionDelegate, MCNearbyServiceAdvertiserDeleg
     private func authenticated(_ p:MCPeerID) {
         advertiser?.stopAdvertisingPeer(); browser?.stopBrowsingForPeers()
         peer = p; authenticatedResourceEpoch = UUID(); pairing = ""; exchange = nil; newKey = nil
+#if os(macOS) && POSE_TRACE_RECEIVER
+        authenticatedTracePeerID = UUID()
+#endif
         onReady?(true)
     }
     private func reject() {
@@ -162,6 +165,140 @@ final class LabPeer: NSObject, MCSessionDelegate, MCNearbyServiceAdvertiserDeleg
     private(set) var authenticatedResourceEpoch: UUID?
     var onFile: ((String, URL) -> Void)?
     private var isHost = false
+#if os(macOS) && POSE_TRACE_RECEIVER
+    private var traceStream: TraceStreamState?
+    private let traceStreamWorker = DispatchQueue(label: "posetrack.trace.stream")
+    private(set) var authenticatedTracePeerID: UUID?
+
+    private final class TraceStreamState {
+        let receiver: CaptureTraceCollectionGate.TrustedReceiver
+        var controller: CaptureTraceReceiveController
+        private let lock = NSLock()
+        private var ended = false
+
+        init(receiver: CaptureTraceCollectionGate.TrustedReceiver, controller: CaptureTraceReceiveController) {
+            self.receiver = receiver
+            self.controller = controller
+        }
+
+        var isCancelled: Bool {
+            lock.lock(); defer { lock.unlock() }
+            return ended
+        }
+
+        func cancel() throws {
+            lock.lock(); ended = true; lock.unlock()
+            try controller.cancel()
+        }
+    }
+
+    /// No caller arms the default app. The controller must supply independently
+    /// obtained exact transfer consent from both endpoints before arming.
+    func armTraceReceive(slot: CaptureTraceCollectionGate.Role,
+                         captureScope: CaptureTraceCollectionGate.Scope,
+                         sourceConsent: CaptureTraceCollectionGate.Scope?,
+                         macConsent: CaptureTraceCollectionGate.Scope?,
+                         privateParent: URL) throws -> UUID {
+        precondition(Thread.isMainThread)
+        guard isHost, peer != nil, secureHandshake, traceStream == nil,
+              let epoch = authenticatedResourceEpoch, let peerID = authenticatedTracePeerID else {
+            throw CaptureTraceCollectionGate.Failure.wrongPeer
+        }
+        let identity = CaptureTraceCollectionGate.TrustedReceiver(authenticated: true, peer: peerID, epoch: epoch, role: slot)
+        let controller = try CaptureTraceReceiveController(slot: slot, receiver: identity, scope: captureScope,
+            sourceOptIn: sourceConsent, macOptIn: macConsent, parent: privateParent,
+            now: LabClock.now, ttl: 120, resourceBudget: 4 * 1024 * 1024, totalBudget: 64 * 1024 * 1024)
+        let pending = TraceStreamState(receiver: identity, controller: controller)
+        traceStream = pending
+        DispatchQueue.main.asyncAfter(deadline: .now() + 120) { [weak self, weak pending] in
+            guard let self, let pending, self.traceStream === pending, !pending.controller.hasVerifiedReceipt else { return }
+            do { try self.discardTraceReceive() }
+            catch { self.onError?("観測ログの一時ファイルを破棄できませんでした。") }
+        }
+        return controller.grant
+    }
+
+    var hasVerifiedTraceReceipt: Bool { traceStream?.controller.hasVerifiedReceipt == true }
+
+    func discardTraceReceive() throws {
+        precondition(Thread.isMainThread)
+        guard let traceStream else { return }
+        try traceStream.cancel()
+        self.traceStream = nil
+    }
+
+    private func handleTraceStream(_ stream: InputStream, name: String, from p: MCPeerID, session: MCSession) {
+        // The suffix is a declared size, not permission or proof of received bytes.
+        guard name.utf8.count <= 128, let separator = name.lastIndex(of: ":") else { stream.close(); return }
+        let artifact = String(name[..<separator])
+        let suffix = name[name.index(after: separator)...]
+        guard suffix.utf8.count <= 7, let count = Int(suffix),
+              String(count) == suffix, LabResourceRoute.isReservedTrace(artifact) else { stream.close(); return }
+        DispatchQueue.main.async {
+            guard session === self.link, self.isHost, self.peer == p,
+                  let state = self.traceStream, !state.isCancelled,
+                  self.authenticatedResourceEpoch == state.receiver.epoch,
+                  self.authenticatedTracePeerID == state.receiver.peer,
+                  let ticket = try? state.controller.begin(name: artifact, advertisedLength: count,
+                                                            callback: state.receiver, now: LabClock.now) else {
+                stream.close(); return
+            }
+            self.traceStreamWorker.async {
+                let bytes = Self.readTraceStream(stream, count: count, deadline: LabClock.now + 15,
+                                                 cancelled: { state.isCancelled })
+                DispatchQueue.main.async {
+                    guard session === self.link, self.peer == p, self.traceStream === state, !state.isCancelled,
+                          self.authenticatedResourceEpoch == state.receiver.epoch,
+                          self.authenticatedTracePeerID == state.receiver.peer else { return }
+                    do {
+                        guard let bytes else { throw CaptureTraceReceiveController.Failure.invalidLength }
+                        try state.controller.finish(bytes, ticket: ticket, callback: state.receiver, now: LabClock.now)
+                    } catch {
+                        do { try self.discardTraceReceive() }
+                        catch { self.onError?("観測ログの一時ファイルを破棄できませんでした。") }
+                    }
+                }
+            }
+        }
+    }
+
+    private final class TraceInputDelegate: NSObject, StreamDelegate {}
+
+    static func readTraceStream(_ stream: InputStream, count: Int, deadline: Double, cancelled: () -> Bool) -> Data? {
+        guard (1...4 * 1024 * 1024).contains(count) else { stream.close(); return nil }
+        let loop = RunLoop.current
+        let delegate = TraceInputDelegate()
+        stream.delegate = delegate
+        stream.schedule(in: loop, forMode: .default)
+        stream.open()
+        defer {
+            stream.close()
+            stream.remove(from: loop, forMode: .default)
+            stream.delegate = nil
+            withExtendedLifetime(delegate) {}
+        }
+        var bytes = Data()
+        var buffer = [UInt8](repeating: 0, count: 16_384)
+        while !cancelled(), LabClock.now < deadline {
+            switch stream.streamStatus {
+            case .atEnd: return bytes.count == count ? bytes : nil
+            case .error, .closed, .notOpen: return nil
+            default: break
+            }
+            guard stream.hasBytesAvailable else {
+                _ = loop.run(mode: .default, before: Date(timeIntervalSinceNow: 0.005))
+                continue
+            }
+            // At most one extra byte is ever read, only to detect an overrun.
+            let cap = min(buffer.count, count - bytes.count + 1)
+            let read = stream.read(&buffer, maxLength: cap)
+            if read < 0 || read > count - bytes.count { return nil }
+            if read == 0 { return bytes.count == count && !cancelled() ? bytes : nil }
+            bytes.append(contentsOf: buffer.prefix(read))
+        }
+        return nil
+    }
+#endif
 
     func host(code:String, scope:String? = nil, account:String? = nil, remembered:Bool = false) {
         reset(); isHost = true; pairing = code
@@ -182,6 +319,11 @@ final class LabPeer: NSObject, MCSessionDelegate, MCNearbyServiceAdvertiserDeleg
         browser?.startBrowsingForPeers()
     }
     func reset() {
+#if os(macOS) && POSE_TRACE_RECEIVER
+        do { try discardTraceReceive() }
+        catch { onError?("観測ログの一時ファイルを破棄できませんでした。") }
+        authenticatedTracePeerID = nil
+#endif
         advertiser?.stopAdvertisingPeer(); advertiser = nil
         browser?.stopBrowsingForPeers(); browser = nil
         peer = nil; authenticatedResourceEpoch = nil; attempt = nil; pairing = ""; nonce = nil
@@ -359,7 +501,13 @@ final class LabPeer: NSObject, MCSessionDelegate, MCNearbyServiceAdvertiserDeleg
         }
     }
 
-    func session(_ session: MCSession, didReceive stream: InputStream, withName n: String, fromPeer p: MCPeerID) { stream.close() }
+    func session(_ session: MCSession, didReceive stream: InputStream, withName n: String, fromPeer p: MCPeerID) {
+#if os(macOS) && POSE_TRACE_RECEIVER
+        handleTraceStream(stream, name: n, from: p, session: session)
+#else
+        stream.close()
+#endif
+    }
     func session(_ session: MCSession, didStartReceivingResourceWithName n: String, fromPeer p: MCPeerID, with progress: Progress) {
         if LabResourceRoute.isReservedTrace(n) { progress.cancel(); return }
         DispatchQueue.main.async {
