@@ -273,3 +273,47 @@ final class CaptureTraceOwner {
         return try operation()
     }
 }
+
+/// Main-queue authorization for asynchronous reads of one sealed trace.
+struct CaptureTraceTransfer {
+    enum Phase: Equatable { case readingCommit, ready(Int), reading(Int), writing(Int) }
+    struct Job: Equatable {
+        let id = UUID()
+        let lease: CaptureTraceOwner.Lease
+        let epoch: UUID
+    }
+
+    private(set) var job: Job?
+    private var phase: Phase?
+
+    mutating func begin(lease: CaptureTraceOwner.Lease, epoch: UUID) -> Job? {
+        guard job == nil else { return nil }
+        let next = Job(lease: lease, epoch: epoch)
+        job = next
+        phase = .readingCommit
+        return next
+    }
+
+    func allows(_ candidate: Job, epoch: UUID, phase expected: Phase) -> Bool {
+        job == candidate && candidate.epoch == epoch && phase == expected
+    }
+
+    @discardableResult
+    mutating func advance(_ candidate: Job, epoch: UUID, from: Phase, to: Phase) -> Bool {
+        guard allows(candidate, epoch: epoch, phase: from) else { return false }
+        phase = to
+        return true
+    }
+
+    @discardableResult
+    mutating func cancel(lease: CaptureTraceOwner.Lease) -> Bool {
+        guard job?.lease == lease else { return false }
+        clear()
+        return true
+    }
+
+    mutating func clear() {
+        job = nil
+        phase = nil
+    }
+}

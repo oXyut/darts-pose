@@ -512,8 +512,9 @@ final class LabPeer: NSObject, MCSessionDelegate, MCNearbyServiceAdvertiserDeleg
     }
 
     /// Called after the archive seals, since the number of chunks is then known.
-    func offerPreparedTrace(chunks: Int) -> Bool {
-        guard !isHost, traceOffer == nil, let (consent, deadline) = tracePreparation, LabClock.now < deadline else { return false }
+    func offerPreparedTrace(consent: LabTraceConsent, chunks: Int) -> Bool {
+        guard !isHost, traceOffer == nil, let (prepared, deadline) = tracePreparation,
+              prepared == consent, LabClock.now < deadline else { return false }
         let offer = LabTraceEnvelope(version: 1, negotiation: UUID(), consent: consent, chunks: chunks, grant: nil)
         guard offer.isValid else { return false }
         traceOffer = offer
@@ -527,12 +528,12 @@ final class LabPeer: NSObject, MCSessionDelegate, MCNearbyServiceAdvertiserDeleg
 
     /// This completion means the local stream was written, not that Mac kept a copy.
     @discardableResult
-    func sendPreparedTrace(_ bytes: Data, index: Int, written: @escaping (Bool) -> Void) -> Bool {
+    func sendPreparedTrace(_ bytes: Data, take: UUID, index: Int, written: @escaping (Bool) -> Void) -> Bool {
         precondition(Thread.isMainThread)
         guard !isHost, traceSender == nil, traceAwaitingIndex == nil, traceNextIndex == index,
               bytes.count <= 64 * 1024 * 1024 - traceBytesSent,
-              let peer, let grant = traceGrant, let epoch = authenticatedResourceEpoch,
-              let (_, deadline) = tracePreparation, LabClock.now < deadline,
+              let peer, let grant = traceGrant, grant.consent.take == take, let epoch = authenticatedResourceEpoch,
+              let (consent, deadline) = tracePreparation, consent == grant.consent, LabClock.now < deadline,
               let name = grant.streamName(index: index, bytes: bytes.count),
               let output = try? link.startStream(withName: name, toPeer: peer) else { return false }
         let writer = TraceWriter(stream: output, bytes: bytes, deadline: min(deadline, LabClock.now + 15))

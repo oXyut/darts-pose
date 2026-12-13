@@ -180,6 +180,12 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
     override init() {
         super.init()
         refresh()
+        capture.async { [weak self] in
+            guard let self else { return }
+            do { try LocalRecordingStore.recover(under: self.root) }
+            catch { self.report(error) }
+            DispatchQueue.main.async { self.refresh() }
+        }
         NotificationCenter.default.addObserver(self, selector: #selector(cameraInterrupted),
             name: AVCaptureSession.wasInterruptedNotification, object: session)
         NotificationCenter.default.addObserver(self, selector: #selector(cameraInterrupted),
@@ -470,15 +476,13 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
     private var labID: UUID?
     private var labCompletion: ((URL?) -> Void)?
 
-    private var labCommitRequired = false
-    private var labCommitted = false
-    private var labDue: Double?
+    private var labPreparation: LabWriterPreparation?
+    private var labPreparationReply: ((Bool) -> Void)?
 
     func labCommit(id: UUID, accepted: @escaping (Bool) -> Void) {
         capture.async {
-            let allowed = self.labID == id && self.labCommitRequired && self.active
-                && (self.labDue.map { LabClock.now < $0 } ?? false)
-            if allowed { self.labCommitted = true }
+            let allowed = self.labID == id && self.active
+                && self.labPreparation?.commit(now: LabClock.now) == true
             DispatchQueue.main.async { accepted(allowed) }
         }
     }
@@ -486,23 +490,49 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
     func labStart(id: UUID, due: Double, requiresCommit: Bool = false, traceTake: UUID? = nil, accepted: @escaping (Bool) -> Void, completed: @escaping (URL?) -> Void) {
         capture.async {
             let wait = due - LabClock.now
-            guard self.active, self.take == nil, !self.writing, self.labID == nil, wait.isFinite, wait >= 0.25, wait <= 5 else {
+            guard self.active, self.take == nil, !self.writing, self.labID == nil, wait.isFinite, wait > 0.25, wait <= 5,
+                  traceTake == nil || self.nextObservation != nil, let (width, height) = self.lastCameraDimensions else {
                 DispatchQueue.main.async { accepted(false) }; return
             }
-            guard traceTake == nil || self.nextObservation != nil else { DispatchQueue.main.async { accepted(false) }; return }
-            guard let (w,h) = self.lastCameraDimensions else { DispatchQueue.main.async { accepted(false) }; return }
+            let prepared: Take
             do {
-                let prepared = try Take(root:self.root,targetFPS:self.limit,captureFPS:self.requestedCaptureFPS,
-                                        cameraPosition:self.position == .front ? "front" : "back",plannedStart:due,
-                                        coordinateSpace:self.activeLayout.coordinateSpace,orientation:self.activeLayout.rawValue)
-                prepared.prewarm(width:w,height:h)
-                self.labPrepared = prepared
-            } catch { DispatchQueue.main.async { accepted(false) }; self.report(error); return }
-            self.labID = id; self.labCompletion = completed
-            self.labCommitRequired = requiresCommit; self.labCommitted = false; self.labDue = due
-            self.capture.asyncAfter(deadline: .now() + max(0,due-LabClock.now)) {
-                guard self.labID == id else { return }
-                guard (!self.labCommitRequired || self.labCommitted), self.active, self.take == nil, !self.writing, let prepared = self.labPrepared else {
+                prepared = try Take(root: self.root, targetFPS: self.limit, captureFPS: self.requestedCaptureFPS,
+                                    cameraPosition: self.position == .front ? "front" : "back", plannedStart: due,
+                                    coordinateSpace: self.activeLayout.coordinateSpace, orientation: self.activeLayout.rawValue)
+            } catch {
+                DispatchQueue.main.async { accepted(false) }
+                self.report(error); return
+            }
+            let preparation = LabWriterPreparation(due: due, requiresCommit: requiresCommit)
+            self.labID = id
+            self.labPrepared = prepared
+            self.labPreparation = preparation
+            self.labPreparationReply = accepted
+            self.labCompletion = completed
+            prepared.prewarm(width: width, height: height) { result in
+                self.capture.async {
+                    guard self.labID == id, self.labPreparation?.token == preparation.token,
+                          self.labPrepared === prepared, let reply = self.labPreparationReply else { return }
+                    let succeeded: Bool
+                    switch result {
+                    case .success: succeeded = true
+                    case .failure(let error): self.report(error); succeeded = false
+                    }
+                    guard self.active, self.labPreparation?.finish(token: preparation.token, succeeded: succeeded, now: LabClock.now) == true else {
+                        self.finishLab(nil); return
+                    }
+                    self.labPreparationReply = nil
+                    DispatchQueue.main.async { reply(true) }
+                }
+            }
+            self.capture.asyncAfter(deadline: .now() + max(0, preparation.deadline - LabClock.now)) {
+                guard self.labPreparation?.token == preparation.token, self.labPreparationReply != nil else { return }
+                self.finishLab(nil)
+            }
+            self.capture.asyncAfter(deadline: .now() + max(0, due - LabClock.now)) {
+                guard self.labPreparation?.token == preparation.token else { return }
+                guard self.labPreparation?.canStart == true, self.active, self.take == nil, !self.writing,
+                      self.labPrepared === prepared else {
                     self.finishLab(nil); return
                 }
                 self.labPrepared = nil
@@ -510,10 +540,9 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
                 self.beginObservation(session: id, traceTake: traceTake)
                 DispatchQueue.main.async { self.recording = true }
                 self.capture.asyncAfter(deadline: .now() + 30) {
-                    if self.labID == id { self.finishCurrent(observationReason: .durationLimit) }
+                    if self.labPreparation?.token == preparation.token { self.finishCurrent(observationReason: .durationLimit) }
                 }
             }
-            DispatchQueue.main.async { accepted(true) }
         }
     }
 
@@ -525,10 +554,12 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
     }
 
     private func finishLab(_ url: URL?) {
+        let reply = labPreparationReply
         let callback = labCompletion
         labPrepared?.abort(); labPrepared = nil
-        labID = nil; labCompletion = nil; labDue = nil; labCommitRequired = false; labCommitted = false
-        if let callback { DispatchQueue.main.async { callback(url) } }
+        labID = nil; labCompletion = nil; labPreparation = nil; labPreparationReply = nil
+        if let reply { DispatchQueue.main.async { reply(false) } }
+        else if let callback { DispatchQueue.main.async { callback(url) } }
         capture.async { self.applyRequestedLayoutIfIdle() }
     }
 

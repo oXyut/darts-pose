@@ -19,9 +19,64 @@ import Foundation
         return sample!
     }
     static func main() throws {
+        try writerPreparation()
         try sourceGap()
         try writerBackpressure()
         try landscapeRecording()
+    }
+
+    static func writerPreparation() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let queue = DispatchQueue(label: "test.prewarm")
+        let broken = try Take(root: root, targetFPS: 30, captureFPS: 30, cameraPosition: "back", writerQueue: queue)
+        let staging = try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil).first!
+        // The real writer cannot create its output when the expected path is a directory.
+        try FileManager.default.createDirectory(at: staging.appendingPathComponent("video.mov"), withIntermediateDirectories: false)
+        var brokenResult: Result<Void, Error>?
+        broken.prewarm(width: 64, height: 96) { brokenResult = $0 }
+        queue.sync {}
+        guard case .failure? = brokenResult else { preconditionFailure("failed writer was reported ready") }
+        broken.abort()
+        queue.sync {}
+
+        let healthy = try Take(root: root, targetFPS: 30, captureFPS: 30, cameraPosition: "back", writerQueue: queue)
+        var healthyResult: Result<Void, Error>?
+        healthy.prewarm(width: 64, height: 96) { healthyResult = $0 }
+        queue.sync {}
+        try healthyResult!.get()
+        healthy.abort()
+        queue.sync {}
+
+        let oldID = UUID(), retryID = UUID(), devices = Set(LabSlot.allCases)
+        var failed = LabWriterPreparation(due: 10, requiresCommit: true)
+        var delayed = LabWriterPreparation(due: 10, requiresCommit: true)
+        var first = ThreeRun(id: oldID, due: 10)
+        first.macPrepared = true
+        first.arm(.phone, id: oldID)
+        precondition(!failed.finish(token: failed.token, succeeded: false, now: 9))
+        precondition(!failed.finish(token: failed.token, succeeded: true, now: 9.1))
+        precondition(!delayed.finish(token: delayed.token, succeeded: true, now: 9.75))
+        precondition(!failed.commit(now: 9.1) && !delayed.commit(now: 9.8))
+        precondition(!first.commit(now: 9.2, connected: devices))
+        precondition(!first.fullyConfirmed)
+
+        // A cancelled writer's callback may arrive during a fresh reservation.
+        let cancelled = LabWriterPreparation(due: 20, requiresCommit: true)
+        var retry = LabWriterPreparation(due: 20, requiresCommit: true)
+        var next = ThreeRun(id: retryID, due: 20)
+        next.macPrepared = true
+        precondition(!retry.finish(token: cancelled.token, succeeded: true, now: 19))
+        precondition(!retry.commit(now: 19))
+        next.arm(.tablet, id: oldID)
+        next.arm(.phone, id: retryID)
+        precondition(!next.commit(now: 19, connected: devices))
+        precondition(retry.finish(token: retry.token, succeeded: true, now: 19))
+        precondition(!retry.canStart)
+        next.arm(.tablet, id: retryID)
+        precondition(next.commit(now: 19, connected: devices))
+        precondition(retry.commit(now: 19) && retry.canStart)
+        print("PASS: real writer prewarm success/failure; deadline and cancelled token gate; either missing arm blocks the three-device commit")
     }
 
     static func writerBackpressure() throws {

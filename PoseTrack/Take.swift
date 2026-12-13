@@ -29,6 +29,34 @@ struct CaptureTiming: Codable {
     var camera_drop_reasons = [String:Int]()
 }
 
+
+/// Capture-queue state for one reservation. The token distinguishes successive
+/// writer jobs even if a request ID is reused.
+struct LabWriterPreparation {
+    let token = UUID()
+    let due: Double
+    let requiresCommit: Bool
+    var deadline: Double { due - 0.25 }
+    private var resolved = false
+    private var ready = false
+    private var committed = false
+
+    mutating func finish(token: UUID, succeeded: Bool, now: Double) -> Bool {
+        guard self.token == token, !resolved else { return false }
+        resolved = true
+        ready = succeeded && now < deadline
+        return ready
+    }
+
+    mutating func commit(now: Double) -> Bool {
+        guard ready, requiresCommit, !committed, now < due else { return false }
+        committed = true
+        return true
+    }
+
+    var canStart: Bool { ready && (!requiresCommit || committed) }
+}
+
 final class Take {
     // Mutated only on Pipeline's capture queue, then copied when finishing.
     var info: RunInfo
@@ -85,10 +113,17 @@ final class Take {
         info.capture_orientation = orientation
     }
 
-    func prewarm(width: Int,height: Int) {
+    func prewarm(width: Int, height: Int, completion: @escaping (Result<Void, Error>) -> Void = { _ in }) {
         io.async {
-            do { try self.prepareWriter(width:width,height:height) }
-            catch { self.failure = error }
+            do {
+                if let failure = self.failure { throw failure }
+                guard !self.closed else { throw TrackError.badCapture }
+                try self.prepareWriter(width: width, height: height)
+                completion(.success(()))
+            } catch {
+                self.failure = error
+                completion(.failure(error))
+            }
         }
     }
 

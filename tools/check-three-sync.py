@@ -3,6 +3,9 @@
 import argparse
 import json
 import math
+import subprocess
+import sys
+import tempfile
 from pathlib import Path
 
 
@@ -13,18 +16,28 @@ def seconds(data, key):
     return value
 
 
+def optional_seconds(data, key):
+    return None if data.get(key) is None else seconds(data, key)
+
+
 def align(mac_timing, clocks, mobile_runs):
-    mac_zero = seconds(mac_timing, "first_saved_frame_host_s")
+    mac_zero = optional_seconds(mac_timing, "first_saved_frame_host_s")
     estimates = {}
     for device in ("iphone", "ipad"):
-        mobile_zero = seconds(mobile_runs[device]["capture_timing"], "first_saved_frame_host_s")
+        mobile_zero = optional_seconds(mobile_runs.get(device, {}).get("capture_timing", {}), "first_saved_frame_host_s")
+        if mac_zero is None or mobile_zero is None:
+            estimates[device] = {"video_zero_on_mac_s": None, "best_rtt_s": None}
+            continue
         offset = seconds(clocks[device], "remote_minus_mac_s")
         rtt = seconds(clocks[device], "best_rtt_s")
         if not 0 <= rtt < 0.25:
             raise ValueError(f"invalid {device} RTT")
         estimates[device] = {"video_zero_on_mac_s": round(mobile_zero - offset - mac_zero, 6),
                              "best_rtt_s": rtt}
-    return {"clock_basis": "pre_capture_probe", "measured_sync_error_s": None, "devices": estimates}
+    result = {"clock_basis": "pre_capture_probe", "measured_sync_error_s": None, "devices": estimates}
+    if any(track["video_zero_on_mac_s"] is None for track in estimates.values()):
+        result["alignment_status"] = "unknown"
+    return result
 
 
 def assess_timing(requested_start, mac_timing, clocks, mobile_runs, durations,
@@ -35,10 +48,10 @@ def assess_timing(requested_start, mac_timing, clocks, mobile_runs, durations,
         raise ValueError("invalid acceptance window")
     result = {}
     for device in ("mac", "iphone", "ipad"):
-        timing = mac_timing if device == "mac" else mobile_runs[device]["capture_timing"]
-        first = seconds(timing, "first_saved_frame_host_s") if "first_saved_frame_host_s" in timing else None
-        offset = 0 if device == "mac" else seconds(clocks[device], "remote_minus_mac_s")
-        estimate = None if first is None else first - offset - requested_start
+        timing = mac_timing if device == "mac" else mobile_runs.get(device, {}).get("capture_timing", {})
+        first = optional_seconds(timing, "first_saved_frame_host_s")
+        offset = 0 if device == "mac" else optional_seconds(clocks.get(device, {}), "remote_minus_mac_s")
+        estimate = None if first is None or offset is None else first - offset - requested_start
         mapping = (established_mappings or {}).get(device, {})
         known = device == "mac" or (mapping.get("established") is True and
                 all(k in mapping for k in ("source_minus_common_s", "uncertainty_s")))
@@ -75,14 +88,15 @@ def saved_frame_coverage(bounds, mappings, target):
         timing, mapping = bounds.get(device, {}), mappings.get(device, {})
         unknown = {"mapped_saved_interval_s": None, "guaranteed_saved_interval_s": None,
                    "covers_target": None}
+        first = optional_seconds(timing, "first_saved_frame_host_s")
+        last = optional_seconds(timing, "last_saved_frame_host_s")
+        if first is None or last is None:
+            tracks[device] = dict(unknown, reason="saved_boundary_unknown")
+            continue
         if mapping.get("established") is not True or not all(k in mapping for k in ("source_minus_common_s", "uncertainty_s")):
             tracks[device] = dict(unknown, reason="clock_mapping_unknown")
             continue
-        if not all(k in timing for k in ("first_saved_frame_host_s", "last_saved_frame_host_s")):
-            tracks[device] = dict(unknown, reason="saved_boundary_unknown")
-            continue
         offset, uncertainty = (seconds(mapping, k) for k in ("source_minus_common_s", "uncertainty_s"))
-        first, last = (seconds(timing, k) for k in ("first_saved_frame_host_s", "last_saved_frame_host_s"))
         if uncertainty < 0 or last < first:
             raise ValueError("invalid clock bound or saved frame order")
         interval = [first - offset, last - offset]
@@ -153,12 +167,34 @@ def self_test():
     runs["ipad"]["capture_timing"].clear()
     unknown = assess_timing(9, mac, clocks, runs, {}, .05, (3, 5))
     assert unknown["ipad"]["start_delta_s"] is None and unknown["ipad"]["duration_within_window"] is None
-    try:
-        align(mac, clocks, runs)
-    except KeyError:
-        print("Three-sync: independent offsets and missing first frame passed")
-    else:
-        raise AssertionError("missing timestamp was accepted")
+    assert align(mac, clocks, runs)["devices"]["ipad"]["video_zero_on_mac_s"] is None
+    with tempfile.TemporaryDirectory() as tmp:
+        folder = Path(tmp)
+        fixtures = {
+            "three-sync-request.json": {"schema_version": 2, "clocks": clocks, "mac_requested_start_host_s": 0},
+            "mac-timing.json": bounds["mac"],
+            "iphone-run.json": {"capture_timing": bounds["iphone"]},
+            "maps.json": maps,
+            "durations.json": {"mac": 4, "iphone": 4, "ipad": 4},
+        }
+        for name, content in fixtures.items():
+            (folder / name).write_text(json.dumps(content))
+        args = [sys.executable, __file__, tmp]
+        plain = json.loads(subprocess.check_output(args))
+        assert plain["alignment_status"] == "unknown"
+        assert plain["devices"]["iphone"]["video_zero_on_mac_s"] == 0
+        assert plain["devices"]["ipad"]["video_zero_on_mac_s"] is None
+        detailed = json.loads(subprocess.check_output(args + [
+            "--coverage-target", "0", "4", "--clock-mappings-json", str(folder / "maps.json"),
+            "--durations-json", str(folder / "durations.json"), "--start-tolerance-s", ".05",
+            "--duration-min-s", "3", "--duration-max-s", "5",
+        ]))
+        coverage = detailed["saved_frame_coverage"]
+        assert coverage["tracks"]["ipad"]["reason"] == "saved_boundary_unknown"
+        assert coverage["tracks"]["ipad"]["mapped_saved_interval_s"] is None
+        assert coverage["common_interval_s"] is None and coverage["target_satisfied"] is None
+        assert detailed["timing_assessment"]["ipad"]["start_within_tolerance"] is None
+    print("Three-sync: missing device timing file produces partial JSON in both CLI modes")
 
 
 def main():
@@ -179,29 +215,30 @@ def main():
         parser.error("pass a recording folder")
     def read(name):
         return json.loads((args.folder / name).read_text())
+    def read_timing_file(name):
+        try:
+            return read(name)
+        except FileNotFoundError:
+            return {}
+
     try:
         request = read("three-sync-request.json")
         if request["schema_version"] not in (1, 2):
             raise ValueError("unsupported manifest version")
-        try:
-            out = align(read("mac-timing.json"), request["clocks"],
-                        {device: read(f"{device}-run.json") for device in ("iphone", "ipad")})
-        except (KeyError, ValueError, TypeError):
-            if args.coverage_target is None:
-                raise
-            out = {"alignment_status": "unknown", "measured_sync_error_s": None}
+        mac_timing = read_timing_file("mac-timing.json")
+        mobile_runs = {d: read_timing_file(f"{d}-run.json") for d in ("iphone", "ipad")}
+        out = align(mac_timing, request["clocks"], mobile_runs)
         mappings = {} if args.clock_mappings_json is None else json.loads(args.clock_mappings_json.read_text())
         if args.durations_json is not None:
             if None in (args.start_tolerance_s, args.duration_min_s, args.duration_max_s):
                 parser.error("duration assessment requires explicit start tolerance and duration bounds")
             out["timing_assessment"] = assess_timing(seconds(request, "mac_requested_start_host_s"),
-                read("mac-timing.json"), request["clocks"],
-                {device: read(f"{device}-run.json") for device in ("iphone", "ipad")},
+                mac_timing, request["clocks"], mobile_runs,
                 json.loads(args.durations_json.read_text()), args.start_tolerance_s,
                 (args.duration_min_s, args.duration_max_s), mappings)
         if args.coverage_target is not None:
-            bounds = {"mac": read("mac-timing.json"),
-                      **{d: read(f"{d}-run.json")["capture_timing"] for d in ("iphone", "ipad")}}
+            bounds = {"mac": mac_timing,
+                      **{d: run.get("capture_timing", {}) for d, run in mobile_runs.items()}}
             out["saved_frame_coverage"] = saved_frame_coverage(bounds, mappings, args.coverage_target)
         print(json.dumps(out, indent=2, allow_nan=False))
     except (OSError, KeyError, ValueError, TypeError) as exc:
