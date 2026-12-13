@@ -122,17 +122,39 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
     private let output = AVCaptureVideoDataOutput()
     private var model: PoseLandmarker?
     private var take: Take?
-    private var captureObservationTap: CaptureObservationTap?
+    private struct ObservationRequest {
+        let tap: CaptureObservationTap
+        let recordingFinished: (Bool) -> Void
+    }
+    @Published private(set) var diagnosticsArmed = false
+    private var nextObservation: ObservationRequest?
+    private var activeObservation: ObservationRequest?
+    private var captureObservationTap: CaptureObservationTap? { activeObservation?.tap }
 
-    // Opt-in only. No production caller opens a sink. The sink must return
-    // promptly and must not perform disk writes on the capture queue.
+    // Arms only the next actual take. The sink must not write on the capture queue.
     func setCaptureObservationSink(_ sink: ((CaptureObservationTap.Event) -> Void)?,
+                                   recordingFinished: @escaping (Bool) -> Void = { _ in },
                                    completed: @escaping (Bool) -> Void) {
         capture.async {
             let allowed = self.take == nil && self.labID == nil && !self.writing
-            if allowed { self.captureObservationTap = sink.map { CaptureObservationTap(sink: $0) } }
-            DispatchQueue.main.async { completed(allowed) }
+            if allowed {
+                self.nextObservation = sink.map {
+                    ObservationRequest(tap: CaptureObservationTap(sink: $0), recordingFinished: recordingFinished)
+                }
+            }
+            DispatchQueue.main.async {
+                if allowed { self.diagnosticsArmed = sink != nil }
+                completed(allowed)
+            }
         }
+    }
+
+    private func beginObservation(session: UUID? = nil) {
+        guard let activated = nextObservation else { return }
+        nextObservation = nil
+        activeObservation = activated
+        activated.tap.begin(take: UUID(), session: session, orientation: activeLayout.rawValue)
+        DispatchQueue.main.async { self.diagnosticsArmed = false }
     }
     private var camera: AVCaptureDevice?
     private var active = false
@@ -466,7 +488,7 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
                 }
                 self.labPrepared = nil
                 self.take = prepared
-                self.captureObservationTap?.begin(take: UUID(), session: id, orientation: self.activeLayout.rawValue)
+                self.beginObservation(session: id)
                 DispatchQueue.main.async { self.recording = true }
                 self.capture.asyncAfter(deadline: .now() + 30) {
                     if self.labID == id { self.finishCurrent(observationReason: .durationLimit) }
@@ -497,7 +519,7 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
             do {
                 self.take = try Take(root: self.root, targetFPS: self.limit, captureFPS: self.requestedCaptureFPS, cameraPosition: self.position == .front ? "front" : "back",
                                      coordinateSpace:self.activeLayout.coordinateSpace,orientation:self.activeLayout.rawValue)
-                self.captureObservationTap?.begin(take: UUID(), orientation: self.activeLayout.rawValue)
+                self.beginObservation()
                 DispatchQueue.main.async { self.recording = true }
             } catch { self.report(error) }
         }
@@ -507,7 +529,9 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
 
     private func finishCurrent(observationReason: CaptureObservationTap.EndReason = .requested) {
         guard let take else { return }
-        captureObservationTap?.end(observationReason)
+        let observation = activeObservation
+        activeObservation = nil
+        observation?.tap.end(observationReason)
         self.take = nil
         writing = true
         DispatchQueue.main.async { self.recording = false; self.saving = true }
@@ -515,8 +539,12 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
             self.capture.async {
                 self.writing = false
                 switch result {
-                case .success(let url): self.finishLab(url)
-                case .failure: self.finishLab(nil)
+                case .success(let url):
+                    observation?.recordingFinished(true)
+                    self.finishLab(url)
+                case .failure:
+                    observation?.recordingFinished(false)
+                    self.finishLab(nil)
                 }
                 DispatchQueue.main.async {
                     self.saving = false
