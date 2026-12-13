@@ -617,7 +617,8 @@ final class ThreeControl: ObservableObject {
                   peers[slot]?.send(.init(kind: isProbe ? "diagnostic-prepare" : "start-prepare", id: id,
                     a: due + clock.remote_minus_mac_s, tracePreparation: diagnostics[slot],
                     recordingMode: mode, analysisView: route?.view.rawValue, analysisStream: route?.stream,
-                    analysisConnection: route?.connection, diagnosticChallenge: challenges[slot])) == true
+                    analysisConnection: route?.connection, diagnosticChallenge: challenges[slot],
+                    evidenceVideoSinkVersion: evidenceMode ? EvidenceRecordingPolicy.boundedWriterVersion : nil)) == true
             else { abort("準備指示を送れなかったため中止"); return }
             offered.insert(slot)
             if mode == .countUp { peers[slot]?.countUpMediaRun = id }
@@ -1203,7 +1204,7 @@ extension ThreeControl {
             self.evidenceCheck = nil
             guard self.evidenceProbes.canPrepare(epochs: self.evidenceEpochs(), now: LabClock.now),
                   self.selectedCameraID == cameraID, self.state == nil else {
-                self.evidenceStatus = "両端末の保存先または時計の応答を確認できませんでした。"
+                self.evidenceStatus = "両端末で上限付きの保存先と時計の応答を確認できませんでした。3台とも同じ検証版を開いてください。"
                 return
             }
             self.begin(cameraID: cameraID, purpose: .countUpEvidence)
@@ -1234,13 +1235,18 @@ extension ThreeControl {
             guard let peer = peers[slot], let epoch = peer.registeredAuthenticatedEpoch else { continue }
             let id = UUID(), sent = LabClock.now
             evidenceRequests[id] = (slot, epoch, sent)
-            if !peer.send(.init(kind: "evidence-clock", id: id, a: sent)) { evidenceRequests.removeValue(forKey: id) }
+            if !peer.send(.init(kind: "evidence-clock", id: id, a: sent,
+                                evidenceVideoSinkVersion: EvidenceRecordingPolicy.boundedWriterVersion)) {
+                evidenceRequests.removeValue(forKey: id)
+            }
         }
     }
 
     private func receiveEvidenceClock(_ message: LabMessage, id: UUID, slot: LabSlot) {
         guard let request = evidenceRequests.removeValue(forKey: id), request.slot == slot,
-              peers[slot]?.registeredAuthenticatedEpoch == request.epoch, let received = message.b, let sent = message.c else { return }
+              peers[slot]?.registeredAuthenticatedEpoch == request.epoch,
+              message.evidenceVideoSinkVersion == EvidenceRecordingPolicy.boundedWriterVersion,
+              let received = message.b, let sent = message.c else { return }
         let now = LabClock.now
         guard now - request.sent <= 2 else { return }
         let probe = CountUpEvidence.Probe(slot: slot.rawValue, epoch: request.epoch, macSent: request.sent,
@@ -1282,7 +1288,7 @@ extension ThreeControl {
         guard state?.id == id, isEvidence, !stopping else { return }
         do {
             guard let folder = directory else { throw EvidenceRecordingPolicy.StorageFailure.writerFailed }
-            try EvidenceRecordingPolicy.requireSpace(at: folder, bytes: EvidenceRecordingPolicy.freeFloor + EvidenceRecordingPolicy.videoHeadroom)
+            try EvidenceRecordingPolicy.requireSpace(at: folder, bytes: EvidenceRecordingPolicy.freeFloor)
             try evidenceCapture?.flush()
         } catch { evidenceEnd = .storageFailed; stop(); return }
         sendEvidenceProbes()

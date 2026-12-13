@@ -127,7 +127,7 @@ final class MacRecorder: NSObject {
                 do {
                     try recording.persistEvidence(finishedAt: finishedAt)
                     ok = recording.writer.status == .completed && recording.evidence.saved_frames > 0
-                        && recording.evidence.evidence_storage_failure != .transferLimit
+                        && recording.hasSavedEvidenceVideo
                 } catch { ok = false }
                 if !alreadyFailed, recording.evidence.evidence_storage_failure != nil {
                     DispatchQueue.main.async { self.onEvidenceStorageFailure?(recording.url) }

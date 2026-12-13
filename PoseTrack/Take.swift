@@ -29,6 +29,8 @@ struct CaptureTiming: Codable {
     var camera_drop_reasons = [String:Int]()
     var diagnostic_capture: DiagnosticCaptureTiming?
     var evidence_storage_failure: EvidenceRecordingPolicy.StorageFailure?
+    var evidence_video_bytes: Int64?
+    var evidence_video_fragments: Int?
     var evidence_interrupted: Bool?
 }
 
@@ -39,6 +41,8 @@ final class Take {
     private var captureTiming: CaptureTiming
     let diagnosticMovie: DiagnosticMovieLimit?
     private let evidenceRecording: Bool
+    private let evidenceVideoLimit: Int64
+    private var evidenceMovie: EvidenceMovieSink?
     private var evidenceFailure: EvidenceRecordingPolicy.StorageFailure?
     private var evidenceFrames = EvidenceRecordingPolicy.FrameBudget()
     private var evidencePoseBytes: Int64 = 0
@@ -73,10 +77,11 @@ final class Take {
     init(root: URL, targetFPS: Int, captureFPS: Int, cameraPosition: String, plannedStart: Double? = nil,
          coordinateSpace: String = "normalized_unmirrored_portrait", orientation: String? = nil,
          diagnosticMovie: DiagnosticMovieLimit? = nil, evidenceRecording: Bool = false,
-         writerQueue: DispatchQueue = DispatchQueue(label:"posetrack.writer",qos:.userInitiated)) throws {
+         evidenceVideoLimit: Int64 = EvidenceRecordingPolicy.videoBytes, writerQueue: DispatchQueue = DispatchQueue(label:"posetrack.writer",qos:.userInitiated)) throws {
         io = writerQueue
         self.diagnosticMovie = diagnosticMovie
         self.evidenceRecording = evidenceRecording
+        self.evidenceVideoLimit = evidenceVideoLimit
         guard (diagnosticMovie == nil || diagnosticMovie?.window.start_host_s == plannedStart),
               !evidenceRecording || diagnosticMovie != nil else { throw TrackError.badCapture }
         let fm = FileManager.default
@@ -125,7 +130,15 @@ final class Take {
         let before = LabClock.now
         defer { writerTiming.writer_prepare_wall_ms = (LabClock.now-before)*1000 }
         if evidenceRecording, Int64(width) * Int64(height) > EvidenceRecordingPolicy.maxPixels { throw TrackError.badCapture }
-        let w = try AVAssetWriter(outputURL: staging.appendingPathComponent("video.mov"), fileType: .mov)
+        let url = staging.appendingPathComponent("video.mov")
+        let w: AVAssetWriter
+        if evidenceRecording {
+            let bounded = try EvidenceMovieSink(url: url, limit: evidenceVideoLimit)
+            evidenceMovie = bounded
+            w = bounded.writer
+        } else {
+            w = try AVAssetWriter(outputURL: url, fileType: .mov)
+        }
         var settings: [String: Any] = [
             AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: width, AVVideoHeightKey: height
         ]
@@ -207,9 +220,18 @@ final class Take {
             rejectedFrames += 1
             return
         }
-        if firstPTS == nil { writer.startSession(atSourceTime:pts) }
+        let toEncode: CMSampleBuffer
+        if let evidenceMovie, let diagnosticMovie {
+            guard let clipped = evidenceMovie.sampleInsideWindow(sample, first: firstPTS ?? pts, window: diagnosticMovie)
+            else { throw TrackError.badCapture }
+            toEncode = clipped
+            if firstPTS == nil { evidenceMovie.start(at: pts, window: diagnosticMovie) }
+        } else {
+            toEncode = sample
+            if firstPTS == nil { writer.startSession(atSourceTime: pts) }
+        }
         let now = LabClock.now
-        guard input.append(sample) else { throw writer.error ?? TrackError.writer("フレームを保存できません。") }
+        guard input.append(toEncode) else { throw writer.error ?? TrackError.writer("フレームを保存できません。") }
         let elapsed = (LabClock.now-now)*1000
         writerTiming.max_append_wall_ms = max(writerTiming.max_append_wall_ms,elapsed)
         if firstPTS == nil {
@@ -220,7 +242,7 @@ final class Take {
         }
         if let prior = lastPTS { writerTiming.max_saved_pts_gap_ms = max(writerTiming.max_saved_pts_gap_ms,CMTimeSubtract(pts,prior).seconds*1000) }
         lastPTS = pts
-        if diagnosticMovie != nil { lastSampleDuration = sample.duration }
+        if diagnosticMovie != nil { lastSampleDuration = toEncode.duration }
         writerTiming.last_saved_frame_host_s = hostPTS
         writerTiming.last_saved_frame_native_s = pts.seconds
         let ms = Int((CMTimeSubtract(pts,firstPTS!).seconds*1000).rounded())
@@ -265,17 +287,13 @@ final class Take {
 
     private func checkEvidenceStorage() -> Bool {
         guard evidenceRecording, !closed else { return !closed }
+        if let reason = evidenceMovie?.status.failure { stopForEvidenceStorage(reason) }
         guard evidenceFailure == nil else { return false }
         let now = LabClock.now
         if now - lastStorageCheck >= 1 {
             lastStorageCheck = now
             do {
-                try EvidenceRecordingPolicy.requireSpace(at: staging,
-                    bytes: EvidenceRecordingPolicy.freeFloor + EvidenceRecordingPolicy.videoHeadroom)
-                let video = staging.appendingPathComponent("video.mov")
-                if FileManager.default.fileExists(atPath: video.path) {
-                    try EvidenceRecordingPolicy.validateVideoProgress(EvidenceRecordingPolicy.fileBytes(video))
-                }
+                try EvidenceRecordingPolicy.requireSpace(at: staging, bytes: EvidenceRecordingPolicy.freeFloor)
             } catch let reason as EvidenceRecordingPolicy.StorageFailure { stopForEvidenceStorage(reason) }
             catch { stopForEvidenceStorage(.writerFailed) }
         }
@@ -285,6 +303,7 @@ final class Take {
     private func preserveOrDiscardFailure() {
         if evidenceRecording {
             if writer?.status == .writing { writer?.cancelWriting() }
+            evidenceMovie?.close()
             // The marker created before recording remains even if the volume is now full.
             try? FileManager.default.moveItem(at: staging, to: destination)
         } else { removeStaging() }
@@ -345,10 +364,11 @@ final class Take {
                 do {
                     guard writer.status == .completed else { throw writer.error ?? TrackError.writer("録画を確定できません。") }
                     var manifest = final
-                    if self.evidenceRecording,
-                       (try? EvidenceRecordingPolicy.requireTransferable(self.staging.appendingPathComponent("video.mov"),
-                                                                        name: "video.mov")) == nil {
-                        manifest.capture_timing?.evidence_storage_failure = .transferLimit
+                    if let output = self.evidenceMovie?.close() {
+                        manifest.capture_timing?.evidence_video_bytes = output.bytes
+                        manifest.capture_timing?.evidence_video_fragments = output.fragments
+                        if let reason = output.failure { manifest.capture_timing?.evidence_storage_failure = reason }
+                        else if output.fragments == 0 { manifest.capture_timing?.evidence_storage_failure = .writerFailed }
                     }
                     let json = JSONEncoder()
                     json.dateEncodingStrategy = .iso8601
@@ -378,6 +398,7 @@ final class Take {
     private func removeStaging() {
         closePose()
         if writer?.status == .writing { writer?.cancelWriting() }
+        evidenceMovie?.close()
         try? FileManager.default.removeItem(at:staging)
     }
     func abort() { io.async { self.removeStaging() } }

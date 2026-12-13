@@ -15,6 +15,7 @@
 		D03100000000000000000001 /* SideReleaseDetector.swift in Sources */ = {isa = PBXBuildFile; fileRef = D03100000000000000000003 /* SideReleaseDetector.swift */; };
 		D03100000000000000000002 /* SideReleasePixels.swift in Sources */ = {isa = PBXBuildFile; fileRef = D03100000000000000000004 /* SideReleasePixels.swift */; };
 		A00000000000000000000089 /* CaptureObservationTap.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000088 /* CaptureObservationTap.swift */; };
+		D80000000000000000000002 /* EvidenceMovieSink.swift in Sources */ = {isa = PBXBuildFile; fileRef = D80000000000000000000001 /* EvidenceMovieSink.swift */; };
 		A00000000000000000000124 /* CaptureTraceAssembler.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000114 /* CaptureTraceAssembler.swift */; };
 		A00000000000000000000123 /* CaptureTraceArchive.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000113 /* CaptureTraceArchive.swift */; };
 		A00000000000000000000122 /* CaptureTraceOwner.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000112 /* CaptureTraceOwner.swift */; };
@@ -38,6 +39,7 @@
 		D03100000000000000000003 /* SideReleaseDetector.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SideReleaseDetector.swift; sourceTree = "<group>"; };
 		D03100000000000000000004 /* SideReleasePixels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SideReleasePixels.swift; sourceTree = "<group>"; };
 		A00000000000000000000088 /* CaptureObservationTap.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CaptureObservationTap.swift; sourceTree = "<group>"; };
+		D80000000000000000000001 /* EvidenceMovieSink.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EvidenceMovieSink.swift; sourceTree = "<group>"; };
 		A00000000000000000000114 /* CaptureTraceAssembler.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "../MacLab/CaptureTraceAssembler.swift"; sourceTree = "<group>"; };
 		A00000000000000000000113 /* CaptureTraceArchive.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "../MacLab/CaptureTraceArchive.swift"; sourceTree = "<group>"; };
 		A00000000000000000000112 /* CaptureTraceOwner.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "../MacLab/CaptureTraceOwner.swift"; sourceTree = "<group>"; };
@@ -84,6 +86,7 @@
 				D03100000000000000000003 /* SideReleaseDetector.swift */,
 				D03100000000000000000004 /* SideReleasePixels.swift */,
 				A00000000000000000000088 /* CaptureObservationTap.swift */,
+				D80000000000000000000001 /* EvidenceMovieSink.swift */,
 				A00000000000000000000114 /* CaptureTraceAssembler.swift */,
 				A00000000000000000000113 /* CaptureTraceArchive.swift */,
 				A00000000000000000000112 /* CaptureTraceOwner.swift */,
@@ -184,6 +187,7 @@
 				D03100000000000000000001 /* SideReleaseDetector.swift in Sources */,
 				D03100000000000000000002 /* SideReleasePixels.swift in Sources */,
 				A00000000000000000000089 /* CaptureObservationTap.swift in Sources */,
+				D80000000000000000000002 /* EvidenceMovieSink.swift in Sources */,
 				A00000000000000000000124 /* CaptureTraceAssembler.swift in Sources */,
 				A00000000000000000000123 /* CaptureTraceArchive.swift in Sources */,
 				A00000000000000000000122 /* CaptureTraceOwner.swift in Sources */,

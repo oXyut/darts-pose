@@ -110,6 +110,7 @@ struct LabMessage: Codable {
     var analysisConnection: UUID? = nil
     var diagnosticChallenge: UUID? = nil
     var evidenceWriterReady: Bool? = nil
+    var evidenceVideoSinkVersion: Int? = nil
 }
 
 /// Read-only snapshot of choices made on the source. It never grants consent.
@@ -1165,10 +1166,11 @@ extension LabPeer {
         evidenceSenders.removeAll()
     }
 
-    func shareEvidence(_ folder: URL, run: UUID, failed: @escaping () -> Void) {
+    func shareEvidence(_ folder: URL, run: UUID, includeVideo: Bool, failed: @escaping () -> Void) {
         guard !isHost, let peer, let epoch = registeredAuthenticatedEpoch else { failed(); return }
         var rejected = false
-        for file in ["run.json", "landmarks.ndjson", "video.mov"] {
+        let artifacts = includeVideo ? ["run.json", "landmarks.ndjson", "video.mov"] : ["run.json", "landmarks.ndjson"]
+        for file in artifacts {
             do {
                 let url = folder.appendingPathComponent(file)
                 let size = try EvidenceRecordingPolicy.requireTransferable(url, name: file)

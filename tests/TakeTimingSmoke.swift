@@ -23,6 +23,7 @@ import Foundation
         try sourceGap()
         try diagnosticDeadline()
         try evidenceDeadline()
+        try evidenceWriteLimit()
         try writerBackpressure()
         try landscapeRecording()
     }
@@ -205,6 +206,65 @@ import Foundation
         }
         let previousBytes = try Data(contentsOf: previous)
         precondition(previousBytes == Data("saved".utf8))
+    }
+
+    static func evidenceWriteLimit() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let window = DiagnosticCaptureWindow(start: 100, duration: EvidenceRecordingPolicy.duration)!
+        let movie = DiagnosticMovieLimit(window: window, nativeDeadline: CMTime(value: 721, timescale: 1))!
+        func capture(_ name: String, limit: Int64, count: Int) throws -> (URL, CaptureTiming) {
+            let captureRoot = root.appendingPathComponent(name)
+            let queue = DispatchQueue(label: "test.quota." + name)
+            let take = try Take(root: captureRoot, targetFPS: 30, captureFPS: 30, cameraPosition: "back", plannedStart: 100,
+                                diagnosticMovie: movie, evidenceRecording: true, evidenceVideoLimit: limit, writerQueue: queue)
+            var ready = false
+            take.prewarm(width: 64, height: 96) { ready = (try? $0.get()) != nil }
+            queue.sync {}
+            precondition(ready)
+            for index in 0..<count {
+                let offset = Double(index) / 30
+                let sample = try frame(at: 1000 + Int((offset * 1000).rounded()))
+                let ticket = take.offerVideo(sample, pts: sample.presentationTimeStamp, width: 64, height: 96,
+                                             hostPTS: 100 + offset, callbackHost: 100 + offset)
+                precondition(ticket != nil)
+                take.appendPose([], latency: 1, ticket: ticket!)
+                queue.sync {}
+                Thread.sleep(forTimeInterval: 0.003)
+            }
+            let staging = try FileManager.default.contentsOfDirectory(at: captureRoot, includingPropertiesForKeys: nil)[0]
+            let before = try EvidenceRecordingPolicy.fileBytes(staging.appendingPathComponent("video.mov"))
+            precondition(before <= limit)
+            let done = DispatchSemaphore(value: 0)
+            var result: Result<URL, Error>?
+            take.finish { result = $0; done.signal() }
+            precondition(done.wait(timeout: .now() + 10) == .success)
+            let folder = try result!.get()
+            let data = try Data(contentsOf: folder.appendingPathComponent("run.json"))
+            let decoder = JSONDecoder()
+            decoder.dateDecodingStrategy = .iso8601
+            let timing = try decoder.decode(RunInfo.self, from: data).capture_timing!
+            let url = folder.appendingPathComponent("video.mov")
+            let bytes = try EvidenceRecordingPolicy.fileBytes(url)
+            precondition(bytes <= limit && timing.evidence_video_bytes == bytes)
+            precondition(FileManager.default.fileExists(atPath: folder.appendingPathComponent("evidence-incomplete").path)
+                         == (timing.evidence_storage_failure != nil))
+            return (url, timing)
+        }
+        let (original, complete) = try capture("mobile-quota-original", limit: 16384, count: 72)
+        let prior = try Data(contentsOf: original)
+        precondition(complete.evidence_storage_failure == nil && (complete.evidence_video_fragments ?? 0) >= 2)
+        let (partial, cut) = try capture("mobile-quota-flush", limit: Int64(prior.count) - 32, count: 72)
+        precondition(cut.evidence_storage_failure == .videoBudget && (cut.evidence_video_fragments ?? 0) > 0)
+        precondition(cut.evidence_video_fragments! < complete.evidence_video_fragments!)
+        let duration = AVURLAsset(url: partial).duration.seconds
+        precondition(duration > 0 && duration < 2.4)
+        let (empty, rejected) = try capture("mobile-quota-initialization", limit: 1, count: 4)
+        precondition(rejected.evidence_storage_failure == .videoBudget && rejected.evidence_video_fragments == 0)
+        let emptyBytes = try EvidenceRecordingPolicy.fileBytes(empty)
+        let currentOriginal = try Data(contentsOf: original)
+        precondition(emptyBytes == 0 && currentOriginal == prior)
+        print("PASS mobile quota: final flush rejected with \(cut.evidence_video_bytes!) bytes on disk, \(cut.evidence_video_fragments!) playable fragments retained; oversized initialization wrote zero bytes")
     }
 
     static func writerPreparation() throws {

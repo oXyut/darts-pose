@@ -8,12 +8,6 @@ import Foundation
         try fm.createDirectory(at: root, withIntermediateDirectories: false)
         defer { try? fm.removeItem(at: root) }
         let run = UUID()
-        let upper = Policy.videoBytes - Policy.videoHeadroom
-        try Policy.validateVideoProgress(upper - 1)
-        do {
-            try Policy.validateVideoProgress(upper)
-            preconditionFailure("Took another frame inside encoder reserve")
-        } catch Policy.StorageFailure.videoBudget {}
         do {
             try Policy.requireSpace(at: root, bytes: Int64.max)
             preconditionFailure("Started despite insufficient capacity")

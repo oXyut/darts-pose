@@ -268,17 +268,18 @@ final class CaptureObservationTap {
 
 /// Shared limits for the isolated three-device evidence capture.
 enum EvidenceRecordingPolicy {
+    static let boundedWriterVersion = 1
     static let duration: Double = 720
     static let videoBytes: Int64 = 2_000_000_000
     static let observationsBytes: Int64 = 256_000_000
     static let manifestBytes: Int64 = 1_000_000
-    static let videoHeadroom: Int64 = 128 * 1_024 * 1_024
+    static let preflightMargin: Int64 = 128 * 1_024 * 1_024
     static let freeFloor: Int64 = 512 * 1_024 * 1_024
     static let videoBitsPerSecond = 8_000_000
     static let maxFrameRate = 30
     static let maxPixels: Int64 = 1920 * 1080
-    static let sourcePreflightBytes = videoBytes + observationsBytes + manifestBytes + videoHeadroom + freeFloor
-    static let macPreflightBytes = 3 * videoBytes + 3 * observationsBytes + 6 * manifestBytes + videoHeadroom + freeFloor
+    static let sourcePreflightBytes = videoBytes + observationsBytes + manifestBytes + preflightMargin + freeFloor
+    static let macPreflightBytes = 3 * videoBytes + 3 * observationsBytes + 6 * manifestBytes + preflightMargin + freeFloor
 
     enum StorageFailure: String, Codable, Error {
         case lowSpace, videoBudget, observationBudget, manifestBudget, writerFailed, transferLimit
@@ -319,12 +320,7 @@ enum EvidenceRecordingPolicy {
 
     static func videoCompressionSettings() -> [String: Any] {
         [AVVideoAverageBitRateKey: videoBitsPerSecond, AVVideoExpectedSourceFrameRateKey: maxFrameRate,
-         AVVideoMaxKeyFrameIntervalKey: maxFrameRate]
-    }
-
-    /// Checks committed bytes while leaving room for in-flight encoder and container output.
-    static func validateVideoProgress(_ size: Int64) throws {
-        guard size >= 0, size < videoBytes - videoHeadroom else { throw StorageFailure.videoBudget }
+         AVVideoMaxKeyFrameIntervalKey: maxFrameRate, AVVideoAllowFrameReorderingKey: false]
     }
 
     /// Limit the number of accepted video frames independently of the encoder.

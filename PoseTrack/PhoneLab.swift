@@ -322,22 +322,26 @@ final class PhoneLab: ObservableObject {
             peer.send(.init(kind: "pong", id: id, a: t0, b: receipt, c: LabClock.now))
         case "evidence-clock":
             guard LabBuildScope.countUpVerification, peer.registeredAuthenticatedEpoch != nil,
+                  m.evidenceVideoSinkVersion == EvidenceRecordingPolicy.boundedWriterVersion,
                   let sent = m.a, sent.isFinite else { return }
             let received = LabClock.now
             if activeCountUp {
-                peer.send(.init(kind: "evidence-clock-reply", id: id, b: received, c: LabClock.now))
+                peer.send(.init(kind: "evidence-clock-reply", id: id, b: received, c: LabClock.now,
+                                evidenceVideoSinkVersion: EvidenceRecordingPolicy.boundedWriterVersion))
                 return
             }
             // Local storage inspection happens before the clock exchange used for the take.
             guard foreground, activeRun == nil else {
-                peer.send(.init(kind: "evidence-clock-reply", id: id, b: received, c: LabClock.now, evidenceWriterReady: false))
+                peer.send(.init(kind: "evidence-clock-reply", id: id, b: received, c: LabClock.now, evidenceWriterReady: false,
+                                evidenceVideoSinkVersion: EvidenceRecordingPolicy.boundedWriterVersion))
                 return
             }
             let epoch = connectionEpoch
             pipeline.checkEvidenceWriter { [weak self] ready in
                 guard let self, self.connected, self.connectionEpoch == epoch else { return }
                 self.peer.send(.init(kind: "evidence-clock-reply", id: id, b: received, c: LabClock.now,
-                                     evidenceWriterReady: ready && self.foreground && self.activeRun == nil))
+                                     evidenceWriterReady: ready && self.foreground && self.activeRun == nil,
+                                     evidenceVideoSinkVersion: EvidenceRecordingPolicy.boundedWriterVersion))
             }
         case "source-readiness-query":
             let challenge = probeGate.challenge(epoch: peer.registeredAuthenticatedEpoch,
@@ -350,7 +354,8 @@ final class PhoneLab: ObservableObject {
         case "start", "start-prepare", "diagnostic-prepare":
             guard let due = m.a, activeRun == nil else { peer.send(.init(kind: "rejected", id: id)); return }
             guard (m.recordingMode == .countUpEvidence) == LabBuildScope.countUpVerification,
-                  !LabBuildScope.countUpVerification || peer.registeredAuthenticatedEpoch != nil
+                  !LabBuildScope.countUpVerification || (peer.registeredAuthenticatedEpoch != nil
+                    && m.evidenceVideoSinkVersion == EvidenceRecordingPolicy.boundedWriterVersion)
             else { peer.send(.init(kind: "rejected", id: id)); return }
             let isProbe = m.kind == "diagnostic-prepare"
             if m.recordingMode != nil,
@@ -453,7 +458,8 @@ final class PhoneLab: ObservableObject {
                     }
                     self.status = "端末に保存済み · 登録済みMacにコピー中"
                     self.lastTransfer = id
-                    self.peer.shareEvidence(folder, run: id) { [weak self] in
+                    self.peer.shareEvidence(folder, run: id,
+                                            includeVideo: (timing?.capture_timing?.evidence_video_fragments ?? 0) > 0) { [weak self] in
                         guard let self, self.lastTransfer == id, self.connectionEpoch == epoch else { return }
                         self.status = "Macへのコピーが一部完了しませんでした。端末にある記録は残ります。"
                         self.peer.send(.init(kind: "evidence-storage-failed", id: id))
