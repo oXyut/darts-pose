@@ -16,6 +16,7 @@ struct LabMessage: Codable {
     var pose: [LabLiveJoint]? = nil
     var trace: LabTraceEnvelope? = nil
     var traceIndex: Int? = nil
+    var tracePreparation: LabTraceConsent? = nil
 }
 
 struct LabTraceConsent: Codable, Equatable {
@@ -200,13 +201,19 @@ final class LabPeer: NSObject, MCSessionDelegate, MCNearbyServiceAdvertiserDeleg
 #if os(macOS) && POSE_TRACE_RECEIVER
     private var traceStream: TraceStreamState?
     private var traceInboxParent: URL?
+    private var traceMacOwner: CaptureTraceOwner?
+    var onTraceStored: (() -> Void)?
     private var traceInboxGrant: LabTraceEnvelope?
     private var traceInboxIndex = 0
 
     /// Called only after explicit Mac pre-recording opt-in. No UI caller in this slice.
-    func prepareTraceInbox(consent: LabTraceConsent, privateParent: URL) -> Bool {
-        guard isHost, traceStream == nil, prepareTrace(consent) else { return false }
+    func prepareTraceInbox(consent: LabTraceConsent, privateParent: URL, owner: CaptureTraceOwner) -> Bool {
+        guard isHost, traceStream == nil else { return false }
+        // A fresh, explicitly authorized Mac preparation replaces only an unused window.
+        tracePreparation = nil
+        guard prepareTrace(consent) else { return false }
         traceInboxParent = privateParent
+        traceMacOwner = owner
         return true
     }
     private let traceStreamWorker = DispatchQueue(label: "posetrack.trace.stream")
@@ -264,8 +271,7 @@ final class LabPeer: NSObject, MCSessionDelegate, MCNearbyServiceAdvertiserDeleg
 
     func discardTraceReceive() throws {
         precondition(Thread.isMainThread)
-        guard let traceStream else { return }
-        try traceStream.cancel()
+        if let traceStream { try traceStream.cancel() }
         self.traceStream = nil
         traceInboxGrant = nil
         traceInboxIndex = 0
@@ -301,10 +307,19 @@ final class LabPeer: NSObject, MCSessionDelegate, MCNearbyServiceAdvertiserDeleg
                         if let grant = self.traceInboxGrant {
                             let index = self.traceInboxIndex
                             self.traceInboxIndex += 1
-                            let kind = state.controller.hasVerifiedReceipt ? "trace-verified" : "trace-staged"
+                            let final = state.controller.hasVerifiedReceipt
+                            if final {
+                                guard let owner = self.traceMacOwner else {
+                                    throw CaptureTraceCollectionGate.Failure.writeNotConfirmed
+                                }
+                                _ = try state.controller.persistVerified(to: owner, slot: grant.consent.slot)
+                                self.onTraceStored?()
+                            }
+                            let kind = final ? "trace-verified" : "trace-staged"
                             guard self.send(.init(kind: kind, trace: grant, traceIndex: index)) else {
                                 try self.discardTraceReceive(); return
                             }
+                            if final { try self.discardTraceReceive() }
                         }
                     } catch {
                         do { try self.discardTraceReceive() }
@@ -356,8 +371,8 @@ final class LabPeer: NSObject, MCSessionDelegate, MCNearbyServiceAdvertiserDeleg
     private func prepareTrace(_ consent: LabTraceConsent) -> Bool {
         precondition(Thread.isMainThread)
         guard secureHandshake, peer != nil, authenticatedResourceEpoch != nil, scope == consent.slot,
-              consent.isValid, tracePreparation == nil else { return false }
-        tracePreparation = (consent, LabClock.now + 120)
+              consent.isValid, (tracePreparation?.1 ?? -.infinity) <= LabClock.now else { return false }
+        tracePreparation = (consent, LabClock.now + 60 * 60)
         return true
     }
 
@@ -366,6 +381,11 @@ final class LabPeer: NSObject, MCSessionDelegate, MCNearbyServiceAdvertiserDeleg
               let (consent, deadline) = tracePreparation, LabClock.now < deadline,
               let payload = message.trace, payload.isValid, payload.consent == consent else { return }
 #if os(macOS) && POSE_TRACE_RECEIVER
+        if isHost, message.kind == "trace-cancel", let active = traceInboxGrant, payload.accepts(active) {
+            do { try discardTraceReceive() }
+            catch { onError?("観測ログの一時ファイルを破棄できませんでした。") }
+            return
+        }
         guard isHost, message.kind == "trace-offer", payload.grant == nil,
               let epoch = authenticatedResourceEpoch, let source = authenticatedTracePeerID,
               let slot = CaptureTraceCollectionGate.Role(rawValue: consent.view),
@@ -404,10 +424,21 @@ final class LabPeer: NSObject, MCSessionDelegate, MCNearbyServiceAdvertiserDeleg
     private var traceAcknowledged = false
     private var traceBytesSent = 0
     var onTraceSendReady: (() -> Void)?
+    var onTraceFinished: (() -> Void)?
 
     /// This permission is separate from local capture diagnostics.
     func prepareTraceSend(consent: LabTraceConsent) -> Bool {
-        !isHost && prepareTrace(consent)
+        guard !isHost, traceSender == nil, traceOffer == nil else { return false }
+        tracePreparation = nil
+        return prepareTrace(consent)
+    }
+
+    func cancelPreparedTraceSend() {
+        precondition(Thread.isMainThread)
+        if let offer = traceOffer { _ = send(.init(kind: "trace-cancel", trace: offer)) }
+        traceSender?.stop()
+        traceSender = nil; traceOffer = nil; traceGrant = nil; tracePreparation = nil
+        traceNextIndex = 0; traceAwaitingIndex = nil; traceAcknowledged = false; traceBytesSent = 0
     }
 
     /// Called after the archive seals, since the number of chunks is then known.
@@ -416,6 +447,9 @@ final class LabPeer: NSObject, MCSessionDelegate, MCNearbyServiceAdvertiserDeleg
         let offer = LabTraceEnvelope(version: 1, negotiation: UUID(), consent: consent, chunks: chunks, grant: nil)
         guard offer.isValid else { return false }
         traceOffer = offer
+        // Preparation can span a practice game. The short transport clock
+        // starts only after the matched capture has sealed and is offered.
+        tracePreparation = (consent, min(deadline, LabClock.now + 120))
         if send(.init(kind: "trace-offer", trace: offer)) { return true }
         traceOffer = nil
         return false
@@ -453,6 +487,10 @@ final class LabPeer: NSObject, MCSessionDelegate, MCNearbyServiceAdvertiserDeleg
         traceAwaitingIndex = nil
         traceNextIndex = index + 1
         if index < grant.chunks { onTraceSendReady?() }
+        else {
+            traceGrant = nil; traceOffer = nil; tracePreparation = nil; traceNextIndex = 0; traceBytesSent = 0
+            onTraceFinished?()
+        }
     }
 
     /// Delegate events drive the write loop on the main run loop. Each event
@@ -526,6 +564,7 @@ final class LabPeer: NSObject, MCSessionDelegate, MCNearbyServiceAdvertiserDeleg
         catch { onError?("観測ログの一時ファイルを破棄できませんでした。") }
         authenticatedTracePeerID = nil
         traceInboxParent = nil
+        traceMacOwner = nil
 #endif
 #if os(iOS)
         traceSender?.stop()
