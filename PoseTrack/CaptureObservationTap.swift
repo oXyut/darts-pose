@@ -9,9 +9,46 @@ final class CaptureObservationTap {
         let epoch: Int64
     }
 
+    struct ImageBasis: Codable, Equatable {
+        let version: Int
+        let width: Int
+        let height: Int
+        /// Orientation supplied to the estimator, not the physical device angle.
+        let inputOrientation: String
+        /// Physical mirror state stays absent unless the individual frame proves it.
+        let mirrored: Bool?
+        let space: String
+        let estimatorRevision: String
+
+        var supportsImagePlaneMetrics: Bool {
+            version == 1 && (1...16_384).contains(width) && (1...16_384).contains(height)
+                && inputOrientation == "up" && space == "mediapipe-normalized-input-xy"
+                && !estimatorRevision.isEmpty && estimatorRevision.utf8.count <= 160
+        }
+
+        /// This measures a 2D projected angle. Normalized z is not metric.
+        func imagePlaneAngleDegrees(first: Point, vertex: Point, last: Point) -> Double? {
+            guard supportsImagePlaneMetrics else { return nil }
+            let ax = (Double(first.x) - Double(vertex.x)) * Double(width)
+            let ay = (Double(first.y) - Double(vertex.y)) * Double(height)
+            let bx = (Double(last.x) - Double(vertex.x)) * Double(width)
+            let by = (Double(last.y) - Double(vertex.y)) * Double(height)
+            guard ax.isFinite, ay.isFinite, bx.isFinite, by.isFinite,
+                  hypot(ax, ay) > 0, hypot(bx, by) > 0 else { return nil }
+            return atan2(abs(ax * by - ay * bx), ax * bx + ay * by) * 180 / .pi
+        }
+    }
+
     struct Stamp: Codable, Equatable {
         let native: NativeTime?
         let sourceHostSeconds: Double?
+        let imageBasis: ImageBasis?
+
+        init(native: NativeTime?, sourceHostSeconds: Double?, imageBasis: ImageBasis? = nil) {
+            self.native = native
+            self.sourceHostSeconds = sourceHostSeconds
+            self.imageBasis = imageBasis
+        }
     }
 
     struct Point: Codable, Equatable {
