@@ -9,6 +9,7 @@
 /* Begin PBXBuildFile section */
 		A00000000000000000000010 /* PoseTrackApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000008 /* PoseTrackApp.swift */; };
 		A00000000000000000000011 /* Pipeline.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000009 /* Pipeline.swift */; };
+		A00000000000000000000089 /* CaptureObservationTap.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000088 /* CaptureObservationTap.swift */; };
 		A00000000000000000000012 /* Take.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0000000000000000000000A /* Take.swift */; };
 		A00000000000000000000019 /* MediaPipeTasksVision in Frameworks */ = {isa = PBXBuildFile; productRef = A00000000000000000000018 /* MediaPipeTasksVision */; };
 		A0000000000000000000001A /* pose_landmarker_lite.task in Resources */ = {isa = PBXBuildFile; fileRef = A0000000000000000000000B /* pose_landmarker_lite.task */; };
@@ -21,6 +22,7 @@
 		A00000000000000000000006 /* PoseTrack.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = PoseTrack.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		A00000000000000000000008 /* PoseTrackApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PoseTrackApp.swift; sourceTree = "<group>"; };
 		A00000000000000000000009 /* Pipeline.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Pipeline.swift; sourceTree = "<group>"; };
+		A00000000000000000000088 /* CaptureObservationTap.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CaptureObservationTap.swift; sourceTree = "<group>"; };
 		A0000000000000000000000A /* Take.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Take.swift; sourceTree = "<group>"; };
 		A0000000000000000000000B /* pose_landmarker_lite.task */ = {isa = PBXFileReference; lastKnownFileType = file; path = pose_landmarker_lite.task; sourceTree = "<group>"; };
 		B00000000000000000000001 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LabPeer.swift; sourceTree = "<group>"; };
@@ -53,6 +55,7 @@
 			children = (
 				A00000000000000000000008 /* PoseTrackApp.swift */,
 				A00000000000000000000009 /* Pipeline.swift */,
+				A00000000000000000000088 /* CaptureObservationTap.swift */,
 				A0000000000000000000000A /* Take.swift */,
 				B00000000000000000000002,
 				B00000000000000000000001,
@@ -142,6 +145,7 @@
 			files = (
 				A00000000000000000000010 /* PoseTrackApp.swift in Sources */,
 				A00000000000000000000011 /* Pipeline.swift in Sources */,
+				A00000000000000000000089 /* CaptureObservationTap.swift in Sources */,
 				A00000000000000000000012 /* Take.swift in Sources */,
 				C00000000000000000000002,
 				C00000000000000000000001,
