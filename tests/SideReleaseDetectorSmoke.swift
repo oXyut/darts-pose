@@ -68,7 +68,7 @@ enum SideReleaseDetectorSmoke {
             for x in crop.x...crop.right {
                 let v: UInt8
                 if anchors.contains(where: { $0.contains(x, y) }) {
-                    v = x.isMultiple(of: 2) ? 36 : 198
+                    v = anchorTone(x, y)
                 } else {
                     v = neutral.0
                 }
@@ -76,6 +76,12 @@ enum SideReleaseDetectorSmoke {
             }
         }
         return output
+    }
+
+    static func anchorTone(_ x: Int, _ y: Int) -> UInt8 {
+        let seed = (UInt64(x) &* 73_856_093) ^ (UInt64(y) &* 19_349_663)
+        let spread = (seed ^ (seed >> 11)) &* 2_654_435_761
+        return ((spread >> 31) & 1) == 0 ? 36 : 198
     }
 
     static func paint(_ bytes: inout [UInt8], x: Int, y: Int, _ color: (UInt8, UInt8, UInt8)) {
@@ -111,7 +117,7 @@ enum SideReleaseDetectorSmoke {
         if options.contains(.shake) {
             for y in anchors[0].y...anchors[0].bottom {
                 for x in anchors[0].x...anchors[0].right {
-                    let v: UInt8 = x.isMultiple(of: 2) ? 198 : 36
+                    let v = anchorTone(x + 1, y)
                     paint(&bytes, x: x, y: y, (v, v, v))
                 }
             }
@@ -193,6 +199,15 @@ enum SideReleaseDetectorSmoke {
             var det = detector()
             expectUnknown(det.ingest(frame(phase, options: options)), expected)
         }
+        var striped = backgroundPixels()
+        for x in anchors[0].x...anchors[0].right {
+            for y in anchors[0].y...anchors[0].bottom {
+                let v: UInt8 = x.isMultiple(of: 2) ? 36 : 198
+                paint(&striped, x: x, y: y, (v, v, v))
+            }
+        }
+        precondition(Detector(configuration: configuration(.right),
+                              background: .init(area: crop, bytesPerRow: stride, bgra: Data(striped))) == nil)
         var still = detector()
         for phase in 0..<4 { expectUnknown(still.ingest(frame(phase, options: .fixedMarker))) }
         var single = detector()
