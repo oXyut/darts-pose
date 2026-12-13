@@ -16,6 +16,7 @@ final class CaptureTraceOwner {
 
     enum SealProblem: String, Codable, Equatable {
         case chunkCountUnavailable, missingOrUnexpectedChunks, incompleteOrInvalidTerminal, conflictingEvidence, filesystemOrDecodeError
+        case queueSaturated, chunkWriteFailed, sourceEndMissing
     }
 
     struct Policy {
@@ -24,7 +25,7 @@ final class CaptureTraceOwner {
         var maxTotalBytes: UInt64 = 256 * 1_024 * 1_024
     }
 
-    struct Lease: Codable, Equatable {
+    struct Lease: Codable, Hashable {
         let takeID: UUID
         fileprivate let localID: UUID
     }
@@ -36,6 +37,7 @@ final class CaptureTraceOwner {
         /// nil means no complete trace inspection, not complete observations.
         let observationsIncomplete: Bool?
         let sealProblem: SealProblem?
+        let startedAt: Date?
     }
 
     private let root: URL
@@ -44,7 +46,7 @@ final class CaptureTraceOwner {
     // Serialize reopened owner instances inside the same application process.
     private static let ioLock = NSLock()
 
-    init(applicationSupport: URL, optedIn: Bool, policy: Policy = .init()) throws {
+    init(applicationSupport: URL, optedIn: Bool, policy: Policy = .init(), createIfMissing: Bool = true) throws {
         guard optedIn else { throw Failure.notOptedIn }
         guard applicationSupport.isFileURL, policy.maxTakes > 0,
               policy.maxTakeBytes > 0, policy.maxTotalBytes > 0 else { throw Failure.invalidRoot }
@@ -53,6 +55,7 @@ final class CaptureTraceOwner {
         try locked {
             if fm.fileExists(atPath: root.path) { try checkDirectory(root) }
             else {
+                guard createIfMissing else { throw Failure.missingSession }
                 try fm.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
             }
             var directory = root
@@ -75,7 +78,7 @@ final class CaptureTraceOwner {
             let dir = folder(lease)
             try fm.createDirectory(at: dir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
             do {
-                try save(.init(lease: lease, end: .open, persistence: .open, observationsIncomplete: nil, sealProblem: nil))
+                try save(.init(lease: lease, end: .open, persistence: .open, observationsIncomplete: nil, sealProblem: nil, startedAt: Date()))
             } catch {
                 try? fm.removeItem(at: dir)
                 throw error
@@ -108,7 +111,7 @@ final class CaptureTraceOwner {
     /// A failed or cancelled recording retains locally observed evidence.
     /// Missing or invalid trace termination is returned as unsealed, not success.
     @discardableResult
-    func end(_ outcome: End, under lease: Lease, expectedChunks: Int?) throws -> State {
+    func end(_ outcome: End, under lease: Lease, expectedChunks: Int?, knownLoss: SealProblem? = nil) throws -> State {
         try locked {
             let prior = try read(lease)
             guard outcome != .open else { throw Failure.inactive }
@@ -118,7 +121,9 @@ final class CaptureTraceOwner {
             }
             var seal: CaptureTraceArchive.Commit?
             var problem: SealProblem?
-            if let expectedChunks {
+            if let knownLoss {
+                problem = knownLoss
+            } else if let expectedChunks {
                 do { seal = try archive(lease).seal(takeID: lease.takeID, chunkCount: expectedChunks) }
                 catch CaptureTraceArchive.Failure.outOfOrder { problem = .missingOrUnexpectedChunks }
                 catch CaptureTraceArchive.Failure.invalidBoundary { problem = .incompleteOrInvalidTerminal }
@@ -128,7 +133,7 @@ final class CaptureTraceOwner {
                 problem = .chunkCountUnavailable
             }
             let result = State(lease: lease, end: outcome, persistence: seal == nil ? .unsealed : .sealed,
-                               observationsIncomplete: seal?.observationsIncomplete, sealProblem: problem)
+                               observationsIncomplete: seal?.observationsIncomplete, sealProblem: problem, startedAt: prior.startedAt)
             // On a real filesystem error, throw rather than saying this status was retained.
             try save(result)
             return result
