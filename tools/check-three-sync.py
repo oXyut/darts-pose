@@ -95,6 +95,7 @@ def diagnostic_frame_and_presentation(bounds, durations):
             "rejected_before_start": diagnostic["rejected_before_start"],
             "rejected_at_or_after_end": diagnostic["rejected_at_or_after_end"],
             "rejected_unmapped": diagnostic["rejected_unmapped"],
+            "movie_session_end_native_s": optional_seconds(diagnostic, "movie_session_end_native_s"),
             "mov_presentation_duration_s": duration,
             "mov_presentation_exceeds_capture_window": None if duration is None else duration > end - start,
         }
@@ -178,6 +179,11 @@ def self_test():
     assert diagnosis["mac"]["first_and_last_saved_frames_inside"] is True
     assert diagnosis["mac"]["mov_presentation_exceeds_capture_window"] is True
     assert diagnosis["mac"]["rejected_unmapped"] == 1 and "iphone" not in diagnosis
+    assert diagnosis["mac"]["movie_session_end_native_s"] is None  # Older sidecar.
+    bounded = {**admitted, "diagnostic_capture": {**evidence, "movie_session_end_native_s": 104}}
+    diagnosis = diagnostic_frame_and_presentation({"mac": bounded}, {"mac": 4})
+    assert diagnosis["mac"]["movie_session_end_native_s"] == 104
+    assert diagnosis["mac"]["mov_presentation_exceeds_capture_window"] is False
     assert diagnostic_frame_and_presentation({"mac": {**admitted, "last_saved_frame_host_s": 14}}, {})[
         "mac"]["first_and_last_saved_frames_inside"] is False
     assert diagnostic_frame_and_presentation({"mac": {"diagnostic_capture": evidence}}, {})[

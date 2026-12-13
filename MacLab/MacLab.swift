@@ -59,11 +59,13 @@ final class MacRecorder: NSObject {
             do {
                 guard self.camera.isRunning, self.recording == nil, let format = self.format,
                       let last = self.lastSampleHost, LabClock.now - last < 1 else { throw MacRecording.Failure.invalidPreparation }
-                let window = diagnosticDuration.flatMap { DiagnosticCaptureWindow(start: requestedStart, duration: $0) }
-                guard diagnosticDuration == nil || window != nil else { throw MacRecording.Failure.invalidPreparation }
+                let diagnosticMovie = diagnosticDuration
+                    .flatMap { DiagnosticCaptureWindow(start: requestedStart, duration: $0) }
+                    .flatMap { DiagnosticMovieLimit(window: $0, captureClock: self.camera.synchronizationClock) }
+                guard diagnosticDuration == nil || diagnosticMovie != nil else { throw MacRecording.Failure.invalidPreparation }
                 self.recording = try MacRecording(url: url, format: format, requestedStart: requestedStart,
                     prepareRequested: requested, cameraRunning: self.cameraRunningReturn,
-                    cameraReadyFrame: self.cameraReadyFrame, diagnosticWindow: window, now: { LabClock.now })
+                    cameraReadyFrame: self.cameraReadyFrame, diagnosticMovie: diagnosticMovie, now: { LabClock.now })
                 ok = true
             } catch { ok = false }
             DispatchQueue.main.async { completion(ok) }

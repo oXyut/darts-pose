@@ -1,3 +1,4 @@
+import CoreMedia
 import Foundation
 
 /// A half-open window in the source device's host clock. Callback time and
@@ -23,11 +24,50 @@ struct DiagnosticCaptureWindow: Codable, Equatable {
     }
 }
 
+/// The capture deadline mapped to the same native clock as the writer's PTS.
+struct DiagnosticMovieLimit {
+    static let timescale: CMTimeScale = 60_000
+    let window: DiagnosticCaptureWindow
+    let nativeDeadline: CMTime
+
+    init?(window: DiagnosticCaptureWindow, captureClock: CMClock?) {
+        guard let captureClock else { return nil }
+        let hostClock = CMClockGetHostTimeClock()
+        let hostTime = CMTime(seconds: window.end_host_s_exclusive, preferredTimescale: 1_000_000_000)
+        let nativeTime = CMSyncConvertTime(hostTime, from: hostClock, to: captureClock)
+        self.init(window: window, nativeDeadline: nativeTime)
+    }
+
+    init?(window: DiagnosticCaptureWindow, nativeDeadline: CMTime) {
+        guard nativeDeadline.isNumeric, nativeDeadline.seconds.isFinite else { return nil }
+        self.window = window
+        self.nativeDeadline = nativeDeadline
+    }
+
+    func admits(_ pts: CMTime) -> Bool {
+        pts.isNumeric && pts.epoch == nativeDeadline.epoch && pts < nativeDeadline
+    }
+
+    func end(first: CMTime, last: CMTime, lastDuration: CMTime) -> CMTime? {
+        guard admits(first), admits(last), last >= first else { return nil }
+        let length = CMTime(seconds: window.end_host_s_exclusive - window.start_host_s,
+                            preferredTimescale: Self.timescale)
+        let hardEnd = min(nativeDeadline, first + length)
+        // Avoid extending the clip after an early stop or a camera stall.
+        // If the sample carries no duration, one media tick keeps its PTS intact.
+        let tail = lastDuration.isNumeric && lastDuration > .zero
+            ? lastDuration : CMTime(value: 1, timescale: Self.timescale)
+        let end = min(hardEnd, last + tail)
+        return end > last ? end : nil
+    }
+}
+
 struct DiagnosticCaptureTiming: Codable {
     let window: DiagnosticCaptureWindow
     var rejected_before_start = 0
     var rejected_at_or_after_end = 0
     var rejected_unmapped = 0
+    var movie_session_end_native_s: Double?
 
     mutating func classify(_ captureHost: Double?) -> DiagnosticCaptureWindow.Position {
         let position = window.position(of: captureHost)

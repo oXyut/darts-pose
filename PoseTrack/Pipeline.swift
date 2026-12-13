@@ -515,14 +515,22 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
                   let (width, height) = self.lastCameraDimensions else {
                 DispatchQueue.main.async { accepted(false) }; return
             }
-            let window = makeProbePump == nil ? nil : DiagnosticCaptureWindow(start: due, duration: LabDiagnosticSourceGate.recordingSeconds)
-            guard makeProbePump == nil || window != nil else { DispatchQueue.main.async { accepted(false) }; return }
+            let diagnosticMovie: DiagnosticMovieLimit?
+            if makeProbePump != nil {
+                guard let window = DiagnosticCaptureWindow(start: due, duration: LabDiagnosticSourceGate.recordingSeconds),
+                      let limit = DiagnosticMovieLimit(window: window, captureClock: self.session.synchronizationClock) else {
+                    DispatchQueue.main.async { accepted(false) }; return
+                }
+                diagnosticMovie = limit
+            } else {
+                diagnosticMovie = nil
+            }
             let prepared: Take
             do {
                 prepared = try Take(root: self.root, targetFPS: self.limit, captureFPS: self.requestedCaptureFPS,
                                     cameraPosition: self.position == .front ? "front" : "back", plannedStart: due,
                                     coordinateSpace: self.activeLayout.coordinateSpace, orientation: self.activeLayout.rawValue,
-                                    diagnosticWindow: window)
+                                    diagnosticMovie: diagnosticMovie)
             } catch {
                 DispatchQueue.main.async { accepted(false) }
                 self.report(error); return

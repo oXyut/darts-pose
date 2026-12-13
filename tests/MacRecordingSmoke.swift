@@ -69,13 +69,30 @@ import Foundation
   let zero = 10.0
   let format = try sample(100).formatDescription!
   let window = DiagnosticCaptureWindow(start: zero, duration: 4)!
-  for diagnostic in [true, false] {
-   let url = root.appendingPathComponent(diagnostic ? "bounded.mov" : "normal.mov")
+  let mapped = DiagnosticMovieLimit(window: window, captureClock: CMClockGetHostTimeClock())
+  precondition(mapped?.nativeDeadline.seconds == 14)
+  precondition(DiagnosticMovieLimit(window: window, captureClock: nil) == nil)
+  precondition(DiagnosticMovieLimit(window: window, nativeDeadline: .invalid) == nil)
+  let limit = DiagnosticMovieLimit(window: window, nativeDeadline: CMTime(value: 104, timescale: 1))!
+  let tolerance = 1.0 / Double(DiagnosticMovieLimit.timescale)
+  let firstSample = CMTime(value: 100, timescale: 1)
+  let lastSample = CMTime(value: 102, timescale: 1)
+  let tick = CMTime(value: 1, timescale: DiagnosticMovieLimit.timescale)
+  precondition(limit.end(first: firstSample, last: lastSample, lastDuration: .invalid) == lastSample + tick)
+  precondition(limit.end(first: firstSample, last: limit.nativeDeadline, lastDuration: tick) == nil)
+  let scenarios: [(name: String, diagnostic: Bool, first: Double, last: Double, duration: Double)] = [
+   ("bounded", true, 0, 3.99, 4),
+   ("late-start", true, 0.75, 3.99, 3.25),
+   ("sparse-tail", true, 0.75, 2.71, 2.16),
+   ("normal", false, 0, 3.99, 0)
+  ]
+  for (name, diagnostic, first, last, duration) in scenarios {
+   let url = root.appendingPathComponent(name).appendingPathExtension("mov")
    let writer = try MacRecording(url: url, format: format, requestedStart: zero, prepareRequested: 9,
-                                 diagnosticWindow: diagnostic ? window : nil, now: { 9.1 })
+                                 diagnosticMovie: diagnostic ? limit : nil, now: { 9.1 })
    writer.commit(now: 9.9)
    // Host timestamps come from the capture clock. Every callback arrives late.
-   for (offset, inside) in [(-0.01, false), (0, true), (1, true), (3.99, true), (4, false), (5, false), (6.9, false)] {
+   for (offset, inside) in [(-0.01, false), (first, true), (1.27, true), (last, true), (4, false), (5, false), (6.9, false)] {
     let sample = try sample(100 + offset, duration: 0.2)
     let expected = diagnostic ? inside : offset >= 0
     if expected {
@@ -112,16 +129,24 @@ import Foundation
    }
    precondition(reader.status == .completed)
    precondition(pts.count == (diagnostic ? 3 : 6))
-   precondition(abs((pts.max() ?? -1) - (diagnostic ? 3.99 : 6.9)) < 0.002)
+   let firstPTS = pts.min()!
+   let lastPTS = pts.max()!
+   precondition(abs(firstPTS) <= tolerance)
+   precondition(abs(lastPTS - (diagnostic ? last - first : 6.9)) <= tolerance)
+   let videoRange = try await tracks[0].load(.timeRange)
    let presentation = try await asset.load(.duration).seconds
-   precondition(presentation.isFinite)
    if diagnostic {
     let timing = writer.evidence.diagnostic_capture!
     precondition(timing.rejected_before_start == 1 && timing.rejected_at_or_after_end == 3 && timing.rejected_unmapped == 1)
-    precondition(writer.evidence.last_saved_frame_host_s == 13.99 && writer.evidence.stop_executed_host_s == 17)
-    print("PASS: Mac MOV after stop at +7 s contains only three in-window frames; presentation duration = \(presentation) s")
+    precondition(writer.evidence.first_saved_frame_host_s == zero + first && writer.evidence.last_saved_frame_host_s == zero + last)
+    precondition(writer.evidence.first_saved_frame_native_s == 100 + first && writer.evidence.stop_executed_host_s == 17)
+    precondition(abs(timing.movie_session_end_native_s! - (100 + first + duration)) <= tolerance)
+    precondition(abs(videoRange.start.seconds) <= tolerance && abs(videoRange.end.seconds - duration) <= tolerance)
+    precondition(abs(presentation - duration) <= tolerance && presentation <= 4 - first + tolerance,
+                 "MOV \(name): expected \(duration) s, got \(presentation) s")
+    print("PASS: Mac \(name) at +7 s: MOV PTS \(firstPTS)...\(lastPTS), duration \(presentation) s; saved host offsets \(first)...\(last) s")
    } else {
-    precondition(writer.evidence.diagnostic_capture == nil)
+    precondition(writer.evidence.diagnostic_capture == nil && presentation > 4)
    }
   }
  }

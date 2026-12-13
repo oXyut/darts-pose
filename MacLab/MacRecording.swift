@@ -31,20 +31,24 @@ final class MacRecording {
     let writer: AVAssetWriter
     private let input: AVAssetWriterInput
     private let clock: () -> Double
+    private let diagnosticMovie: DiagnosticMovieLimit?
     private(set) var evidence: Evidence
     private var committed = false
     private var sessionStarted = false
+    private var firstPTS: CMTime?
+    private var lastPTS: CMTime?
+    private var lastDuration = CMTime.invalid
     private(set) var stopping = false
 
     init(url: URL, format: CMFormatDescription, requestedStart: Double, prepareRequested: Double,
-         cameraRunning: Double? = nil, cameraReadyFrame: Double? = nil, diagnosticWindow: DiagnosticCaptureWindow? = nil,
+         cameraRunning: Double? = nil, cameraReadyFrame: Double? = nil, diagnosticMovie: DiagnosticMovieLimit? = nil,
          now: @escaping () -> Double) throws {
         guard requestedStart.isFinite, prepareRequested.isFinite,
-              diagnosticWindow == nil || diagnosticWindow?.start_host_s == requestedStart,
+              diagnosticMovie == nil || diagnosticMovie?.window.start_host_s == requestedStart,
               !FileManager.default.fileExists(atPath: url.path) else { throw Failure.invalidPreparation }
-        self.url = url; self.clock = now
+        self.url = url; self.clock = now; self.diagnosticMovie = diagnosticMovie
         evidence = Evidence(requested_start_host_s: requestedStart, prepare_requested_host_s: prepareRequested)
-        evidence.diagnostic_capture = diagnosticWindow.map { DiagnosticCaptureTiming(window: $0) }
+        evidence.diagnostic_capture = diagnosticMovie.map { DiagnosticCaptureTiming(window: $0.window) }
         evidence.camera_running_return_host_s = cameraRunning
         evidence.camera_ready_frame_host_s = cameraReadyFrame
         let dimensions = CMVideoFormatDescriptionGetDimensions(format)
@@ -55,6 +59,10 @@ final class MacRecording {
             AVVideoWidthKey: Int(dimensions.width), AVVideoHeightKey: Int(dimensions.height)
         ], sourceFormatHint: format)
         input.expectsMediaDataInRealTime = true
+        if diagnosticMovie != nil {
+            writer.movieTimeScale = DiagnosticMovieLimit.timescale
+            input.mediaTimeScale = DiagnosticMovieLimit.timescale
+        }
         guard writer.canAdd(input) else { throw Failure.invalidPreparation }
         writer.add(input)
         guard writer.startWriting() else { throw Failure.writerFailed }
@@ -72,12 +80,19 @@ final class MacRecording {
         if evidence.first_camera_callback_host_s == nil { evidence.first_camera_callback_host_s = callback }
         guard committed, host >= evidence.requested_start_host_s,
               sample.presentationTimeStamp.isNumeric, writer.status == .writing else { return false }
+        let pts = sample.presentationTimeStamp
+        if let diagnosticMovie,
+           !diagnosticMovie.admits(pts) || lastPTS.map({ pts <= $0 }) == true { return false }
         guard input.isReadyForMoreMediaData else { evidence.writer_not_ready_frames += 1; return false }
         if !sessionStarted {
             // Native capture PTS establishes the file origin; the requested time is never substituted.
             writer.startSession(atSourceTime: sample.presentationTimeStamp); sessionStarted = true
         }
-        guard input.append(sample) else { return false }
+        guard input.append(sample) else {
+            // A diagnostic session may not start with an empty edit.
+            if diagnosticMovie != nil, firstPTS == nil, writer.status == .writing { writer.cancelWriting() }
+            return false
+        }
         if evidence.first_saved_frame_host_s == nil {
             evidence.first_saved_frame_host_s = host
             evidence.first_saved_frame_native_s = sample.presentationTimeStamp.seconds
@@ -85,6 +100,11 @@ final class MacRecording {
             evidence.first_append_completed_host_s = clock()
         }
         evidence.last_saved_frame_host_s = host; evidence.saved_frames += 1
+        if diagnosticMovie != nil {
+            if firstPTS == nil { firstPTS = pts }
+            lastPTS = pts
+            lastDuration = sample.duration
+        }
         return true
     }
     func stop(now: Double, executed: Double? = nil, completed: @escaping () -> Void) {
@@ -92,6 +112,14 @@ final class MacRecording {
         stopping = true; evidence.stop_requested_host_s = now; evidence.stop_executed_host_s = executed ?? now
         guard evidence.saved_frames > 0, writer.status == .writing else {
             if writer.status == .writing { writer.cancelWriting() }; completed(); return
+        }
+        if let diagnosticMovie {
+            guard let firstPTS, let lastPTS,
+                  let end = diagnosticMovie.end(first: firstPTS, last: lastPTS, lastDuration: lastDuration) else {
+                writer.cancelWriting(); completed(); return
+            }
+            writer.endSession(atSourceTime: end)
+            evidence.diagnostic_capture?.movie_session_end_native_s = end.seconds
         }
         input.markAsFinished(); writer.finishWriting(completionHandler: completed)
     }

@@ -31,8 +31,9 @@ import Foundation
         defer { try? FileManager.default.removeItem(at: root) }
         let queue = DispatchQueue(label: "test.diagnostic-deadline")
         let window = DiagnosticCaptureWindow(start: 100, duration: 4)!
+        let limit = DiagnosticMovieLimit(window: window, nativeDeadline: CMTime(value: 5, timescale: 1))!
         let take = try Take(root: root, targetFPS: 30, captureFPS: 30, cameraPosition: "back",
-                            plannedStart: 100, diagnosticWindow: window, writerQueue: queue)
+                            plannedStart: 100, diagnosticMovie: limit, writerQueue: queue)
         var events = [CaptureObservationTap.Event]()
         let tap = CaptureObservationTap(diagnosticWindow: window) { events.append($0) }
         tap.begin(take: UUID(), orientation: "synthetic")
@@ -67,7 +68,7 @@ import Foundation
             else { tap.markUncertain(stamp(host), .unknownCaptureDiscontinuity) }
         }
         try deliver(99.999, ms: 999, shouldEnter: false)
-        try deliver(100, ms: 1000, shouldEnter: true)
+        try deliver(100.6, ms: 1600, shouldEnter: true)
         drop(101)
         drop(102, physical: false)
         try deliver(103.99, ms: 4990, shouldEnter: true)
@@ -88,7 +89,7 @@ import Foundation
             default: break
             }
         }
-        precondition(frames == [100, 101, 103.99] && spans == [102] && incomplete)
+        precondition(frames == [100.6, 101, 103.99] && spans == [102] && incomplete)
         let done = DispatchSemaphore(value: 0)
         var result: Result<URL, Error>?
         take.finish { result = $0; done.signal() }
@@ -99,8 +100,8 @@ import Foundation
         let meta = try decoder.decode(RunInfo.self, from: Data(contentsOf: folder.appendingPathComponent("run.json")))
         let timing = meta.capture_timing!
         precondition(meta.video_frames == 2 && meta.camera_dropped == 2 && timing.raw_callbacks == 2)
-        precondition(timing.first_saved_frame_native_s == 1 && timing.last_saved_frame_native_s == 4.99)
-        precondition(timing.first_saved_frame_host_s == 100 && timing.last_saved_frame_host_s == 103.99)
+        precondition(timing.first_saved_frame_native_s == 1.6 && timing.last_saved_frame_native_s == 4.99)
+        precondition(timing.first_saved_frame_host_s == 100.6 && timing.last_saved_frame_host_s == 103.99)
         let diagnostic = timing.diagnostic_capture!
         precondition(diagnostic.rejected_before_start == 1 && diagnostic.rejected_at_or_after_end == 3 && diagnostic.rejected_unmapped == 2)
         let asset = AVURLAsset(url: folder.appendingPathComponent("video.mov"))
@@ -109,11 +110,21 @@ import Foundation
         let output = AVAssetReaderTrackOutput(track: track, outputSettings: nil)
         reader.add(output)
         precondition(reader.startReading())
-        var encoded = 0
-        while let sample = output.copyNextSampleBuffer() { encoded += CMSampleBufferGetNumSamples(sample) }
-        precondition(reader.status == .completed && encoded == 2)
-        precondition(asset.duration.seconds.isFinite)
-        print("PASS: iOS writer and tap stopped at synthetic +7 s; only in-window frames and known drop/span saved; MOV presentation duration = \(asset.duration.seconds) s")
+        var pts = [Double]()
+        while let sample = output.copyNextSampleBuffer() {
+            for index in 0..<CMSampleBufferGetNumSamples(sample) {
+                var timing = CMSampleTimingInfo()
+                precondition(CMSampleBufferGetSampleTimingInfo(sample, at: index, timingInfoOut: &timing) == noErr)
+                pts.append(timing.presentationTimeStamp.seconds)
+            }
+        }
+        let tolerance = 1.0 / Double(DiagnosticMovieLimit.timescale)
+        precondition(reader.status == .completed && pts.count == 2)
+        precondition(abs(pts.min()!) <= tolerance && abs(pts.max()! - 3.39) <= tolerance)
+        precondition(diagnostic.movie_session_end_native_s == 5)
+        precondition(abs(track.timeRange.start.seconds) <= tolerance && abs(track.timeRange.end.seconds - 3.4) <= tolerance)
+        precondition(abs(asset.duration.seconds - 3.4) <= tolerance)
+        print("PASS: iOS at +7 s: MOV PTS \(pts.min()!)...\(pts.max()!), duration \(asset.duration.seconds) s; saved host offsets 0.6...3.99 s, known drop and span retained")
     }
 
     static func writerPreparation() throws {
