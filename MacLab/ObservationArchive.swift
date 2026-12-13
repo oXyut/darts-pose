@@ -4,7 +4,7 @@ import Foundation
 /// report omissions; this store does not infer timestamps or validate live quality.
 struct ObservationArchive {
     enum Failure: Error, Equatable { case conflict, invalidInput, unsupportedVersion }
-    enum View: String, Codable { case front, side, board }
+    enum View: String, Codable, Hashable { case front, side, board }
     struct Stream: Codable, Equatable {
         let id: UUID
         let connectionEpoch: UUID
@@ -169,7 +169,7 @@ struct ObservationArchive {
 
     private struct Version: Decodable { let schemaVersion: Int }
 
-    private func load<T: Decodable>(_ type: T.Type, from url: URL) throws -> T {
+    func load<T: Decodable>(_ type: T.Type, from url: URL) throws -> T {
         let data = try Data(contentsOf: url)
         let decoder = JSONDecoder()
         guard try decoder.decode(Version.self, from: data).schemaVersion == 1 else {
@@ -178,13 +178,16 @@ struct ObservationArchive {
         return try decoder.decode(type, from: data)
     }
 
-    private func store<T: Encodable>(_ value: T, at destination: URL) throws {
+    @discardableResult
+    func store<T: Encodable>(_ value: T, at destination: URL, allowExisting: Bool = true,
+                             checkSize: ((Int64) throws -> Void)? = nil) throws -> Bool {
         let fm = FileManager.default
         let folder = destination.deletingLastPathComponent()
         try fm.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         let bytes = try encoder.encode(value)
+        try checkSize?(Int64(bytes.count))
         let temporary = folder.appendingPathComponent("." + UUID().uuidString + ".tmp")
         defer { try? fm.removeItem(at: temporary) }
         try bytes.write(to: temporary, options: .withoutOverwriting)
@@ -193,9 +196,11 @@ struct ObservationArchive {
         // publishing the same identifier concurrently cannot replace earlier bytes.
         do {
             try fm.linkItem(at: temporary, to: destination)
+            return true
         } catch {
             guard let existing = try? Data(contentsOf: destination) else { throw error }
-            guard existing == bytes else { throw Failure.conflict }
+            if allowExisting && existing != bytes { throw Failure.conflict }
+            return false
         }
     }
 }

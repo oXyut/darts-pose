@@ -1,3 +1,4 @@
+import AVFoundation
 import CoreMedia
 import Foundation
 
@@ -262,5 +263,144 @@ final class CaptureObservationTap {
             slots.removeValue(forKey: delivered)
             delivered += 1
         }
+    }
+}
+
+/// Shared limits for the isolated three-device evidence capture.
+enum EvidenceRecordingPolicy {
+    static let boundedWriterVersion = 1
+    static let duration: Double = 720
+    static let videoBytes: Int64 = 2_000_000_000
+    static let observationsBytes: Int64 = 256_000_000
+    static let manifestBytes: Int64 = 1_000_000
+    static let preflightMargin: Int64 = 128 * 1_024 * 1_024
+    static let freeFloor: Int64 = 512 * 1_024 * 1_024
+    static let videoBitsPerSecond = 8_000_000
+    static let maxFrameRate = 30
+    static let maxPixels: Int64 = 1920 * 1080
+    static let sourcePreflightBytes = videoBytes + observationsBytes + manifestBytes + preflightMargin + freeFloor
+    static let macPreflightBytes = 3 * videoBytes + 3 * observationsBytes + 6 * manifestBytes + preflightMargin + freeFloor
+
+    enum StorageFailure: String, Codable, Error {
+        case lowSpace, videoBudget, observationBudget, manifestBudget, writerFailed, transferLimit
+    }
+
+    static func limit(for name: String) -> Int64? {
+        switch name {
+        case "video.mov", "mac.mov": return videoBytes
+        case "landmarks.ndjson": return observationsBytes
+        case "run.json", "mac-timing.json": return manifestBytes
+        default: return nil
+        }
+    }
+
+    static func fileBytes(_ url: URL) throws -> Int64 {
+        let values = try FileManager.default.attributesOfItem(atPath: url.path)
+        guard values[.type] as? FileAttributeType == .typeRegular,
+              let size = values[.size] as? NSNumber, size.int64Value >= 0 else { throw StorageFailure.transferLimit }
+        return size.int64Value
+    }
+
+    static func requireSpace(at directory: URL, bytes: Int64) throws {
+        let attributes = try FileManager.default.attributesOfFileSystem(forPath: directory.path)
+        guard let available = attributes[.systemFreeSize] as? NSNumber,
+              available.int64Value >= bytes else { throw StorageFailure.lowSpace }
+    }
+
+    static func requireTransferable(_ url: URL, name: String) throws -> Int64 {
+        let size = try fileBytes(url)
+        guard admitsArtifact(name: name, bytes: size) else { throw StorageFailure.transferLimit }
+        return size
+    }
+
+    static func admitsArtifact(name: String, bytes: Int64) -> Bool {
+        guard let limit = limit(for: name) else { return false }
+        return bytes >= (name == "landmarks.ndjson" ? 0 : 1) && bytes <= limit
+    }
+
+    static func videoCompressionSettings() -> [String: Any] {
+        [AVVideoAverageBitRateKey: videoBitsPerSecond, AVVideoExpectedSourceFrameRateKey: maxFrameRate,
+         AVVideoMaxKeyFrameIntervalKey: maxFrameRate, AVVideoAllowFrameReorderingKey: false]
+    }
+
+    /// Limit the number of accepted video frames independently of the encoder.
+    struct FrameBudget {
+        private var first: Double?
+        private var lastSlot: Int64?
+
+        mutating func admit(at host: Double) -> Bool {
+            if first == nil { first = host }
+            guard let first, host >= first,
+                  let slot = Int64(exactly: ((host - first) * Double(maxFrameRate) + 0.000_001).rounded(.down)),
+                  slot < Int64(duration * Double(maxFrameRate)),
+                  lastSlot.map({ slot > $0 }) ?? true else { return false }
+            lastSlot = slot
+            return true
+        }
+    }
+}
+
+extension EvidenceRecordingPolicy {
+    struct Offer {
+        let run: UUID
+        let file: String
+        let bytes: Int64
+        var name: String { "pt-evidence:\(run.uuidString):\(file):\(bytes)" }
+
+        init(run: UUID, file: String, bytes: Int64) {
+            self.run = run
+            self.file = file
+            self.bytes = bytes
+        }
+
+        init?(name: String) {
+            let parts = name.split(separator: ":", omittingEmptySubsequences: false)
+            guard parts.count == 4, parts[0] == "pt-evidence", let run = UUID(uuidString: String(parts[1])),
+                  let bytes = Int64(parts[3]), String(bytes) == parts[3] else { return nil }
+            let file = String(parts[2])
+            guard ["run.json", "landmarks.ndjson", "video.mov"].contains(file),
+                  EvidenceRecordingPolicy.admitsArtifact(name: file, bytes: bytes) else { return nil }
+            self.init(run: run, file: file, bytes: bytes)
+        }
+    }
+
+    /// Writes only an admitted artifact's declared bytes, directly on the destination volume.
+    final class IncomingFile {
+        let url: URL
+        private let offer: Offer
+        private var handle: FileHandle?
+        private var written: Int64 = 0
+
+        init(directory: URL, offer: Offer) throws {
+            guard Offer(name: offer.name) != nil else { throw StorageFailure.transferLimit }
+            try requireSpace(at: directory, bytes: freeFloor + offer.bytes)
+            self.offer = offer
+            url = directory.appendingPathComponent(".incoming-" + UUID().uuidString)
+            try Data().write(to: url, options: .withoutOverwriting)
+            do { handle = try FileHandle(forWritingTo: url) }
+            catch { try? FileManager.default.removeItem(at: url); throw error }
+        }
+
+        func append(_ bytes: Data) throws {
+            guard let handle, Int64(bytes.count) <= offer.bytes - written else { throw StorageFailure.transferLimit }
+            try requireSpace(at: url.deletingLastPathComponent(), bytes: freeFloor + Int64(bytes.count))
+            try handle.write(contentsOf: bytes)
+            written += Int64(bytes.count)
+        }
+
+        func finish() throws {
+            guard let handle, written == offer.bytes else { throw StorageFailure.transferLimit }
+            try handle.close()
+            self.handle = nil
+            guard try requireTransferable(url, name: offer.file) == offer.bytes else { throw StorageFailure.transferLimit }
+        }
+
+        func discard() {
+            try? handle?.close()
+            handle = nil
+            try? FileManager.default.removeItem(at: url)
+        }
+
+        deinit { discard() }
     }
 }

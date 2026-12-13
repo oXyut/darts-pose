@@ -9,19 +9,27 @@ import Security
 enum LabBuildScope {
 #if POSE_DIAGNOSTICS_BUILD
     static let diagnostics = true
+    static let countUpVerification = false
     static let service = "pose-diag-lab"
+#elseif POSE_COUNTUP_VERIFICATION
+    static let diagnostics = false
+    static let countUpVerification = true
+    static let service = "pose-game-check"
 #else
     static let diagnostics = false
+    static let countUpVerification = false
     static let service = "pose-sync-lab"
 #endif
-    static var allowsExternalAI: Bool { !diagnostics }
+    static var allowsExternalAI: Bool { !diagnostics && !countUpVerification }
     static func directory(in base: URL) -> URL {
-        diagnostics ? base.appendingPathComponent("PoseTrackDiagnostics", isDirectory: true) : base
+        if countUpVerification { return base.appendingPathComponent("PoseTrackCountUpVerification", isDirectory: true) }
+        return diagnostics ? base.appendingPathComponent("PoseTrackDiagnostics", isDirectory: true) : base
     }
     static var documentsDirectory: URL { directory(in: .documentsDirectory) }
     static var applicationSupportDirectory: URL { directory(in: .applicationSupportDirectory) }
     static func keychainService(_ normal: String) -> String {
-        diagnostics ? normal + ".diagnostics" : normal
+        if countUpVerification { return normal + ".countup-verification" }
+        return diagnostics ? normal + ".diagnostics" : normal
     }
 }
 
@@ -69,6 +77,18 @@ struct LabWriterPreparation {
 }
 
 
+enum LabRecordingMode: String, Codable, Equatable {
+    case countUp
+    case countUpEvidence
+
+    // The Mac requests stop at 12 minutes; each writer also has its own watchdog.
+    static let countUpWriterLimitSeconds: Double = 750
+
+    static func countUpMediaLimit(_ name: String) -> Int64 {
+        name.hasSuffix(".mov") ? 2_000_000_000 : 256_000_000
+    }
+}
+
 struct LabMessage: Codable {
     var kind: String
     var id: UUID? = nil
@@ -84,7 +104,13 @@ struct LabMessage: Codable {
     var tracePreparation: LabTraceConsent? = nil
     var sourceReadiness: LabSourceReadiness? = nil
     var observationReserved: Bool? = nil
+    var recordingMode: LabRecordingMode? = nil
+    var analysisView: String? = nil
+    var analysisStream: UUID? = nil
+    var analysisConnection: UUID? = nil
     var diagnosticChallenge: UUID? = nil
+    var evidenceWriterReady: Bool? = nil
+    var evidenceVideoSinkVersion: Int? = nil
 }
 
 /// Read-only snapshot of choices made on the source. It never grants consent.
@@ -96,6 +122,7 @@ struct LabSourceReadiness: Codable, Equatable {
     let macTransfer: Bool
     let busy: Bool
     var diagnosticChallenge: UUID? = nil
+    var evidenceWriterReady: Bool? = nil
     var ready: Bool { version == 1 && ["iphone", "ipad"].contains(slot) && cameraReady && localSave && macTransfer && !busy }
     func permits(_ consent: LabTraceConsent, session: UUID, slot: String) -> Bool {
         ready && self.slot == slot && consent.isValid && consent.session == session && consent.slot == slot
@@ -835,6 +862,9 @@ final class LabPeer: NSObject, MCSessionDelegate, MCNearbyServiceAdvertiserDeleg
         browser?.startBrowsingForPeers()
     }
     func reset() {
+#if POSE_COUNTUP_VERIFICATION
+        closeEvidenceTransfer()
+#endif
 #if os(macOS) && POSE_TRACE_RECEIVER
         do { try discardTraceReceive() }
         catch { onError?("観測ログの一時ファイルを破棄できませんでした。") }
@@ -865,6 +895,32 @@ final class LabPeer: NSObject, MCSessionDelegate, MCNearbyServiceAdvertiserDeleg
         guard let peer else { return false }
         return send(message, to: peer)
     }
+#if POSE_LIVE_ANALYSIS
+    var onLivePoseAnalysis: ((LivePoseStream.Packet, Double) -> Void)?
+    var onSideReleaseAnalysis: ((SideReleaseDetector.Transition, Double) -> Void)?
+
+    func sendSideReleaseAnalysis(_ transition: SideReleaseDetector.Transition) {
+        guard !LabBuildScope.diagnostics, !isHost, let peer,
+              let bytes = SideReleaseDetector.Transport.encode(transition) else { return }
+        try? link.send(bytes, toPeers: [peer], with: .reliable)
+    }
+
+    @discardableResult
+    func sendLivePoseAnalysis(_ packet: LivePoseStream.Packet) -> Bool {
+        guard !LabBuildScope.diagnostics, !isHost, let peer, let bytes = LivePoseStream.encode(packet) else { return false }
+        do {
+            switch packet {
+            case .setup: try link.send(bytes, toPeers: [peer], with: .reliable)
+            case .frame: try link.send(bytes, toPeers: [peer], with: .unreliable)
+            }
+            return true
+        } catch {
+            return false
+        }
+    }
+
+#endif
+
     func sendLivePose(_ packet:LabMessage) {
         guard !isHost,let peer,let bytes=try? JSONEncoder().encode(packet),bytes.count<=2048 else { return }
         try? link.send(bytes,toPeers:[peer],with:.unreliable)
@@ -879,8 +935,19 @@ final class LabPeer: NSObject, MCSessionDelegate, MCNearbyServiceAdvertiserDeleg
         packet.append(jpeg)
         try? link.send(packet, toPeers: [peer], with: .unreliable)
     }
+#if POSE_COUNTUP_VERIFICATION
+    private var evidenceSenders: [EvidenceOutput] = []
+    private var evidenceReceivers: [String: EvidenceInput] = [:]
+    private var evidenceReceive: (run: UUID, epoch: UUID, folder: URL)?
+    private var evidenceReceived: Set<String> = []
+    var onEvidenceFailure: ((UUID) -> Void)?
+#endif
+
+    /// Set only for the authenticated, armed Count Up take on the Mac.
+    var countUpMediaRun: UUID?
+
     func share(_ url: URL, name: String) {
-        guard let peer else { return }
+        guard !LabBuildScope.countUpVerification, let peer else { return }
         link.sendResource(at: url, withName: name, toPeer: peer) { [weak self] error in
             if error != nil { DispatchQueue.main.async { self?.onError?("ファイル転送失敗。元データは撮影端末に保存されています。") } }
         }
@@ -956,6 +1023,26 @@ final class LabPeer: NSObject, MCSessionDelegate, MCNearbyServiceAdvertiserDeleg
         }
     }
     func session(_ session: MCSession, didReceive data: Data, fromPeer p: MCPeerID) {
+#if POSE_LIVE_ANALYSIS
+        if SideReleaseDetector.Transport.recognizes(data) {
+            let arrived = LabClock.now
+            guard !LabBuildScope.diagnostics, let transition = SideReleaseDetector.Transport.decode(data) else { return }
+            DispatchQueue.main.async {
+                guard session === self.link, self.isHost, self.peer == p else { return }
+                self.onSideReleaseAnalysis?(transition, arrived)
+            }
+            return
+        }
+        if LivePoseStream.recognizes(data) {
+            let arrived = LabClock.now
+            guard !LabBuildScope.diagnostics, let packet = LivePoseStream.decode(data) else { return }
+            DispatchQueue.main.async {
+                guard session === self.link, self.isHost, self.peer == p else { return }
+                self.onLivePoseAnalysis?(packet, arrived)
+            }
+            return
+        }
+#endif
         if data.starts(with: Self.previewMagic) {
             guard data.count > Self.previewMagic.count, data.count <= Self.previewLimit + Self.previewMagic.count else { return }
             DispatchQueue.main.async {
@@ -1030,20 +1117,29 @@ final class LabPeer: NSObject, MCSessionDelegate, MCNearbyServiceAdvertiserDeleg
     }
 
     func session(_ session: MCSession, didReceive stream: InputStream, withName n: String, fromPeer p: MCPeerID) {
-#if os(macOS) && POSE_TRACE_RECEIVER
+#if POSE_COUNTUP_VERIFICATION && os(macOS)
+        DispatchQueue.main.async { self.receiveEvidence(stream, name: n, from: p, session: session) }
+#elseif os(macOS) && POSE_TRACE_RECEIVER
         handleTraceStream(stream, name: n, from: p, session: session)
 #else
         stream.close()
 #endif
     }
     func session(_ session: MCSession, didStartReceivingResourceWithName n: String, fromPeer p: MCPeerID, with progress: Progress) {
-        if LabResourceRoute.isReservedTrace(n) { progress.cancel(); return }
+        if LabBuildScope.countUpVerification || LabResourceRoute.isReservedTrace(n) { progress.cancel(); return }
         DispatchQueue.main.async {
-            guard session === self.link, self.isHost, self.peer == p, progress.totalUnitCount <= 512_000_000 else { progress.cancel(); return }
+            let countUp = self.countUpMediaRun.map { id in
+                ["video.mov", "landmarks.ndjson", "run.json"].contains { n == "\(id.uuidString)-\($0)" }
+            } == true
+            let limit: Int64 = countUp ? LabRecordingMode.countUpMediaLimit(n) : 512_000_000
+            guard session === self.link, self.isHost, self.peer == p, progress.totalUnitCount <= limit else {
+                progress.cancel()
+                return
+            }
         }
     }
     func session(_ session: MCSession, didFinishReceivingResourceWithName n: String, fromPeer p: MCPeerID, at localURL: URL?, withError error: Error?) {
-        guard !LabResourceRoute.isReservedTrace(n), error == nil, let localURL else { return }
+        guard !LabBuildScope.countUpVerification, !LabResourceRoute.isReservedTrace(n), error == nil, let localURL else { return }
         let deliver = {
             guard session === self.link, self.isHost, self.peer == p else { return }
             self.onFile?(n,localURL)
@@ -1051,3 +1147,192 @@ final class LabPeer: NSObject, MCSessionDelegate, MCNearbyServiceAdvertiserDeleg
         if Thread.isMainThread { deliver() } else { DispatchQueue.main.sync(execute: deliver) }
     }
 }
+
+#if POSE_COUNTUP_VERIFICATION
+extension LabPeer {
+    func prepareEvidenceReceive(run: UUID, folder: URL) -> Bool {
+        guard isHost, let epoch = registeredAuthenticatedEpoch else { return false }
+        closeEvidenceTransfer()
+        evidenceReceive = (run, epoch, folder)
+        return true
+    }
+
+    func closeEvidenceTransfer() {
+        evidenceReceive = nil
+        evidenceReceived.removeAll()
+        for transfer in evidenceReceivers.values { transfer.close() }
+        evidenceReceivers.removeAll()
+        for transfer in evidenceSenders { transfer.close() }
+        evidenceSenders.removeAll()
+    }
+
+    func shareEvidence(_ folder: URL, run: UUID, includeVideo: Bool, failed: @escaping () -> Void) {
+        guard !isHost, let peer, let epoch = registeredAuthenticatedEpoch else { failed(); return }
+        var rejected = false
+        let artifacts = includeVideo ? ["run.json", "landmarks.ndjson", "video.mov"] : ["run.json", "landmarks.ndjson"]
+        for file in artifacts {
+            do {
+                let url = folder.appendingPathComponent(file)
+                let size = try EvidenceRecordingPolicy.requireTransferable(url, name: file)
+                let name = EvidenceRecordingPolicy.Offer(run: run, file: file, bytes: size).name
+                let input = try FileHandle(forReadingFrom: url)
+                let stream = try link.startStream(withName: name, toPeer: peer)
+                let output = EvidenceOutput(stream: stream, input: input, bytes: size)
+                evidenceSenders.append(output)
+                output.open { [weak self, weak output] ok in
+                    guard let self, self.registeredAuthenticatedEpoch == epoch, let output else { return }
+                    self.evidenceSenders.removeAll { $0 === output }
+                    if !ok { failed() }
+                }
+            } catch { rejected = true }
+        }
+        if rejected { failed() }
+    }
+
+    private func receiveEvidence(_ stream: InputStream, name: String, from sender: MCPeerID, session: MCSession) {
+        guard session === link, isHost, peer == sender, let transfer = evidenceReceive,
+              registeredAuthenticatedEpoch == transfer.epoch else { stream.close(); return }
+        guard let offer = EvidenceRecordingPolicy.Offer(name: name), offer.run == transfer.run,
+              !evidenceReceived.contains(offer.file), evidenceReceivers[offer.file] == nil
+        else { stream.close(); return }
+        do {
+            let file = try EvidenceRecordingPolicy.IncomingFile(directory: transfer.folder, offer: offer)
+            let receiver = EvidenceInput(stream: stream, file: file)
+            evidenceReceivers[offer.file] = receiver
+            receiver.open { [weak self] url in
+                guard let self, self.evidenceReceive?.run == offer.run,
+                      self.registeredAuthenticatedEpoch == transfer.epoch else { return }
+                self.evidenceReceivers.removeValue(forKey: offer.file)
+                if let url {
+                    self.evidenceReceived.insert(offer.file)
+                    self.onFile?(offer.run.uuidString + "-" + offer.file, url)
+                } else {
+                    self.onEvidenceFailure?(offer.run)
+                }
+            }
+        } catch {
+            stream.close()
+            onEvidenceFailure?(transfer.run)
+        }
+    }
+}
+
+private final class EvidenceInput: NSObject, StreamDelegate {
+    let stream: InputStream
+    let file: EvidenceRecordingPolicy.IncomingFile
+    private var finished: ((URL?) -> Void)?
+
+    init(stream: InputStream, file: EvidenceRecordingPolicy.IncomingFile) {
+        self.stream = stream
+        self.file = file
+    }
+
+    func open(_ finished: @escaping (URL?) -> Void) {
+        self.finished = finished
+        stream.delegate = self
+        stream.schedule(in: .main, forMode: .common)
+        stream.open()
+    }
+
+    func close() {
+        stream.delegate = nil
+        stream.remove(from: .main, forMode: .common)
+        stream.close()
+        file.discard()
+        finished = nil
+    }
+
+    func stream(_ stream: Stream, handle event: Stream.Event) {
+        guard let finished else { return }
+        do {
+            switch event {
+            case .hasBytesAvailable:
+                var buffer = [UInt8](repeating: 0, count: 64 * 1024)
+                let count = self.stream.read(&buffer, maxLength: buffer.count)
+                guard count >= 0 else { throw EvidenceRecordingPolicy.StorageFailure.transferLimit }
+                if count > 0 { try file.append(Data(buffer.prefix(count))) }
+            case .endEncountered:
+                try file.finish()
+                finished(file.url)
+                close()
+            case .errorOccurred:
+                throw EvidenceRecordingPolicy.StorageFailure.transferLimit
+            default: break
+            }
+        } catch {
+            close()
+            finished(nil)
+        }
+    }
+}
+
+private final class EvidenceOutput: NSObject, StreamDelegate {
+    let stream: OutputStream
+    let input: FileHandle
+    private var remaining: Int64
+    private var buffer = Data()
+    private var offset = 0
+    private var finished: ((Bool) -> Void)?
+
+    init(stream: OutputStream, input: FileHandle, bytes: Int64) {
+        self.stream = stream
+        self.input = input
+        remaining = bytes
+    }
+
+    func open(_ finished: @escaping (Bool) -> Void) {
+        self.finished = finished
+        stream.delegate = self
+        stream.schedule(in: .main, forMode: .common)
+        stream.open()
+    }
+
+    func close() {
+        stream.delegate = nil
+        stream.remove(from: .main, forMode: .common)
+        stream.close()
+        try? input.close()
+        finished = nil
+    }
+
+    func stream(_ stream: Stream, handle event: Stream.Event) {
+        guard let finished else { return }
+        do {
+            switch event {
+            case .hasSpaceAvailable:
+                if remaining == 0 {
+                    guard (try input.read(upToCount: 1))?.isEmpty != false
+                    else { throw EvidenceRecordingPolicy.StorageFailure.transferLimit }
+                    close()
+                    finished(true)
+                    return
+                }
+                if offset == buffer.count {
+                    buffer = try input.read(upToCount: Int(min(remaining, 64 * 1024))) ?? Data()
+                    offset = 0
+                    guard !buffer.isEmpty else { throw EvidenceRecordingPolicy.StorageFailure.transferLimit }
+                }
+                let count = buffer.withUnsafeBytes { bytes in
+                    self.stream.write(bytes.bindMemory(to: UInt8.self).baseAddress!.advanced(by: offset),
+                                      maxLength: buffer.count - offset)
+                }
+                guard count >= 0 else { throw EvidenceRecordingPolicy.StorageFailure.transferLimit }
+                offset += count
+                remaining -= Int64(count)
+                if remaining == 0 {
+                    let extra = try input.read(upToCount: 1)
+                    guard extra?.isEmpty != false else { throw EvidenceRecordingPolicy.StorageFailure.transferLimit }
+                    close()
+                    finished(true)
+                }
+            case .errorOccurred, .endEncountered:
+                throw EvidenceRecordingPolicy.StorageFailure.transferLimit
+            default: break
+            }
+        } catch {
+            close()
+            finished(false)
+        }
+    }
+}
+#endif

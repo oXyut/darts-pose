@@ -1,0 +1,7 @@
+// Separate identity for the verification build. The build script disables signing.
+PRODUCT_BUNDLE_IDENTIFIER = net.posetrack.device.countup-verification
+PRODUCT_NAME = PoseTrackCountUpVerification
+INFOPLIST_KEY_CFBundleDisplayName = PoseTrack 1ゲーム照合
+INFOPLIST_FILE = PoseTrack/CountUpVerificationInfo.plist
+SWIFT_ACTIVE_COMPILATION_CONDITIONS = $(inherited) POSE_COUNTUP_VERIFICATION POSE_LIVE_ANALYSIS
+OTHER_LDFLAGS = $(inherited) -Wl,-no_adhoc_codesign

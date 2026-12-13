@@ -153,15 +153,64 @@ enum LiveImpactEstimator {
               let late1=framesNear(input,start:scoreAt+0.61),
               let late2=framesNear(input,start:scoreAt+1.36),
               let before=early.dropFirst(2).first,let after=late2.dropFirst(2).first else { return nil }
+        guard let flight=limeFlight(before:early,after:late1,settled:late2,config:config) else { return nil }
+        let w=config.w,h=config.h
+        let times=input.filter { abs($0.t-scoreAt)<=1.10 && $0.pixels.count==w*h*4 }
+        let visible=times.map(flight.isVisible)
+        var onsets=[Double]()
+        if times.count>=7 {
+            for i in 3...(times.count-4) where abs(times[i].t-scoreAt)<=0.9 {
+                let area=times[(i-3)...(i+3)]
+                if visible[(i-3)..<i].allSatisfy({!$0}),visible[i...(i+3)].allSatisfy({$0}),
+                   zip(area,area.dropFirst()).allSatisfy({ (0.0001...0.09).contains($1.t-$0.t) }) {
+                    onsets.append(times[i].t)
+                }
+            }
+        }
+        return (before,after,flight.box,onsets.count==1 ? onsets.first : nil)
+    }
+
+    struct LimeFlight {
+        let box:CGRect
+        fileprivate let pixels:[Int]
+
+        func hasSingleCluster(width:Int)->Bool {
+            var unchecked=Set(pixels)
+            var stack=[pixels[0]]
+            unchecked.remove(pixels[0])
+            while let i=stack.popLast() {
+                for dy in -1...1 {
+                    for dx in -1...1 where (0..<width).contains(i%width+dx) {
+                        let adjacent=i+dy*width+dx
+                        if unchecked.remove(adjacent) != nil { stack.append(adjacent) }
+                    }
+                }
+            }
+            return unchecked.isEmpty
+        }
+
+        func isVisible(in sample:ImpactSlice)->Bool {
+            let threshold=max(5,Int(Double(pixels.count)*0.65))
+            return pixels.count { i in
+                let j=i*4
+                return LiveImpactEstimator.lime((Double(sample.pixels[j]),Double(sample.pixels[j+1]),Double(sample.pixels[j+2])))
+            }>=threshold
+        }
+    }
+
+    private static func lime(_ rgb:(Double,Double,Double))->Bool {
+        rgb.1>=95 && rgb.1-rgb.0>=12 && rgb.1-rgb.2>=24
+    }
+
+    static func limeFlight(before early:[ImpactSlice],after late1:[ImpactSlice],settled late2:[ImpactSlice],
+                           config:LiveImpactConfig)->LimeFlight? {
+        guard [early,late1,late2].allSatisfy({$0.count==5}) else { return nil }
         let w=config.w,h=config.h
         guard w>0,h>0,config.board.count==w*h,
               (early+late1+late2).allSatisfy({$0.pixels.count==w*h*4}) else { return nil }
         func signal(_ frames:[ImpactSlice],_ p:Int)->(Double,Double,Double) {
             let r=rg(frames,i:p),g=rg(frames,i:p+1),b=rg(frames,i:p+2)
             return (r,g,b)
-        }
-        func lime(_ rgb:(Double,Double,Double))->Bool {
-            rgb.1>=95 && rgb.1-rgb.0>=12 && rgb.1-rgb.2>=24
         }
         var hits=[Int](),boardSize=0
         for i in config.board.indices where config.board[i] {
@@ -177,36 +226,26 @@ enum LiveImpactEstimator {
         let xs=hits.map{$0%w},ys=hits.map{$0/w}
         let limitSide=max(12,Int(Double(min(w,h))*0.15))
         guard xs.max()!-xs.min()!<=limitSide,ys.max()!-ys.min()!<=limitSide else { return nil }
-        let flight=CGRect(x:xs.min()!,y:ys.min()!,width:xs.max()!-xs.min()!+1,height:ys.max()!-ys.min()!+1)
-        let times=input.filter { abs($0.t-scoreAt)<=1.10 && $0.pixels.count==w*h*4 }
-        let threshold=max(5,Int(Double(hits.count)*0.65))
-        let visible=times.map { sample in
-            hits.count { i in
-                let j=i*4
-                return lime((Double(sample.pixels[j]),Double(sample.pixels[j+1]),Double(sample.pixels[j+2])))
-            }>=threshold
-        }
-        var onsets=[Double]()
-        if times.count>=7 {
-            for i in 3...(times.count-4) where abs(times[i].t-scoreAt)<=0.9 {
-                let area=times[(i-3)...(i+3)]
-                if visible[(i-3)..<i].allSatisfy({!$0}),visible[i...(i+3)].allSatisfy({$0}),
-                   zip(area,area.dropFirst()).allSatisfy({ (0.0001...0.09).contains($1.t-$0.t) }) {
-                    onsets.append(times[i].t)
-                }
-            }
-        }
-        return (before,after,flight,onsets.count==1 ? onsets.first : nil)
+        let box=CGRect(x:xs.min()!,y:ys.min()!,width:xs.max()!-xs.min()!+1,height:ys.max()!-ys.min()!+1)
+        return .init(box:box,pixels:hits)
     }
 
     static func tipEvidence(_ input:[ImpactSlice],clear:ImpactSlice,scoreAt:Double,config:LiveImpactConfig,searchBox:CGRect?=nil,allowTip:((BoardPoint)->Bool)?=nil)
         -> (stable:BoardPoint?, candidates:[BoardPoint]) {
-        var points=[(Int,Int)]()
         let windows=searchBox==nil ? [(0.75,0.55),(1.10,0.55),(0.75,0.70)]
                                    : [(0.75,0.70),(1.10,1.02),(1.10,1.36)]
-        for (lead,lag) in windows {
-            if let pre=framesNear(input,start:scoreAt-lead),let post=framesNear(input,start:scoreAt+lag),
-               let xy=tip(pre,post,clear,config:config,searchBox:searchBox,allowTip:allowTip) { points.append(xy) }
+        let comparisons=windows.compactMap { lead,lag -> ([ImpactSlice],[ImpactSlice])? in
+            guard let pre=framesNear(input,start:scoreAt-lead),let post=framesNear(input,start:scoreAt+lag) else { return nil }
+            return (pre,post)
+        }
+        return tipEvidence(comparisons,clear:clear,config:config,searchBox:searchBox,allowTip:allowTip)
+    }
+
+    static func tipEvidence(_ comparisons:[([ImpactSlice],[ImpactSlice])],clear:ImpactSlice,config:LiveImpactConfig,
+                            searchBox:CGRect?=nil,allowTip:((BoardPoint)->Bool)?=nil)
+        -> (stable:BoardPoint?, candidates:[BoardPoint]) {
+        let points=comparisons.compactMap { pre,post in
+            tip(pre,post,clear,config:config,searchBox:searchBox,allowTip:allowTip)
         }
         var distinct=[(Int,Int)]()
         for p in points where !distinct.contains(where: { hypot(Double($0.0-p.0),Double($0.1-p.1))<4 }) {
@@ -225,13 +264,17 @@ enum LiveImpactEstimator {
     static func tipFromLime(_ input:[ImpactSlice],clear:ImpactSlice,scoreAt:Double,
                             config:LiveImpactConfig,flight:CGRect,allowTip:((BoardPoint)->Bool)?=nil)
         -> (stable:BoardPoint?,candidates:[BoardPoint]) {
+        guard let roi=flightSearchBox(flight,config:config) else { return (nil,[]) }
+        return tipEvidence(input,clear:clear,scoreAt:scoreAt,config:config,searchBox:roi,allowTip:allowTip)
+    }
+
+    static func flightSearchBox(_ flight:CGRect,config:LiveImpactConfig)->CGRect? {
         let w=CGFloat(config.w),h=CGFloat(config.h)
-        guard w>0,h>0 else { return (nil,[]) }
+        guard w>0,h>0 else { return nil }
         let slack=0.32*min(w,h)
         let pixels=flight.insetBy(dx:-slack,dy:-slack).integral.intersection(CGRect(x:0,y:0,width:w,height:h))
-        guard !pixels.isNull else { return (nil,[]) }
-        let roi=CGRect(x:pixels.minX/w,y:pixels.minY/h,width:pixels.width/w,height:pixels.height/h)
-        return tipEvidence(input,clear:clear,scoreAt:scoreAt,config:config,searchBox:roi,allowTip:allowTip)
+        guard !pixels.isNull else { return nil }
+        return CGRect(x:pixels.minX/w,y:pixels.minY/h,width:pixels.width/w,height:pixels.height/h)
     }
 
     private static func median5(_ a:UInt8,_ b:UInt8,_ c:UInt8,_ d:UInt8,_ e:UInt8)->UInt8 {
@@ -288,6 +331,8 @@ enum LiveImpactEstimator {
               (gx.max()!-gx.min()!)<=Double(min(w,h))*0.28,(gy.max()!-gy.min()!)<=Double(min(w,h))*0.28 else { return nil }
         let maskOld=ids.count(where:{old[$0]}) < Int(0.12*Double(ids.count))
         let cx=median(gx),cy=median(gy),length=Double(min(w,h))*0.36
+        let binCount=Int(length/4)+1
+        guard binCount>=6 else { return nil }
         let shafts=(0..<n).compactMap { i -> (Double,Double)? in
             guard motion[i],!green[i] else { return nil }
             let x=i%w,y=i/w,dx=Double(x)-cx,dy=Double(y)-cy
@@ -302,7 +347,7 @@ enum LiveImpactEstimator {
         var rays=[(Int,Double,Int,Int)]()
         for angle in 0..<180 {
             let a=Double(angle)*Double.pi/90,c=cos(a),s=sin(a)
-            var bins=[Int](repeating:0,count:Int(length/4)+1)
+            var bins=[Int](repeating:0,count:binCount)
             for (x,y) in shafts {
                 let along=x*c+y*s
                 if along>8, abs(-x*s+y*c)<=3.2 { bins[Int(along/4)]+=1 }

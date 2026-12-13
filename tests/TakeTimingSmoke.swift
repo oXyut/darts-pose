@@ -22,6 +22,8 @@ import Foundation
         try writerPreparation()
         try sourceGap()
         try diagnosticDeadline()
+        try evidenceDeadline()
+        try evidenceWriteLimit()
         try writerBackpressure()
         try landscapeRecording()
     }
@@ -125,6 +127,144 @@ import Foundation
         precondition(abs(track.timeRange.start.seconds) <= tolerance && abs(track.timeRange.end.seconds - 3.4) <= tolerance)
         precondition(abs(asset.duration.seconds - 3.4) <= tolerance)
         print("PASS: iOS at +7 s: MOV PTS \(pts.min()!)...\(pts.max()!), duration \(asset.duration.seconds) s; saved host offsets 0.6...3.99 s, known drop and span retained")
+    }
+
+    static func evidenceDeadline() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try fm.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? fm.removeItem(at: root) }
+        let previous = root.appendingPathComponent("previous")
+        try Data("saved".utf8).write(to: previous)
+        let window = DiagnosticCaptureWindow(start: 100, duration: EvidenceRecordingPolicy.duration)!
+        let movie = DiagnosticMovieLimit(window: window, nativeDeadline: CMTime(value: 721, timescale: 1))!
+        let cases: [(String, Int, Double, Double, CaptureObservationTap.EndReason)] = [
+            ("no-stop", 719990, 750, 660, .durationLimit),
+            ("finish", 75400, 75.5, 15.433333, .requested),
+            ("interrupted", 60800, 60.9, 0.833333, .interrupted),
+            ("normal-30", 29900, 30, 0.083333, .durationLimit)
+        ]
+        for (name, lastMS, stop, expectedDuration, reason) in cases {
+            let isEvidence = name != "normal-30"
+            let queue = DispatchQueue(label: "test.writer." + name)
+            let take = try Take(root: root, targetFPS: 30, captureFPS: 30, cameraPosition: "back", plannedStart: 100,
+                                diagnosticMovie: isEvidence ? movie : nil, evidenceRecording: isEvidence, writerQueue: queue)
+            var ready = false
+            take.prewarm(width: 64, height: 96) { ready = (try? $0.get()) != nil }
+            queue.sync {}
+            precondition(ready)
+            func offer(_ offset: Int, nativeMS: Int? = nil) throws -> FrameTicket? {
+                let sample = try frame(at: nativeMS ?? (1000 + offset))
+                let host = 100 + Double(offset) / 1000
+                return take.offerVideo(sample, pts: sample.presentationTimeStamp, width: 64, height: 96,
+                                       hostPTS: host, callbackHost: 100 + stop)
+            }
+            let firstMS = isEvidence ? 60000 : lastMS - 50
+            for offset in [firstMS, lastMS] {
+                let ticket = try offer(offset)
+                precondition(ticket != nil)
+                take.appendPose([], latency: 1, ticket: ticket!)
+                queue.sync {}
+            }
+            if name == "no-stop" {
+                let boundary = try offer(720000)
+                let late = try offer(749900)
+                let badNative = try offer(719999, nativeMS: 721000)
+                precondition(boundary == nil && late == nil && badNative == nil)
+            }
+            let done = DispatchSemaphore(value: 0)
+            var result: Result<URL, Error>?
+            take.finish(reason: reason) { result = $0; done.signal() }
+            precondition(done.wait(timeout: .now() + 10) == .success)
+            let folder = try result!.get()
+            let decoder = JSONDecoder()
+            decoder.dateDecodingStrategy = .iso8601
+            let manifest = try decoder.decode(RunInfo.self, from: Data(contentsOf: folder.appendingPathComponent("run.json")))
+            precondition(manifest.video_frames == 2)
+            precondition(manifest.pose_rows == manifest.video_frames)
+            precondition((manifest.capture_timing?.evidence_interrupted == true) == (reason == .interrupted))
+            precondition(fm.fileExists(atPath: folder.appendingPathComponent("evidence-incomplete").path) == (reason == .interrupted))
+            let asset = AVURLAsset(url: folder.appendingPathComponent("video.mov"))
+            precondition(asset.tracks(withMediaType: .audio).isEmpty)
+            precondition(abs(asset.duration.seconds - expectedDuration) < 0.003, "\(name) duration \(asset.duration.seconds)")
+            let track = asset.tracks(withMediaType: .video)[0]
+            let reader = try AVAssetReader(asset: asset)
+            let output = AVAssetReaderTrackOutput(track: track, outputSettings: nil)
+            reader.add(output); precondition(reader.startReading())
+            var pts = [Double]()
+            while let sample = output.copyNextSampleBuffer() {
+                for index in 0..<CMSampleBufferGetNumSamples(sample) {
+                    var time = CMSampleTimingInfo()
+                    precondition(CMSampleBufferGetSampleTimingInfo(sample, at: index, timingInfoOut: &time) == noErr)
+                    pts.append(time.presentationTimeStamp.seconds)
+                }
+            }
+            let expectedPTS = Double(lastMS - firstMS) / 1000
+            precondition(reader.status == .completed && pts.count == manifest.video_frames)
+            precondition(abs(pts.max()! - expectedPTS) < 0.001)
+            print("PASS mobile evidence writer \(name): last \(lastMS) ms, duration \(asset.duration.seconds), audio tracks 0")
+        }
+        let previousBytes = try Data(contentsOf: previous)
+        precondition(previousBytes == Data("saved".utf8))
+    }
+
+    static func evidenceWriteLimit() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let window = DiagnosticCaptureWindow(start: 100, duration: EvidenceRecordingPolicy.duration)!
+        let movie = DiagnosticMovieLimit(window: window, nativeDeadline: CMTime(value: 721, timescale: 1))!
+        func capture(_ name: String, limit: Int64, count: Int) throws -> (URL, CaptureTiming) {
+            let captureRoot = root.appendingPathComponent(name)
+            let queue = DispatchQueue(label: "test.quota." + name)
+            let take = try Take(root: captureRoot, targetFPS: 30, captureFPS: 30, cameraPosition: "back", plannedStart: 100,
+                                diagnosticMovie: movie, evidenceRecording: true, evidenceVideoLimit: limit, writerQueue: queue)
+            var ready = false
+            take.prewarm(width: 64, height: 96) { ready = (try? $0.get()) != nil }
+            queue.sync {}
+            precondition(ready)
+            for index in 0..<count {
+                let offset = Double(index) / 30
+                let sample = try frame(at: 1000 + Int((offset * 1000).rounded()))
+                let ticket = take.offerVideo(sample, pts: sample.presentationTimeStamp, width: 64, height: 96,
+                                             hostPTS: 100 + offset, callbackHost: 100 + offset)
+                precondition(ticket != nil)
+                take.appendPose([], latency: 1, ticket: ticket!)
+                queue.sync {}
+                Thread.sleep(forTimeInterval: 0.003)
+            }
+            let staging = try FileManager.default.contentsOfDirectory(at: captureRoot, includingPropertiesForKeys: nil)[0]
+            let before = try EvidenceRecordingPolicy.fileBytes(staging.appendingPathComponent("video.mov"))
+            precondition(before <= limit)
+            let done = DispatchSemaphore(value: 0)
+            var result: Result<URL, Error>?
+            take.finish { result = $0; done.signal() }
+            precondition(done.wait(timeout: .now() + 10) == .success)
+            let folder = try result!.get()
+            let data = try Data(contentsOf: folder.appendingPathComponent("run.json"))
+            let decoder = JSONDecoder()
+            decoder.dateDecodingStrategy = .iso8601
+            let timing = try decoder.decode(RunInfo.self, from: data).capture_timing!
+            let url = folder.appendingPathComponent("video.mov")
+            let bytes = try EvidenceRecordingPolicy.fileBytes(url)
+            precondition(bytes <= limit && timing.evidence_video_bytes == bytes)
+            precondition(FileManager.default.fileExists(atPath: folder.appendingPathComponent("evidence-incomplete").path)
+                         == (timing.evidence_storage_failure != nil))
+            return (url, timing)
+        }
+        let (original, complete) = try capture("mobile-quota-original", limit: 16384, count: 72)
+        let prior = try Data(contentsOf: original)
+        precondition(complete.evidence_storage_failure == nil && (complete.evidence_video_fragments ?? 0) >= 2)
+        let (partial, cut) = try capture("mobile-quota-flush", limit: Int64(prior.count) - 32, count: 72)
+        precondition(cut.evidence_storage_failure == .videoBudget && (cut.evidence_video_fragments ?? 0) > 0)
+        precondition(cut.evidence_video_fragments! < complete.evidence_video_fragments!)
+        let duration = AVURLAsset(url: partial).duration.seconds
+        precondition(duration > 0 && duration < 2.4)
+        let (empty, rejected) = try capture("mobile-quota-initialization", limit: 1, count: 4)
+        precondition(rejected.evidence_storage_failure == .videoBudget && rejected.evidence_video_fragments == 0)
+        let emptyBytes = try EvidenceRecordingPolicy.fileBytes(empty)
+        let currentOriginal = try Data(contentsOf: original)
+        precondition(emptyBytes == 0 && currentOriginal == prior)
+        print("PASS mobile quota: final flush rejected with \(cut.evidence_video_bytes!) bytes on disk, \(cut.evidence_video_fragments!) playable fragments retained; oversized initialization wrote zero bytes")
     }
 
     static func writerPreparation() throws {

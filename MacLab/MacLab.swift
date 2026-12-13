@@ -17,6 +17,7 @@ final class MacRecorder: NSObject {
     var onReady: ((Bool) -> Void)?
     var onFinish: ((Bool) -> Void)?
     var onFileFinish: ((URL, Bool) -> Void)?
+    var onEvidenceStorageFailure: ((URL) -> Void)?
 
     override init() {
         super.init()
@@ -52,32 +53,37 @@ final class MacRecorder: NSObject {
             }
         }
     }
-    func prepareRecording(at url: URL, requestedStart: Double, diagnosticDuration: Double? = nil, completion: @escaping (Bool) -> Void) {
+    func prepareRecording(at url: URL, requestedStart: Double, diagnosticDuration: Double? = nil,
+                          mode: LabRecordingMode? = nil, completion: @escaping (Bool) -> Void) {
         let requested = LabClock.now
         queue.async {
             let ok: Bool
             do {
                 guard self.camera.isRunning, self.recording == nil, let format = self.format,
                       let last = self.lastSampleHost, LabClock.now - last < 1 else { throw MacRecording.Failure.invalidPreparation }
-                let diagnosticMovie = diagnosticDuration
+                let duration = mode == .countUpEvidence ? EvidenceRecordingPolicy.duration : diagnosticDuration
+                let diagnosticMovie = duration
                     .flatMap { DiagnosticCaptureWindow(start: requestedStart, duration: $0) }
                     .flatMap { DiagnosticMovieLimit(window: $0, captureClock: self.camera.synchronizationClock) }
-                guard diagnosticDuration == nil || diagnosticMovie != nil else { throw MacRecording.Failure.invalidPreparation }
+                guard duration == nil || diagnosticMovie != nil else { throw MacRecording.Failure.invalidPreparation }
                 self.recording = try MacRecording(url: url, format: format, requestedStart: requestedStart,
                     prepareRequested: requested, cameraRunning: self.cameraRunningReturn,
-                    cameraReadyFrame: self.cameraReadyFrame, diagnosticMovie: diagnosticMovie, now: { LabClock.now })
+                    cameraReadyFrame: self.cameraReadyFrame, diagnosticMovie: diagnosticMovie,
+                    evidenceRecording: mode == .countUpEvidence, now: { LabClock.now })
                 ok = true
             } catch { ok = false }
             DispatchQueue.main.async { completion(ok) }
         }
     }
-    func start(at url: URL) {
+    func start(at url: URL, mode: LabRecordingMode? = nil) {
         let requested = LabClock.now
         queue.async {
             guard let recording = self.recording, recording.url == url, !recording.stopping else { self.finish(false, url: url); return }
             recording.commit(now: LabClock.now, requested: requested)
-            // Keep the existing 30-second ceiling. A short probe has its own earlier stop.
-            self.queue.asyncAfter(deadline: .now() + 30) { [weak self, weak recording] in
+            let limit = recording.boundedMovie.map { max(0, $0.window.end_host_s_exclusive - LabClock.now) }
+                ?? (mode == .countUp ? LabRecordingMode.countUpWriterLimitSeconds : 30)
+            if mode == .countUpEvidence { self.monitorEvidence(recording) }
+            self.queue.asyncAfter(deadline: .now() + limit) { [weak self, weak recording] in
                 guard let self, let recording, self.recording === recording, !recording.stopping else { return }
                 self.stopOnQueue()
             }
@@ -98,11 +104,21 @@ final class MacRecorder: NSObject {
         self.format = format; lastSampleHost = host
         if !readySent { readySent = true; cameraReadyFrame = host; ready(true) }
         recording?.append(sample, host: host, callback: LabClock.now)
+        if let recording, recording.evidence.evidence_storage_failure != nil { stopOnQueue() }
+    }
+    private func monitorEvidence(_ evidence: MacRecording) {
+        guard recording === evidence, !evidence.stopping else { return }
+        guard evidence.checkEvidenceStorage(at: LabClock.now) else { stopOnQueue(); return }
+        queue.asyncAfter(deadline: .now() + 1) { [weak self, weak evidence] in
+            if let self, let evidence { self.monitorEvidence(evidence) }
+        }
     }
     func releaseCamera() { queue.async { if self.recording == nil { self.camera.stopRunning() } } }
     func stop() { let requested = LabClock.now; queue.async { self.stopOnQueue(requested: requested) } }
     private func stopOnQueue(requested: Double? = nil) {
         guard let recording, !recording.stopping else { return }
+        let alreadyFailed = recording.evidence.evidence_storage_failure != nil
+        if alreadyFailed { DispatchQueue.main.async { self.onEvidenceStorageFailure?(recording.url) } }
         recording.stop(now: requested ?? LabClock.now, executed: LabClock.now) {
             let finishedAt = LabClock.now
             self.queue.async {
@@ -111,7 +127,11 @@ final class MacRecorder: NSObject {
                 do {
                     try recording.persistEvidence(finishedAt: finishedAt)
                     ok = recording.writer.status == .completed && recording.evidence.saved_frames > 0
+                        && recording.hasSavedEvidenceVideo
                 } catch { ok = false }
+                if !alreadyFailed, recording.evidence.evidence_storage_failure != nil {
+                    DispatchQueue.main.async { self.onEvidenceStorageFailure?(recording.url) }
+                }
                 self.recording = nil; self.finish(ok, url: recording.url)
             }
         }
@@ -337,6 +357,13 @@ struct MacCameraView: NSViewRepresentable {
 
 @main
 struct PoseMacLab: App {
+#if POSE_COUNTUP_VERIFICATION
+    var body: some Scene {
+        WindowGroup("PoseTrack · 1ゲーム照合") {
+            CountUpEvidenceLabView().frame(minWidth: 760, minHeight: 400)
+        }
+    }
+#else
     @StateObject var lab = Control()
     @State private var selectedReview: ReviewSelection?
 
@@ -420,4 +447,5 @@ struct PoseMacLab: App {
             }.frame(maxWidth:.infinity).frame(height:235).clipShape(RoundedRectangle(cornerRadius:10))
         }
     }
+#endif
 }

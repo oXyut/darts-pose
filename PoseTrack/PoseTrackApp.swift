@@ -98,17 +98,21 @@ struct Studio: View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(LabBuildScope.diagnostics ? "PoseTrack Diagnostics" : "PoseTrack").font(.title2.bold())
+                    Text(LabBuildScope.countUpVerification ? "PoseTrack · 1ゲーム照合" : LabBuildScope.diagnostics ? "PoseTrack Diagnostics" : "PoseTrack").font(.title2.bold())
+#if !POSE_COUNTUP_VERIFICATION
                     Text("BLAZEPOSE · DEVICE LAB").font(.caption2.monospaced()).foregroundStyle(.mint)
+#endif
                 }
                 Spacer()
                 Button("Mac連携") { lab.pipeline = tracker; showLab = true }.font(.caption)
+#if !POSE_COUNTUP_VERIFICATION
                 Button { showDiagnostics = true } label: {
                     Image(systemName: "waveform.path").accessibilityLabel("ローカル観測ログ")
                 }.accessibilityIdentifier("localDiagnostics")
                 Button { showRuns = true } label: {
                     Label("記録", systemImage: "folder").font(.subheadline)
                 }.accessibilityIdentifier("runs")
+#endif
             }
 
             if let warning = diagnostics.warning {
@@ -141,8 +145,10 @@ struct Studio: View {
             if next == .background { tracker.suspend() }
         }
         .sheet(isPresented: $showLab) { PhoneLabView(lab: lab, pipeline: tracker) }
+#if !POSE_COUNTUP_VERIFICATION
         .sheet(isPresented: $showRuns) { runs }
         .sheet(isPresented: $showDiagnostics) { CaptureDiagnosticsSheet(model: diagnostics, pipeline: tracker) }
+#endif
         .alert("PoseTrack", isPresented: Binding(get: { tracker.error != nil }, set: { if !$0 { tracker.error = nil } })) {
             Button("閉じる", role: .cancel) { tracker.error = nil }
         } message: { Text(tracker.error ?? "") }
@@ -204,6 +210,7 @@ struct Studio: View {
                     .disabled(tracker.recording || tracker.saving || tracker.switchingCamera)
                     .accessibilityIdentifier("cameraSide")
             }
+#if !POSE_COUNTUP_VERIFICATION
             HStack {
                 Text("撮影").font(.caption).foregroundStyle(.secondary)
                 Picker("撮影FPS", selection: Binding(get: { tracker.captureFPS }, set: { tracker.setCaptureRate($0) })) {
@@ -230,6 +237,7 @@ struct Studio: View {
                 .tint(tracker.recording ? .red : .mint)
                 .disabled(!tracker.ready || tracker.saving || tracker.switchingCamera)
                 .accessibilityIdentifier("record")
+#endif
         }
     }
 

@@ -10,7 +10,12 @@
         D03400000000000000000001 /* LocalRecordingStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = D03400000000000000000002 /* LocalRecordingStore.swift */; };
 		A00000000000000000000010 /* PoseTrackApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000008 /* PoseTrackApp.swift */; };
 		A00000000000000000000011 /* Pipeline.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000009 /* Pipeline.swift */; };
+		D02900000000000000000001 /* LivePoseStream.swift in Sources */ = {isa = PBXBuildFile; fileRef = D02900000000000000000003 /* LivePoseStream.swift */; };
+		D02900000000000000000002 /* LivePosePipelineTap.swift in Sources */ = {isa = PBXBuildFile; fileRef = D02900000000000000000004 /* LivePosePipelineTap.swift */; };
+		D03100000000000000000001 /* SideReleaseDetector.swift in Sources */ = {isa = PBXBuildFile; fileRef = D03100000000000000000003 /* SideReleaseDetector.swift */; };
+		D03100000000000000000002 /* SideReleasePixels.swift in Sources */ = {isa = PBXBuildFile; fileRef = D03100000000000000000004 /* SideReleasePixels.swift */; };
 		A00000000000000000000089 /* CaptureObservationTap.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000088 /* CaptureObservationTap.swift */; };
+		D80000000000000000000002 /* EvidenceMovieSink.swift in Sources */ = {isa = PBXBuildFile; fileRef = D80000000000000000000001 /* EvidenceMovieSink.swift */; };
 		A00000000000000000000124 /* CaptureTraceAssembler.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000114 /* CaptureTraceAssembler.swift */; };
 		A00000000000000000000123 /* CaptureTraceArchive.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000113 /* CaptureTraceArchive.swift */; };
 		A00000000000000000000122 /* CaptureTraceOwner.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000112 /* CaptureTraceOwner.swift */; };
@@ -29,7 +34,12 @@
 		A00000000000000000000006 /* PoseTrack.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = PoseTrack.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		A00000000000000000000008 /* PoseTrackApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PoseTrackApp.swift; sourceTree = "<group>"; };
 		A00000000000000000000009 /* Pipeline.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Pipeline.swift; sourceTree = "<group>"; };
+		D02900000000000000000003 /* LivePoseStream.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LivePoseStream.swift; sourceTree = "<group>"; };
+		D02900000000000000000004 /* LivePosePipelineTap.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LivePosePipelineTap.swift; sourceTree = "<group>"; };
+		D03100000000000000000003 /* SideReleaseDetector.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SideReleaseDetector.swift; sourceTree = "<group>"; };
+		D03100000000000000000004 /* SideReleasePixels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SideReleasePixels.swift; sourceTree = "<group>"; };
 		A00000000000000000000088 /* CaptureObservationTap.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CaptureObservationTap.swift; sourceTree = "<group>"; };
+		D80000000000000000000001 /* EvidenceMovieSink.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EvidenceMovieSink.swift; sourceTree = "<group>"; };
 		A00000000000000000000114 /* CaptureTraceAssembler.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "../MacLab/CaptureTraceAssembler.swift"; sourceTree = "<group>"; };
 		A00000000000000000000113 /* CaptureTraceArchive.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "../MacLab/CaptureTraceArchive.swift"; sourceTree = "<group>"; };
 		A00000000000000000000112 /* CaptureTraceOwner.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "../MacLab/CaptureTraceOwner.swift"; sourceTree = "<group>"; };
@@ -41,6 +51,7 @@
 		B00000000000000000000002 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhoneLab.swift; sourceTree = "<group>"; };
 		D00000000000000000000001 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		E00000000000000000000001 /* Diagnostics.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Config/Diagnostics.xcconfig; sourceTree = "<group>"; };
+		E10000000000000000000001 /* CountUpVerification.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Config/CountUpVerification.xcconfig; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -59,6 +70,7 @@
 			isa = PBXGroup;
 			children = (
 				E00000000000000000000001 /* Diagnostics.xcconfig */,
+				E10000000000000000000001 /* CountUpVerification.xcconfig */,
 				A00000000000000000000003 /* PoseTrack */,
 				A00000000000000000000004 /* Products */,
 			);
@@ -69,7 +81,12 @@
 			children = (
 				A00000000000000000000008 /* PoseTrackApp.swift */,
 				A00000000000000000000009 /* Pipeline.swift */,
+				D02900000000000000000003 /* LivePoseStream.swift */,
+				D02900000000000000000004 /* LivePosePipelineTap.swift */,
+				D03100000000000000000003 /* SideReleaseDetector.swift */,
+				D03100000000000000000004 /* SideReleasePixels.swift */,
 				A00000000000000000000088 /* CaptureObservationTap.swift */,
+				D80000000000000000000001 /* EvidenceMovieSink.swift */,
 				A00000000000000000000114 /* CaptureTraceAssembler.swift */,
 				A00000000000000000000113 /* CaptureTraceArchive.swift */,
 				A00000000000000000000112 /* CaptureTraceOwner.swift */,
@@ -165,7 +182,12 @@
 			files = (
 				A00000000000000000000010 /* PoseTrackApp.swift in Sources */,
 				A00000000000000000000011 /* Pipeline.swift in Sources */,
+				D02900000000000000000001 /* LivePoseStream.swift in Sources */,
+				D02900000000000000000002 /* LivePosePipelineTap.swift in Sources */,
+				D03100000000000000000001 /* SideReleaseDetector.swift in Sources */,
+				D03100000000000000000002 /* SideReleasePixels.swift in Sources */,
 				A00000000000000000000089 /* CaptureObservationTap.swift in Sources */,
+				D80000000000000000000002 /* EvidenceMovieSink.swift in Sources */,
 				A00000000000000000000124 /* CaptureTraceAssembler.swift in Sources */,
 				A00000000000000000000123 /* CaptureTraceArchive.swift in Sources */,
 				A00000000000000000000122 /* CaptureTraceOwner.swift in Sources */,
@@ -222,6 +244,7 @@
 				);
 				MARKETING_VERSION = 0.1.0;
 				PRODUCT_BUNDLE_IDENTIFIER = net.posetrack.device.threeview;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) POSE_LIVE_ANALYSIS";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SUPPORTED_PLATFORMS = iphoneos;
 				TARGETED_DEVICE_FAMILY = "1,2";
@@ -249,6 +272,7 @@
 				);
 				MARKETING_VERSION = 0.1.0;
 				PRODUCT_BUNDLE_IDENTIFIER = net.posetrack.device.threeview;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) POSE_LIVE_ANALYSIS";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SUPPORTED_PLATFORMS = iphoneos;
 				TARGETED_DEVICE_FAMILY = "1,2";
@@ -289,6 +313,40 @@
 			};
 			name = Diagnostics;
 		};
+		E10000000000000000000002 /* CountUpVerification */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				SDKROOT = iphoneos;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_VERSION = 5.0;
+			};
+			name = CountUpVerification;
+		};
+		E10000000000000000000003 /* CountUpVerification */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = E10000000000000000000001 /* CountUpVerification.xcconfig */;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+
+				GENERATE_INFOPLIST_FILE = YES;
+				ASSETCATALOG_COMPILER_APPICON_NAME = LabAppIcon;
+				INFOPLIST_KEY_NSCameraUsageDescription = "カメラ映像から関節位置を追跡し、端末に練習動画を保存します。";
+				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
+                INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;
+				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				MARKETING_VERSION = 0.1.0;
+				SUPPORTED_PLATFORMS = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = CountUpVerification;
+		};
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
@@ -298,6 +356,7 @@
 				A00000000000000000000013 /* Debug */,
 				A00000000000000000000014 /* Release */,
 				E00000000000000000000002 /* Diagnostics */,
+				E10000000000000000000002 /* CountUpVerification */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;
@@ -308,6 +367,7 @@
 				A00000000000000000000015 /* Debug */,
 				A00000000000000000000016 /* Release */,
 				E00000000000000000000003 /* Diagnostics */,
+				E10000000000000000000003 /* CountUpVerification */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;

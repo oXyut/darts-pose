@@ -28,6 +28,10 @@ struct CaptureTiming: Codable {
     var writer_not_ready_drops = 0
     var camera_drop_reasons = [String:Int]()
     var diagnostic_capture: DiagnosticCaptureTiming?
+    var evidence_storage_failure: EvidenceRecordingPolicy.StorageFailure?
+    var evidence_video_bytes: Int64?
+    var evidence_video_fragments: Int?
+    var evidence_interrupted: Bool?
 }
 
 
@@ -35,7 +39,15 @@ final class Take {
     // Mutated only on Pipeline's capture queue, then copied when finishing.
     var info: RunInfo
     private var captureTiming: CaptureTiming
-    private let diagnosticMovie: DiagnosticMovieLimit?
+    let diagnosticMovie: DiagnosticMovieLimit?
+    private let evidenceRecording: Bool
+    private let evidenceVideoLimit: Int64
+    private var evidenceMovie: EvidenceMovieSink?
+    private var evidenceFailure: EvidenceRecordingPolicy.StorageFailure?
+    private var evidenceFrames = EvidenceRecordingPolicy.FrameBudget()
+    private var evidencePoseBytes: Int64 = 0
+    private var lastStorageCheck = -Double.infinity
+    var onEvidenceStorageFailure: (() -> Void)?
     var diagnosticWindow: DiagnosticCaptureWindow? { diagnosticMovie?.window }
     private var lastSampleDuration = CMTime.invalid
     private var lastRawCallback: Double?
@@ -64,13 +76,17 @@ final class Take {
 
     init(root: URL, targetFPS: Int, captureFPS: Int, cameraPosition: String, plannedStart: Double? = nil,
          coordinateSpace: String = "normalized_unmirrored_portrait", orientation: String? = nil,
-         diagnosticMovie: DiagnosticMovieLimit? = nil,
-         writerQueue: DispatchQueue = DispatchQueue(label:"posetrack.writer",qos:.userInitiated)) throws {
+         diagnosticMovie: DiagnosticMovieLimit? = nil, evidenceRecording: Bool = false,
+         evidenceVideoLimit: Int64 = EvidenceRecordingPolicy.videoBytes, writerQueue: DispatchQueue = DispatchQueue(label:"posetrack.writer",qos:.userInitiated)) throws {
         io = writerQueue
         self.diagnosticMovie = diagnosticMovie
-        guard diagnosticMovie == nil || diagnosticMovie?.window.start_host_s == plannedStart else { throw TrackError.badCapture }
+        self.evidenceRecording = evidenceRecording
+        self.evidenceVideoLimit = evidenceVideoLimit
+        guard (diagnosticMovie == nil || diagnosticMovie?.window.start_host_s == plannedStart),
+              !evidenceRecording || diagnosticMovie != nil else { throw TrackError.badCapture }
         let fm = FileManager.default
         try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        if evidenceRecording { try EvidenceRecordingPolicy.requireSpace(at: root, bytes: EvidenceRecordingPolicy.sourcePreflightBytes) }
         let now = Date()
         let date = ISO8601DateFormatter().string(from: now).replacingOccurrences(of: ":", with: "-")
         let name = date + "_" + UUID().uuidString
@@ -80,6 +96,7 @@ final class Take {
         let file = temp.appendingPathComponent("landmarks.ndjson")
         do {
             try Data().write(to: file)
+            if evidenceRecording { try Data().write(to: temp.appendingPathComponent("evidence-incomplete"), options: .withoutOverwriting) }
             poseFile = try FileHandle(forWritingTo: file)
         } catch {
             try? fm.removeItem(at: temp)
@@ -112,10 +129,21 @@ final class Take {
         if writer != nil { return }
         let before = LabClock.now
         defer { writerTiming.writer_prepare_wall_ms = (LabClock.now-before)*1000 }
-        let w = try AVAssetWriter(outputURL: staging.appendingPathComponent("video.mov"), fileType: .mov)
-        let i = AVAssetWriterInput(mediaType: .video, outputSettings: [
+        if evidenceRecording, Int64(width) * Int64(height) > EvidenceRecordingPolicy.maxPixels { throw TrackError.badCapture }
+        let url = staging.appendingPathComponent("video.mov")
+        let w: AVAssetWriter
+        if evidenceRecording {
+            let bounded = try EvidenceMovieSink(url: url, limit: evidenceVideoLimit)
+            evidenceMovie = bounded
+            w = bounded.writer
+        } else {
+            w = try AVAssetWriter(outputURL: url, fileType: .mov)
+        }
+        var settings: [String: Any] = [
             AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: width, AVVideoHeightKey: height
-        ])
+        ]
+        if evidenceRecording { settings[AVVideoCompressionPropertiesKey] = EvidenceRecordingPolicy.videoCompressionSettings() }
+        let i = AVAssetWriterInput(mediaType: .video, outputSettings: settings)
         i.expectsMediaDataInRealTime = true
         if diagnosticMovie != nil {
             w.movieTimeScale = DiagnosticMovieLimit.timescale
@@ -169,8 +197,16 @@ final class Take {
         io.async {
             defer { self.capacity.signal() }
             guard self.failure == nil else { self.rejectedFrames += 1; return }
+            if self.evidenceRecording {
+                guard self.checkEvidenceStorage(),
+                      let hostPTS, self.evidenceFrames.admit(at: hostPTS) else { return }
+            }
             do { try self.appendVideo(sample,ticket:ticket,pts:pts,width:width,height:height,hostPTS:hostPTS) }
-            catch { self.failure = error; self.rejectedFrames += 1 }
+            catch {
+                self.failure = error
+                self.rejectedFrames += 1
+                if self.evidenceRecording { self.stopForEvidenceStorage(.writerFailed) }
+            }
         }
         return ticket
     }
@@ -184,9 +220,18 @@ final class Take {
             rejectedFrames += 1
             return
         }
-        if firstPTS == nil { writer.startSession(atSourceTime:pts) }
+        let toEncode: CMSampleBuffer
+        if let evidenceMovie, let diagnosticMovie {
+            guard let clipped = evidenceMovie.sampleInsideWindow(sample, first: firstPTS ?? pts, window: diagnosticMovie)
+            else { throw TrackError.badCapture }
+            toEncode = clipped
+            if firstPTS == nil { evidenceMovie.start(at: pts, window: diagnosticMovie) }
+        } else {
+            toEncode = sample
+            if firstPTS == nil { writer.startSession(atSourceTime: pts) }
+        }
         let now = LabClock.now
-        guard input.append(sample) else { throw writer.error ?? TrackError.writer("フレームを保存できません。") }
+        guard input.append(toEncode) else { throw writer.error ?? TrackError.writer("フレームを保存できません。") }
         let elapsed = (LabClock.now-now)*1000
         writerTiming.max_append_wall_ms = max(writerTiming.max_append_wall_ms,elapsed)
         if firstPTS == nil {
@@ -197,7 +242,7 @@ final class Take {
         }
         if let prior = lastPTS { writerTiming.max_saved_pts_gap_ms = max(writerTiming.max_saved_pts_gap_ms,CMTimeSubtract(pts,prior).seconds*1000) }
         lastPTS = pts
-        if diagnosticMovie != nil { lastSampleDuration = sample.duration }
+        if diagnosticMovie != nil { lastSampleDuration = toEncode.duration }
         writerTiming.last_saved_frame_host_s = hostPTS
         writerTiming.last_saved_frame_native_s = pts.seconds
         let ms = Int((CMTimeSubtract(pts,firstPTS!).seconds*1000).rounded())
@@ -212,21 +257,67 @@ final class Take {
             do {
                 var data = try self.encoder.encode(PoseFrame(t_ms:ms,inference_ms:latency,joints:joints))
                 data.append(0x0A)
+                if self.evidenceRecording {
+                    guard self.checkEvidenceStorage() else { return }
+                    guard Int64(data.count) <= EvidenceRecordingPolicy.observationsBytes - self.evidencePoseBytes else {
+                        self.stopForEvidenceStorage(.observationBudget)
+                        return
+                    }
+                }
                 try self.poseFile.write(contentsOf:data)
+                self.evidencePoseBytes += Int64(data.count)
                 self.poseRows += 1
                 if !joints.isEmpty { self.poseDetected += 1 }
-            } catch { self.failure = error }
+            } catch {
+                if self.evidenceRecording { self.stopForEvidenceStorage(.writerFailed) }
+                else { self.failure = error }
+            }
         }
     }
 
-    func finish(_ complete: @escaping (Result<URL, Error>) -> Void) {
+    func pollEvidenceStorage() {
+        io.async { _ = self.checkEvidenceStorage() }
+    }
+
+    private func stopForEvidenceStorage(_ reason: EvidenceRecordingPolicy.StorageFailure) {
+        guard evidenceFailure == nil else { return }
+        evidenceFailure = reason
+        onEvidenceStorageFailure?()
+    }
+
+    private func checkEvidenceStorage() -> Bool {
+        guard evidenceRecording, !closed else { return !closed }
+        if let reason = evidenceMovie?.status.failure { stopForEvidenceStorage(reason) }
+        guard evidenceFailure == nil else { return false }
+        let now = LabClock.now
+        if now - lastStorageCheck >= 1 {
+            lastStorageCheck = now
+            do {
+                try EvidenceRecordingPolicy.requireSpace(at: staging, bytes: EvidenceRecordingPolicy.freeFloor)
+            } catch let reason as EvidenceRecordingPolicy.StorageFailure { stopForEvidenceStorage(reason) }
+            catch { stopForEvidenceStorage(.writerFailed) }
+        }
+        return evidenceFailure == nil
+    }
+
+    private func preserveOrDiscardFailure() {
+        if evidenceRecording {
+            if writer?.status == .writing { writer?.cancelWriting() }
+            evidenceMovie?.close()
+            // The marker created before recording remains even if the volume is now full.
+            try? FileManager.default.moveItem(at: staging, to: destination)
+        } else { removeStaging() }
+    }
+
+    func finish(reason: CaptureObservationTap.EndReason = .requested,
+                _ complete: @escaping (Result<URL, Error>) -> Void) {
         let base = info
         let baseTiming = captureTiming
         io.async {
             self.closePose()
-            if let failure = self.failure { self.removeStaging(); complete(.failure(failure)); return }
+            if let failure = self.failure { self.preserveOrDiscardFailure(); complete(.failure(failure)); return }
             guard let writer = self.writer, let input = self.input, self.acceptedFrames > 0 else {
-                self.removeStaging()
+                self.preserveOrDiscardFailure()
                 if (baseTiming.diagnostic_capture?.rejected_unmapped ?? 0) > 0 {
                     complete(.failure(TrackError.writer("診断フレームの捕捉時刻を変換できず、動画を保存できませんでした。")))
                 } else {
@@ -256,27 +347,45 @@ final class Take {
             if let diagnosticMovie = self.diagnosticMovie {
                 guard let firstPTS = self.firstPTS, let lastPTS = self.lastPTS,
                       let end = diagnosticMovie.end(first: firstPTS, last: lastPTS, lastDuration: self.lastSampleDuration) else {
-                    self.removeStaging()
+                    self.preserveOrDiscardFailure()
                     complete(.failure(TrackError.writer("診断動画の終了位置を確定できませんでした。")))
                     return
                 }
                 writer.endSession(atSourceTime: end)
                 timing.diagnostic_capture?.movie_session_end_native_s = end.seconds
             }
+            timing.evidence_storage_failure = self.evidenceFailure
+            if self.evidenceRecording, reason == .interrupted || reason == .suspended {
+                timing.evidence_interrupted = true
+            }
             final.capture_timing = timing
-            let manifest = final
             input.markAsFinished()
             writer.finishWriting {
                 do {
                     guard writer.status == .completed else { throw writer.error ?? TrackError.writer("録画を確定できません。") }
+                    var manifest = final
+                    if let output = self.evidenceMovie?.close() {
+                        manifest.capture_timing?.evidence_video_bytes = output.bytes
+                        manifest.capture_timing?.evidence_video_fragments = output.fragments
+                        if let reason = output.failure { manifest.capture_timing?.evidence_storage_failure = reason }
+                        else if output.fragments == 0 { manifest.capture_timing?.evidence_storage_failure = .writerFailed }
+                    }
                     let json = JSONEncoder()
                     json.dateEncodingStrategy = .iso8601
                     json.outputFormatting = [.prettyPrinted, .sortedKeys]
-                    try json.encode(manifest).write(to:self.staging.appendingPathComponent("run.json"),options:.atomic)
+                    let bytes = try json.encode(manifest)
+                    if self.evidenceRecording && bytes.count > EvidenceRecordingPolicy.manifestBytes {
+                        throw EvidenceRecordingPolicy.StorageFailure.manifestBudget
+                    }
+                    try bytes.write(to:self.staging.appendingPathComponent("run.json"),options:.atomic)
                     try FileManager.default.moveItem(at:self.staging,to:self.destination)
+                    if self.evidenceRecording, manifest.capture_timing?.evidence_storage_failure == nil,
+                       manifest.capture_timing?.evidence_interrupted != true {
+                        try? FileManager.default.removeItem(at: self.destination.appendingPathComponent("evidence-incomplete"))
+                    }
                     complete(.success(self.destination))
                 } catch {
-                    try? FileManager.default.removeItem(at:self.staging)
+                    self.preserveOrDiscardFailure()
                     complete(.failure(error))
                 }
             }
@@ -289,6 +398,7 @@ final class Take {
     private func removeStaging() {
         closePose()
         if writer?.status == .writing { writer?.cancelWriting() }
+        evidenceMovie?.close()
         try? FileManager.default.removeItem(at:staging)
     }
     func abort() { io.async { self.removeStaging() } }

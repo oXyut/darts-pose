@@ -4,6 +4,22 @@ import Foundation
     static func main() throws {
         let measurement = ThreeCapturePurpose.measurement
         let probe = ThreeCapturePurpose.observationDiagnostics
+        let game = ThreeCapturePurpose.countUp
+        let evidence = ThreeCapturePurpose.countUpEvidence
+        precondition(evidence.automaticStopSeconds == nil)
+        precondition(evidence.mayStart(commonReady: true, boardReady: false, diagnosticsBuild: false,
+                                        macObservationOptIn: false, countUpReady: true))
+        precondition(!evidence.mayStart(commonReady: true, boardReady: false, diagnosticsBuild: true,
+                                         macObservationOptIn: true, sourcesReady: true, countUpReady: true))
+        precondition(!evidence.mayStart(commonReady: true, boardReady: false, diagnosticsBuild: false,
+                                         macObservationOptIn: false, countUpReady: false))
+        precondition(game.automaticStopSeconds == nil)
+        precondition(!game.mayStart(commonReady: true, boardReady: true, diagnosticsBuild: true,
+                                     macObservationOptIn: true, sourcesReady: true, countUpReady: true))
+        precondition(!game.mayStart(commonReady: true, boardReady: true, diagnosticsBuild: false,
+                                     macObservationOptIn: false, countUpReady: false))
+        precondition(game.mayStart(commonReady: true, boardReady: true, diagnosticsBuild: false,
+                                    macObservationOptIn: false, countUpReady: true))
         precondition(!measurement.mayStart(commonReady: true, boardReady: false, diagnosticsBuild: true, macObservationOptIn: true))
         precondition(measurement.mayStart(commonReady: true, boardReady: true, diagnosticsBuild: false, macObservationOptIn: false))
         precondition(!probe.mayStart(commonReady: true, boardReady: true, diagnosticsBuild: false, macObservationOptIn: true, sourcesReady: true))
