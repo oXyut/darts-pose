@@ -1,0 +1,169 @@
+import Foundation
+
+/// A synthetic admission contract. Production must construct TrustedReceiver
+/// from LabPeer's authenticated callback and a local receiver epoch, never
+/// from fields supplied by the incoming resource. It has no network API.
+struct CaptureTraceCollectionGate {
+    enum Role: String, Equatable { case front, side }
+
+    struct TrustedReceiver: Equatable {
+        let authenticated: Bool
+        let peer: UUID
+        let epoch: UUID
+        let role: Role
+    }
+
+    struct Scope: Equatable {
+        let session: UUID
+        let take: UUID
+        let peer: UUID
+        let epoch: UUID
+        let role: Role
+        let chunkCount: Int
+    }
+
+    enum Artifact: Equatable { case chunk(Int), terminal }
+    enum Failure: Error, Equatable {
+        case noTransferConsent, wrongPeer, invalidLimits, expired, unexpectedArtifact, tooLarge
+        case invalidPayload, permissionEnded, wrongReceipt, writeNotConfirmed, terminalMismatch
+    }
+
+    struct Receipt: Equatable {
+        fileprivate let nonce: UUID
+        fileprivate let artifact: Artifact
+        fileprivate let byteCount: Int
+    }
+
+    let grant: UUID
+    let scope: Scope
+    private let grantedAt: Double
+    private let expiresAt: Double
+    private let maxResourceBytes: Int
+    private let maxTotalBytes: Int
+    private var lastSeen: Double
+    private var totalBytes = 0
+    private var nextChunk = 0
+    private var pending: Receipt?
+    private var allStored = false
+    private var revoked = false
+
+    /// Local logging opt-in does not grant transfer. Only exact take-specific
+    /// approval at both ends opens this short-lived receive window.
+    init(scope: Scope, sourceTransferConsent: Scope?, macTransferConsent: Scope?,
+         receiver: TrustedReceiver, now: Double, ttl: Double,
+         maxResourceBytes: Int, maxTotalBytes: Int) throws {
+        guard scope == sourceTransferConsent, scope == macTransferConsent else { throw Failure.noTransferConsent }
+        guard Self.matches(receiver, scope: scope) else { throw Failure.wrongPeer }
+        guard now.isFinite, now >= 0, ttl.isFinite, ttl > 0, ttl <= 120,
+              (now + ttl).isFinite, now + ttl > now, (1...4_096).contains(scope.chunkCount),
+              maxResourceBytes > 0, maxResourceBytes <= 4 * 1_024 * 1_024,
+              maxTotalBytes >= maxResourceBytes, maxTotalBytes <= 64 * 1_024 * 1_024 else {
+            throw Failure.invalidLimits
+        }
+        self.grant = UUID()
+        self.scope = scope
+        self.grantedAt = now
+        self.expiresAt = now + ttl
+        self.lastSeen = now
+        self.maxResourceBytes = maxResourceBytes
+        self.maxTotalBytes = maxTotalBytes
+    }
+
+    func expectedName(for artifact: Artifact) -> String {
+        let part: String
+        switch artifact {
+        case .chunk(let index): part = "chunk-\(index)"
+        case .terminal: part = "terminal"
+        }
+        return "pt-local-trace-\(grant.uuidString)-" + part + ".json"
+    }
+
+    /// Call with the measured completed resource size, not a claimed length.
+    /// Permit only the next exact file, then validate its decoded identity.
+    mutating func admit(name: String, byteCount: Int, receiver: TrustedReceiver, now: Double) throws -> Receipt {
+        try check(receiver, now: now)
+        guard !allStored, pending == nil else { throw Failure.unexpectedArtifact }
+        let expected: Artifact = nextChunk < scope.chunkCount ? .chunk(nextChunk) : .terminal
+        guard name == expectedName(for: expected) else { throw Failure.unexpectedArtifact }
+        guard byteCount > 0, byteCount <= maxResourceBytes, byteCount <= maxTotalBytes - totalBytes
+        else { throw Failure.tooLarge }
+        let receipt = Receipt(nonce: UUID(), artifact: expected, byteCount: byteCount)
+        pending = receipt
+        return receipt
+    }
+
+    /// Decoded JSON is untrusted. In the future receiver this runs before
+    /// writing to private staging. The first begin event binds the session ID.
+    mutating func validateChunk(_ chunk: CaptureTraceArchive.Chunk, receipt: Receipt,
+                                receiver: TrustedReceiver, now: Double) throws {
+        try check(receiver, now: now)
+        guard pending == receipt, case .chunk(let index) = receipt.artifact else { throw Failure.wrongReceipt }
+        guard chunk.schemaVersion == 1, chunk.takeID == scope.take, chunk.index == index,
+              (1...120).contains(chunk.records.count) else { throw Failure.invalidPayload }
+        if index == 0 {
+            guard case .began(let take, let session, _)? = chunk.records.first,
+                  take == scope.take, session == scope.session else { throw Failure.invalidPayload }
+        }
+        for event in chunk.records {
+            let take: UUID
+            switch event {
+            case .began(let id, _, _), .frame(let id, _, _, _),
+                 .indeterminateSpan(let id, _, _, _), .ended(let id, _, _): take = id
+            }
+            guard take == scope.take else { throw Failure.invalidPayload }
+        }
+    }
+
+    /// Validating a file does not acknowledge it. Report storage only after
+    /// existing local archive verification confirms the exact typed content.
+    mutating func storedChunk(_ chunk: CaptureTraceArchive.Chunk, receipt: Receipt, local: CaptureTraceArchive,
+                              receiver: TrustedReceiver, now: Double) throws {
+        try validateChunk(chunk, receipt: receipt, receiver: receiver, now: now)
+        guard (try? local.chunk(takeID: scope.take, index: chunk.index)) == chunk else {
+            throw Failure.writeNotConfirmed
+        }
+        nextChunk += 1
+        totalBytes += receipt.byteCount
+        pending = nil
+    }
+
+    mutating func validateTerminal(_ terminal: CaptureTraceArchive.Commit, receipt: Receipt,
+                                   receiver: TrustedReceiver, now: Double) throws {
+        try check(receiver, now: now)
+        guard pending == receipt, receipt.artifact == .terminal else { throw Failure.wrongReceipt }
+        guard terminal.schemaVersion == 1, terminal.takeID == scope.take, terminal.chunkCount == scope.chunkCount
+        else { throw Failure.invalidPayload }
+    }
+
+    /// The receiver's independently reconstructed seal must match the declared
+    /// one. A parsed terminal message alone is not a verified collection.
+    mutating func storedTerminal(_ declared: CaptureTraceArchive.Commit, receipt: Receipt,
+                                 local: CaptureTraceArchive, receiver: TrustedReceiver, now: Double) throws {
+        try validateTerminal(declared, receipt: receipt, receiver: receiver, now: now)
+        guard (try? local.verify(takeID: scope.take)) == declared else { throw Failure.terminalMismatch }
+        totalBytes += receipt.byteCount
+        pending = nil
+        allStored = true
+    }
+
+    /// Disconnect/revoke/cancel closes this grant; it never silently rebinds.
+    mutating func revoke() {
+        revoked = true
+        pending = nil
+    }
+
+    /// A received grant must be revoked before discard. This flag says neither
+    /// that another owner deleted its copy nor that physical deletion succeeded.
+    var hasVerifiedReceipt: Bool { allStored && !revoked }
+
+    private static func matches(_ receiver: TrustedReceiver, scope: Scope) -> Bool {
+        receiver.authenticated && receiver.peer == scope.peer && receiver.epoch == scope.epoch && receiver.role == scope.role
+    }
+
+    private mutating func check(_ receiver: TrustedReceiver, now: Double) throws {
+        guard !revoked else { throw Failure.permissionEnded }
+        guard Self.matches(receiver, scope: scope) else { throw Failure.wrongPeer }
+        guard now.isFinite, now >= grantedAt, now >= lastSeen, now < expiresAt else { throw Failure.expired }
+        lastSeen = now
+    }
+}
