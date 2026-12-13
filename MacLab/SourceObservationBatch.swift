@@ -18,6 +18,8 @@ struct SourceObservationBatch {
     enum Outcome {
         /// Empty landmarks are an observation that did not find a person.
         case observed(CaptureTime, [ObservationArchive.Joint])
+        case deliberatelySkipped(CaptureTime)
+        case busySkipped(CaptureTime)
         case estimatorFailed(CaptureTime)
         /// The capture source supplied a dropout. Its timestamp may be unavailable.
         case notCaptured(CaptureTime?)
@@ -57,10 +59,14 @@ struct SourceObservationBatch {
         guard sequence == nextSequence && sequence < Int64.max else { throw Failure.unexpectedSequence }
         guard frames.count < maxFrames else { throw Failure.limitReached }
         let time: CaptureTime?, points: [ObservationArchive.Joint], status: ObservationArchive.FrameStatus
+        let disposition: ObservationArchive.SourceDisposition
         switch outcome {
-        case let .observed(t, joints): (time, points, status) = (t, joints, .observed)
-        case let .estimatorFailed(t): (time, points, status) = (t, [], .estimatorFailed)
-        case let .notCaptured(t): (time, points, status) = (t, [], .notCaptured)
+        case let .observed(t, joints):
+            (time, points, status, disposition) = (t, joints, .observed, joints.isEmpty ? .noBody : .pose)
+        case let .deliberatelySkipped(t): (time, points, status, disposition) = (t, [], .observed, .deliberateSkip)
+        case let .busySkipped(t): (time, points, status, disposition) = (t, [], .observed, .busySkip)
+        case let .estimatorFailed(t): (time, points, status, disposition) = (t, [], .estimatorFailed, .estimatorError)
+        case let .notCaptured(t): (time, points, status, disposition) = (t, [], .notCaptured, .physicalDrop)
         }
         guard points.count <= 64, points.allSatisfy({
             $0.x.isFinite && $0.y.isFinite && ($0.z?.isFinite ?? true) &&
@@ -73,7 +79,7 @@ struct SourceObservationBatch {
         }
         frames.append(.init(sequence: sequence, captureSourceSeconds: time?.sourceHostSeconds,
                             sourcePTS: time?.pts, sourceTimeScale: time?.timeScale, clockID: time?.clockID,
-                            status: status, joints: points))
+                            status: status, joints: points, sourceDisposition: disposition))
         nextSequence += 1
     }
 
