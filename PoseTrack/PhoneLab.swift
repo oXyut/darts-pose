@@ -12,6 +12,69 @@ final class PhoneLab: ObservableObject {
     @Published private(set) var searching = false
     @Published private(set) var previewSharing = false
     let peer = LabPeer()
+    @Published var sendNextDiagnostics = false
+    @Published private(set) var diagnosticsTransferStatus = ""
+    private var acceptedTrace: LabTraceConsent?
+    private var traceOutput: (CaptureTraceOwner, CaptureTraceOwner.Lease, CaptureTraceArchive.Commit, Int)?
+    private let traceReadQueue = DispatchQueue(label: "posetrack.phone.trace-read", qos: .utility)
+
+    func sendSealedDiagnostics(_ state: CaptureTraceOwner.State) {
+        guard let acceptedTrace, state.lease.takeID == acceptedTrace.take,
+              state.persistence == .sealed, state.end == .finished, connected else { return }
+        let capturedEpoch = connectionEpoch
+        self.acceptedTrace = nil
+        let lease = state.lease
+        traceReadQueue.async {
+            let output = Result {
+                let owner = try CaptureTraceOwner(applicationSupport: .applicationSupportDirectory,
+                                                  optedIn: true, createIfMissing: false)
+                return (owner, try owner.verifiedCommit(lease))
+            }
+            DispatchQueue.main.async {
+                guard self.connectionEpoch == capturedEpoch, self.connected else { return }
+                guard case .success(let (owner, commit)) = output else {
+                    self.diagnosticsTransferStatus = "端末の観測ログを読み直せませんでした"; return
+                }
+                self.traceOutput = (owner, lease, commit, 0)
+                guard self.peer.offerPreparedTrace(chunks: commit.chunkCount) else {
+                    self.traceOutput = nil
+                    self.diagnosticsTransferStatus = "端末に保存済み。Macの受け入れを確認できませんでした"; return
+                }
+                self.diagnosticsTransferStatus = "端末に保存済み。Macの受け入れを待っています"
+            }
+        }
+    }
+
+    func cancelDiagnosticsTransfer(_ lease: CaptureTraceOwner.Lease) {
+        guard acceptedTrace?.take == lease.takeID || traceOutput?.1 == lease else { return }
+        acceptedTrace = nil; traceOutput = nil
+        peer.cancelPreparedTraceSend()
+        diagnosticsTransferStatus = "端末からの転送を停止しました。Macに保存済みのコピーは別に削除してください"
+    }
+
+    private func sendNextTracePart() {
+        guard let (owner, lease, terminal, index) = traceOutput else { return }
+        let capturedEpoch = connectionEpoch
+        traceReadQueue.async {
+            let result = Result {
+                if index == terminal.chunkCount { return try JSONEncoder().encode(terminal) }
+                return try JSONEncoder().encode(owner.chunk(lease, index: index))
+            }
+            DispatchQueue.main.async {
+                guard self.connectionEpoch == capturedEpoch, self.traceOutput?.3 == index else { return }
+                guard case .success(let bytes) = result,
+                      self.peer.sendPreparedTrace(bytes, index: index, written: { [weak self] ok in
+                    guard let self else { return }
+                    if ok { self.traceOutput = (owner, lease, terminal, index + 1) }
+                    else { self.traceOutput = nil; self.diagnosticsTransferStatus = "端末に保存済み。Macへは未確認" }
+                }) else {
+                    self.traceOutput = nil
+                    self.diagnosticsTransferStatus = "端末に保存済み。Macへは未確認"
+                    return
+                }
+            }
+        }
+    }
     private var subscription: AnyCancellable?
     private let imageQueue = DispatchQueue(label:"phone.preview.jpeg",qos:.utility)
     private var previewInFlight = false
@@ -79,6 +142,11 @@ final class PhoneLab: ObservableObject {
     }
 
     init() {
+        peer.onTraceSendReady = { [weak self] in self?.sendNextTracePart() }
+        peer.onTraceFinished = { [weak self] in
+            self?.traceOutput = nil
+            self?.diagnosticsTransferStatus = "Macで別コピーの保存を確認しました"
+        }
         remembered = LabTrust.read(account) != nil
         peer.onReady = { [weak self] ok in
             guard let self else { return }
@@ -168,6 +236,7 @@ final class PhoneLab: ObservableObject {
         }
     }
     private func handleDisconnection() {
+        acceptedTrace = nil; traceOutput = nil; sendNextDiagnostics = false
         if let id = activeRun, pipeline?.recording == false { pipeline?.labStop(id:id) }
         setPreview(false)
     }
@@ -188,7 +257,15 @@ final class PhoneLab: ObservableObject {
             guard let due = m.a, activeRun == nil else { peer.send(.init(kind:"rejected",id:id)); return }
             let epoch = connectionEpoch
             activeRun = id
-            pipeline.labStart(id: id, due: due, requiresCommit: m.kind == "start-prepare", accepted: { [weak self] ok in
+            var traceTake: UUID?
+            if sendNextDiagnostics, pipeline.diagnosticsArmed, let consent = m.tracePreparation,
+               consent.session == id, consent.slot == role, peer.prepareTraceSend(consent: consent) {
+                acceptedTrace = consent
+                traceTake = consent.take
+                diagnosticsTransferStatus = "録画終了後にMacへ別コピーを送ります"
+            }
+            sendNextDiagnostics = false
+            pipeline.labStart(id: id, due: due, requiresCommit: m.kind == "start-prepare", traceTake: traceTake, accepted: { [weak self] ok in
                 guard let self else { return }
                 if !ok { self.activeRun = nil }
                 guard self.connectionEpoch == epoch else { if ok { pipeline.labStop(id:id) }; return }
@@ -251,6 +328,11 @@ struct PhoneLabView: View {
                     Text("低フレームレートの構図確認用です。録画・保存中は一時停止します。")
                         .font(.footnote).foregroundStyle(.secondary)
                     Button(lab.searching ? "検索を中止" : "切断",role:.destructive) { lab.disconnect() }.disabled(!lab.searching && !lab.connected)
+                    Toggle("次の録画の観測ログをこのMacにも保存", isOn: $lab.sendNextDiagnostics)
+                        .disabled(!lab.connected || !pipeline.diagnosticsArmed || pipeline.recording || pipeline.saving)
+                    Text("端末側のローカル保存も有効にしてください。Macで受け入れを許可した次の録画だけが対象です。両方のコピーは別々に削除します。")
+                        .font(.footnote)
+                    if !lab.diagnosticsTransferStatus.isEmpty { Text(lab.diagnosticsTransferStatus).font(.footnote) }
                     Text(lab.status)
                 }
             }.navigationTitle("Mac連携（検証）")
