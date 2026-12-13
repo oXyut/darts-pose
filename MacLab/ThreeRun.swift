@@ -64,6 +64,7 @@ enum ThreeCapturePurpose: String {
     case measurement
     case observationDiagnostics
     case countUp
+    case countUpEvidence
 
     var automaticStopSeconds: Double? { self == .observationDiagnostics ? 4 : nil }
 
@@ -71,6 +72,7 @@ enum ThreeCapturePurpose: String {
         switch self {
         case .measurement: return documents.appendingPathComponent("PoseTrack-Lab-3", isDirectory: true)
         case .countUp: return applicationSupport.appendingPathComponent("CountUpRecordings", isDirectory: true)
+        case .countUpEvidence: return applicationSupport.appendingPathComponent("CountUpEvidence", isDirectory: true)
         case .observationDiagnostics: return applicationSupport.appendingPathComponent("ProbeRecordings", isDirectory: true)
         }
     }
@@ -81,6 +83,7 @@ enum ThreeCapturePurpose: String {
         switch self {
         case .measurement: return boardReady
         case .countUp: return !diagnosticsBuild && boardReady && countUpReady && !macObservationOptIn
+        case .countUpEvidence: return !diagnosticsBuild && countUpReady && !macObservationOptIn
         case .observationDiagnostics: return diagnosticsBuild && macObservationOptIn && sourcesReady
         }
     }

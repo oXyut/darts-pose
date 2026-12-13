@@ -138,3 +138,37 @@ struct CountUpControls: View {
         }
     }
 }
+
+struct CountUpEvidencePreparationView: View {
+    @Environment(\.dismiss) private var dismiss
+    @ObservedObject var lab: ThreeControl
+    let cameraID: String
+    @State private var iPadFront = true
+    @State private var safeAndInFrame = false
+    @State private var displayVisible = false
+    let start: (CountUpEvidence.Composition) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("1ゲームを記録して照合").font(.title2.bold())
+            if !lab.canCalibrate(cameraID) {
+                Button("選択したMacカメラを準備") { lab.prepareCamera(cameraID) }
+                    .disabled(cameraID.isEmpty || lab.cameraBusy)
+            }
+            Toggle("iPadが正面、iPhoneが側面", isOn: $iPadFront)
+            Toggle("3台を安全に固定し、盤面・正面・側面が画角に入っている", isOn: $safeAndInFrame)
+            Toggle("DARTSLIVE Homeの1人用カウントアップと投別採点欄がMacの映像に入っている", isOn: $displayVisible)
+            Text("保存先と時計応答を確認してから収録します。収録開始の表示後にDARTSLIVE Homeで1ゲームを始めてください。")
+            Text("元記録は照合用にローカル保存します。Finish候補を確認できなければ、収録は12分で止まります。")
+                .foregroundStyle(.secondary)
+            HStack {
+                Button("閉じる") { dismiss() }.keyboardShortcut(.cancelAction)
+                Spacer()
+                Button("準備を確認して記録") {
+                    start(.init(side: iPadFront ? "iphone" : "ipad", front: iPadFront ? "ipad" : "iphone",
+                                boardAndScoringVisible: displayVisible, safePlacementAndAllViewsChecked: safeAndInFrame))
+                }.buttonStyle(.borderedProminent).disabled(!lab.canCalibrate(cameraID) || !safeAndInFrame || !displayVisible)
+            }
+        }.padding(24).frame(width: 535)
+    }
+}

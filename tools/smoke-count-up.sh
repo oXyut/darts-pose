@@ -30,3 +30,7 @@ compile CountUpIntegrationSmoke PoseTrack/CaptureObservationTap.swift PoseTrack/
     MacLab/BoardDistanceValidation.swift MacLab/TwoViewPoseFeatures.swift MacLab/ThrowEventMatcher.swift \
     MacLab/CountUpCore.swift MacLab/CoachingEvidence.swift MacLab/ObservationArchive.swift \
     MacLab/CountUpIntegration.swift MacLab/CountUpLiveSession.swift MacLab/CountUpHistory.swift
+compile CountUpEvidenceSmoke PoseTrack/CaptureObservationTap.swift MacLab/BoardMeasurement.swift \
+    MacLab/BoardDistanceValidation.swift MacLab/TwoViewPoseFeatures.swift MacLab/ThrowEventMatcher.swift \
+    MacLab/CountUpCore.swift MacLab/CoachingEvidence.swift MacLab/ObservationArchive.swift \
+    MacLab/CountUpIntegration.swift MacLab/CountUpHistory.swift MacLab/CountUpEvidence.swift

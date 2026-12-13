@@ -63,6 +63,7 @@ final class CountUpAcquisition {
     private var boardFrames: AnyCancellable?
     private var scope: CountUpLiveSession.Scope?
     private var emit: ((CountUpLiveSession.Input) -> Void)?
+    private var emitEvidenceScore: ((CountUpCore.Event) -> Void)?
     private var preparation: CountUpLiveSession.Preparation?
     private var approvedPoseClocks: [LivePoseStream.View: Pose.Clock] = [:]
 
@@ -159,10 +160,21 @@ final class CountUpAcquisition {
             }
             if case .collectionCompleted = event.input { _ = armBoard() }
             emit?(.scoreEvent(event))
+            emitEvidenceScore?(event)
         }
     }
 
     private func atCaptureTime(_ event: CountUpCore.Event) -> Double { Double(event.evidence.observedAt) / 1_000_000_000 }
+
+    func startEvidenceScores(gameID: UUID, receiver: @escaping (CountUpCore.Event) -> Void) {
+        guard scope == nil, score.bindPreparedGame(gameID) else { return }
+        emitEvidenceScore = receiver
+    }
+
+    func stopEvidenceScores() {
+        if emitEvidenceScore != nil { score = .init(gameID: UUID(), ocr: setup.scoreOCR) }
+        emitEvidenceScore = nil
+    }
 
     func receive(_ input: CountUpLiveSession.Input) { emit?(input) }
 

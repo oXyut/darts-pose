@@ -147,7 +147,7 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
                 guard !LabBuildScope.diagnostics, self.active, self.labID == nil, self.take == nil,
                       !self.writing,
                       self.requestedCaptureFPS == LivePoseStream.framesPerSecond,
-                      request.view != .side || self.sideReleasePreparation != nil,
+                      request.view != .side || !request.requiresSideDetector || self.sideReleasePreparation != nil,
                       request.startSourceSeconds.isFinite, request.startSourceSeconds > LabClock.now,
                       let asset = Bundle.main.url(forResource: "pose_landmarker_lite", withExtension: "task"),
                       let modelBytes = try? Data(contentsOf: asset, options: .mappedIfSafe) else {
@@ -240,6 +240,34 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
     private var lost = 0
     private var statsStart = ProcessInfo.processInfo.systemUptime
     private let root = LabBuildScope.documentsDirectory.appendingPathComponent("PoseTrack", isDirectory: true)
+    private var evidenceRoot: URL {
+        LabBuildScope.applicationSupportDirectory.appendingPathComponent("CountUpEvidence", isDirectory: true)
+    }
+
+    func checkEvidenceWriter(_ completion: @escaping (Bool) -> Void) {
+        capture.async {
+            let usable = self.active && self.lastCameraDimensions != nil && self.labID == nil && self.take == nil
+                && !self.writing && (try? self.prepareEvidenceRoot()) != nil
+            DispatchQueue.main.async { completion(usable) }
+        }
+    }
+
+    private func prepareEvidenceRoot() throws -> URL {
+        var destination = evidenceRoot
+        let fm = FileManager.default
+        try fm.createDirectory(at: destination, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let values = try destination.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+        let directoryAttrs = try fm.attributesOfItem(atPath: destination.path)
+        guard values.isDirectory == true, values.isSymbolicLink != true,
+              let mode = directoryAttrs[.posixPermissions] as? NSNumber, mode.intValue & 0o077 == 0,
+              let space = try fm.attributesOfFileSystem(forPath: destination.path)[.systemFreeSize] as? NSNumber,
+              space.int64Value >= 2_500_000_000 else { throw CocoaError(.fileWriteNoPermission) }
+        var privateValues = URLResourceValues()
+        privateValues.isExcludedFromBackup = true
+        try destination.setResourceValues(privateValues)
+        return destination
+    }
+
 
     override init() {
         super.init()
@@ -570,6 +598,7 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
                   makeProbePump == nil || (LabBuildScope.diagnostics && requiresCommit && reservation != nil),
                   mode != .countUp || (!LabBuildScope.diagnostics && makeProbePump == nil && reservation == nil
                       && self.livePoseTap?.request.recordingID == id),
+                  mode != .countUpEvidence || (!LabBuildScope.diagnostics && requiresCommit && makeProbePump == nil && reservation == nil),
                   let (width, height) = self.lastCameraDimensions else {
                 DispatchQueue.main.async { accepted(false) }; return
             }
@@ -585,7 +614,8 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
             }
             let prepared: Take
             do {
-                prepared = try Take(root: self.root, targetFPS: self.limit, captureFPS: self.requestedCaptureFPS,
+                let destination = mode == .countUpEvidence ? try self.prepareEvidenceRoot() : self.root
+                prepared = try Take(root: destination, targetFPS: self.limit, captureFPS: self.requestedCaptureFPS,
                                     cameraPosition: self.position == .front ? "front" : "back", plannedStart: due,
                                     coordinateSpace: self.activeLayout.coordinateSpace, orientation: self.activeLayout.rawValue,
                                     diagnosticMovie: diagnosticMovie)
@@ -648,14 +678,14 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
                 }
                 self.labPrepared = nil
                 self.take = prepared
-                if mode != .countUp { self.beginObservation(session: id, prepared: self.labReservation) }
+                if mode == nil { self.beginObservation(session: id, prepared: self.labReservation) }
                 self.labReservation = nil
                 DispatchQueue.main.async { self.recording = true }
                 let stopAfter: Double
                 if makeProbePump != nil {
                     stopAfter = max(0, due + LabDiagnosticSourceGate.recordingSeconds - LabClock.now)
                 } else {
-                    stopAfter = mode == .countUp ? LabRecordingMode.countUpWriterLimitSeconds : 30
+                    stopAfter = mode != nil ? LabRecordingMode.countUpWriterLimitSeconds : 30
                 }
                 self.capture.asyncAfter(deadline: .now() + stopAfter) {
                     guard self.labPreparation?.token == preparation.token else { return }

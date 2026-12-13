@@ -71,6 +71,7 @@ struct LabWriterPreparation {
 
 enum LabRecordingMode: String, Codable, Equatable {
     case countUp
+    case countUpEvidence
 
     // The Mac requests stop at 12 minutes; each writer also has its own watchdog.
     static let countUpWriterLimitSeconds: Double = 750
@@ -100,6 +101,7 @@ struct LabMessage: Codable {
     var analysisStream: UUID? = nil
     var analysisConnection: UUID? = nil
     var diagnosticChallenge: UUID? = nil
+    var evidenceWriterReady: Bool? = nil
 }
 
 /// Read-only snapshot of choices made on the source. It never grants consent.
@@ -111,6 +113,7 @@ struct LabSourceReadiness: Codable, Equatable {
     let macTransfer: Bool
     let busy: Bool
     var diagnosticChallenge: UUID? = nil
+    var evidenceWriterReady: Bool? = nil
     var ready: Bool { version == 1 && ["iphone", "ipad"].contains(slot) && cameraReady && localSave && macTransfer && !busy }
     func permits(_ consent: LabTraceConsent, session: UUID, slot: String) -> Bool {
         ready && self.slot == slot && consent.isValid && consent.session == session && consent.slot == slot

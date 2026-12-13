@@ -19,7 +19,7 @@ xcrun swiftc "${flags[@]}" -O -D POSE_TRACE_RECEIVER -parse-as-library PoseTrack
     MacLab/ObservationArchive.swift MacLab/BoardDistanceValidation.swift MacLab/TwoViewPoseFeatures.swift \
     MacLab/ThrowEventMatcher.swift MacLab/CountUpCore.swift MacLab/CoachingEvidence.swift \
     MacLab/CountUpIntegration.swift MacLab/CountUpLiveSession.swift MacLab/CountUpHistory.swift MacLab/CountUpHistoryView.swift MacLab/CountUpLiveView.swift MacLab/CountUpCaptureController.swift MacLab/CountUpLiveScoreAdapter.swift \
-    MacLab/CountUpScoreOCR.swift MacLab/LiveBoardImpactAdapter.swift MacLab/LivePoseReleaseAdapter.swift MacLab/SideReleaseEvidenceBridge.swift MacLab/CountUpAcquisition.swift -o "$app/Contents/MacOS/PoseMacLab"
+    MacLab/CountUpScoreOCR.swift MacLab/LiveBoardImpactAdapter.swift MacLab/LivePoseReleaseAdapter.swift MacLab/SideReleaseEvidenceBridge.swift MacLab/CountUpAcquisition.swift MacLab/CountUpEvidence.swift PoseTrack/SideReleasePixels.swift MacLab/CountUpSideReplay.swift -o "$app/Contents/MacOS/PoseMacLab"
 if [[ -z "${2:-}" ]]; then
     codesign --force --sign - "$app"
     codesign --verify "$app"

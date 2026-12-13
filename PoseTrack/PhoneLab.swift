@@ -316,6 +316,24 @@ final class PhoneLab: ObservableObject {
             let receipt = LabClock.now
             guard let t0 = m.a else { return }
             peer.send(.init(kind: "pong", id: id, a: t0, b: receipt, c: LabClock.now))
+        case "evidence-clock":
+            guard !LabBuildScope.diagnostics, let sent = m.a, sent.isFinite else { return }
+            let received = LabClock.now
+            if activeCountUp {
+                peer.send(.init(kind: "evidence-clock-reply", id: id, b: received, c: LabClock.now))
+                return
+            }
+            // Local storage inspection happens before the clock exchange used for the take.
+            guard foreground, activeRun == nil else {
+                peer.send(.init(kind: "evidence-clock-reply", id: id, b: received, c: LabClock.now, evidenceWriterReady: false))
+                return
+            }
+            let epoch = connectionEpoch
+            pipeline.checkEvidenceWriter { [weak self] ready in
+                guard let self, self.connected, self.connectionEpoch == epoch else { return }
+                self.peer.send(.init(kind: "evidence-clock-reply", id: id, b: received, c: LabClock.now,
+                                     evidenceWriterReady: ready && self.foreground && self.activeRun == nil))
+            }
         case "source-readiness-query":
             let challenge = probeGate.challenge(epoch: peer.registeredAuthenticatedEpoch,
                                                 conditions: probeConditions(pipeline), now: LabClock.now)
@@ -327,7 +345,7 @@ final class PhoneLab: ObservableObject {
         case "start", "start-prepare", "diagnostic-prepare":
             guard let due = m.a, activeRun == nil else { peer.send(.init(kind: "rejected", id: id)); return }
             let isProbe = m.kind == "diagnostic-prepare"
-            if m.recordingMode == .countUp,
+            if m.recordingMode != nil,
                m.kind != "start-prepare" || m.tracePreparation != nil || m.diagnosticChallenge != nil || LabBuildScope.diagnostics {
                 peer.send(.init(kind: "rejected", id: id)); return
             }
@@ -368,13 +386,13 @@ final class PhoneLab: ObservableObject {
             if reservation != nil { diagnosticsTransferStatus = "録画終了後にMacへ別コピーを送ります" }
             activeRun = id
             activeProbe = isProbe
-            activeCountUp = m.recordingMode == .countUp
+            activeCountUp = m.recordingMode != nil
             let preparedConsent = reservation == nil ? nil : acceptedTrace
             let attempt = UUID()
             runAttempt = attempt
             pendingArm = attempt
             stoppingAttempt = nil
-            if !isProbe && m.recordingMode != .countUp { sendNextDiagnostics = false }
+            if !isProbe && m.recordingMode == nil { sendNextDiagnostics = false }
             let prepareRecording = {
                 pipeline.labStart(id: id, due: due, requiresCommit: m.kind != "start", reservation: reservation,
                                   makeProbePump: makeProbePump, mode: m.recordingMode, accepted: { [weak self] ok in
@@ -411,7 +429,7 @@ final class PhoneLab: ObservableObject {
                     guard self.connectionEpoch == epoch else { self.scheduleRetry();return }
                     guard let folder else { self.status = "録画は保存できませんでした"; self.peer.send(.init(kind:"failed",id:id)); return }
                     guard self.connected else { self.status = "端末に保存済み · Mac未転送"; return }
-                    if m.recordingMode == .countUp && self.stoppingAttempt != attempt {
+                    if m.recordingMode != nil && self.stoppingAttempt != attempt {
                         self.peer.send(.init(kind: "failed", id: id))
                     }
                     self.status = "端末に保存済み · Macに転送中"
@@ -421,7 +439,7 @@ final class PhoneLab: ObservableObject {
                     }
                 })
             }
-            if m.recordingMode == .countUp {
+            if m.recordingMode != nil {
 #if POSE_LIVE_ANALYSIS
                 guard let name = m.analysisView, let view = LivePoseStream.View(rawValue: name),
                       let stream = m.analysisStream, let connection = m.analysisConnection else {
@@ -430,7 +448,8 @@ final class PhoneLab: ObservableObject {
                     return
                 }
                 let request = LivePosePipelineTap.Request(streamID: stream, recordingID: id, connectionID: connection,
-                                                         view: view, startSourceSeconds: due)
+                                                         view: view, startSourceSeconds: due,
+                                                         requiresSideDetector: m.recordingMode == .countUp)
                 pipeline.setLivePoseAnalysis(request, send: { [weak self] packet in
                     guard let self, self.activeRun == id, self.runAttempt == attempt,
                           self.connectionEpoch == epoch else { return }
@@ -448,7 +467,7 @@ final class PhoneLab: ObservableObject {
                         pipeline.setLivePoseAnalysis(nil, send: { _ in }, completed: { _ in })
                         return
                     }
-                    guard ready else {
+                    guard ready || m.recordingMode == .countUpEvidence else {
                         self.activeRun = nil; self.activeCountUp = false; self.runAttempt = nil; self.pendingArm = nil
                         self.peer.send(.init(kind: view == .side ? "countup-side-unavailable" : "rejected", id: id))
                         return

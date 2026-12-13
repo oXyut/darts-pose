@@ -11,6 +11,7 @@ final class LivePosePipelineTap {
         let connectionID: UUID
         let view: Wire.View
         let startSourceSeconds: Double
+        var requiresSideDetector = true
     }
 
     let request: Request
@@ -50,7 +51,7 @@ final class LivePosePipelineTap {
                 if let sidePreparation, let detector = sidePreparation.detector(for: setup) {
                     sideDetector = detector
                     sideRaster = (setup, sidePreparation.background.area)
-                } else {
+                } else if request.requiresSideDetector {
                     DispatchQueue.main.async { [sideUnavailable] in sideUnavailable() }
                 }
             }
