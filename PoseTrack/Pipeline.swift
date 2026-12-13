@@ -157,11 +157,11 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
         }
     }
 
-    private func beginObservation(session: UUID? = nil) {
+    private func beginObservation(session: UUID? = nil, traceTake: UUID? = nil) {
         guard let activated = nextObservation else { return }
         nextObservation = nil
         activeObservation = activated
-        activated.tap.begin(take: UUID(), session: session, orientation: activeLayout.rawValue)
+        activated.tap.begin(take: traceTake ?? UUID(), session: session, orientation: activeLayout.rawValue)
         DispatchQueue.main.async { self.diagnosticsArmed = false }
     }
     private var camera: AVCaptureDevice?
@@ -473,7 +473,7 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
         }
     }
 
-    func labStart(id: UUID, due: Double, requiresCommit: Bool = false, accepted: @escaping (Bool) -> Void, completed: @escaping (URL?) -> Void) {
+    func labStart(id: UUID, due: Double, requiresCommit: Bool = false, traceTake: UUID? = nil, accepted: @escaping (Bool) -> Void, completed: @escaping (URL?) -> Void) {
         capture.async {
             let wait = due - LabClock.now
             guard self.active, self.take == nil, !self.writing, self.labID == nil, wait.isFinite, wait >= 0.25, wait <= 5 else {
@@ -496,7 +496,7 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
                 }
                 self.labPrepared = nil
                 self.take = prepared
-                self.beginObservation(session: id)
+                self.beginObservation(session: id, traceTake: traceTake)
                 DispatchQueue.main.async { self.recording = true }
                 self.capture.asyncAfter(deadline: .now() + 30) {
                     if self.labID == id { self.finishCurrent(observationReason: .durationLimit) }
